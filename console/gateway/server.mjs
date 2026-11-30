@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,8 @@ const TARGET_HOST = process.env.AEGIS_TARGET_HOST || "127.0.0.1";
 const TARGET_PORT = Number(process.env.AEGIS_TARGET_PORT || 8080);
 const WS_PORT = Number(process.env.AEGIS_WS_PORT || 8081);
 const READONLY_MODE = process.env.AEGIS_GATEWAY_READONLY === "1";
+const ALLOW_NONBROWSER_WS = process.env.AEGIS_ALLOW_NONBROWSER_WS === "1";
+const OPERATOR_TOKEN = process.env.AEGIS_OPERATOR_TOKEN || "";
 
 const ALLOWED_SIMPLE_CMDS = new Set([
   "disarm",
@@ -25,8 +28,10 @@ const ALLOWED_PLANNER_MODES = new Set([
   "stale_epoch_replay",
 ]);
 
-export function isAllowedOrigin(origin) {
-  if (!origin || typeof origin !== "string") return true;
+export function isAllowedOrigin(origin, options = {}) {
+  if (!origin || typeof origin !== "string") {
+    return Boolean(options.allowEmptyOrigin);
+  }
   try {
     const parsed = new URL(origin);
     return (
@@ -36,6 +41,26 @@ export function isAllowedOrigin(origin) {
   } catch {
     return false;
   }
+}
+
+export function isAuthorizedRequest(req, expectedToken = OPERATOR_TOKEN) {
+  if (!expectedToken) return true;
+  const expected = String(expectedToken);
+  let supplied = "";
+  const auth = req?.headers?.authorization;
+  if (typeof auth === "string" && auth.startsWith("Bearer ")) {
+    supplied = auth.slice(7).trim();
+  } else if (typeof req?.url === "string") {
+    try {
+      supplied = new URL(req.url, "http://127.0.0.1").searchParams.get("token") || "";
+    } catch {
+      return false;
+    }
+  }
+  const a = Buffer.from(supplied, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length || a.length === 0) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 export function validateCommandMessage(raw, options = {}) {
@@ -105,8 +130,12 @@ export function startGateway() {
     host: "127.0.0.1",
     port: WS_PORT,
     verifyClient: (info, done) => {
-      if (!isAllowedOrigin(info.origin)) {
+      if (!isAllowedOrigin(info.origin, { allowEmptyOrigin: ALLOW_NONBROWSER_WS })) {
         done(false, 403, "Forbidden origin");
+        return;
+      }
+      if (!isAuthorizedRequest(info.req, OPERATOR_TOKEN)) {
+        done(false, 401, "Unauthorized");
         return;
       }
       done(true);

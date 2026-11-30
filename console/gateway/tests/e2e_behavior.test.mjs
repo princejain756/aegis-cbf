@@ -82,12 +82,26 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     const rejected = await waitForPacket(packets, (p) => (p.rearm_rejections_count || 0) >= 1);
     assert.equal(rejected.authority_epoch, 0);
 
-    // 3. Explicit hold-to-rearm succeeds -> crash_driver -> transient actuator_output_confirmed=false -> respawn recovery
+    // 3. Explicit hold-to-rearm succeeds -> immediate post-rearm disarm works without cooldown -> re-arm -> crash_driver -> recovery
     ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-1" }));
     await sleep(900);
     ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-1" }));
     const armed = await waitForPacket(packets, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
     assert.equal(armed.boundary_breaches_count, 0);
+
+    // Verify immediate operator disarm succeeds cleanly right after rearm (P1-03)
+    ws.send(JSON.stringify({ cmd: "disarm" }));
+    const disarmedImmediate = await waitForPacket(
+      packets,
+      (p) => p.motion_mode === "MOTION_INHIBITED" && p.applied_laser_mw === 0
+    );
+    assert.equal(disarmedImmediate.actuator_output_confirmed, true);
+
+    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-2" }));
+    await sleep(900);
+    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-2" }));
+    const armed2 = await waitForPacket(packets, (p) => p.authority_epoch >= 2 && p.motion_mode !== "MOTION_INHIBITED");
+    assert.equal(armed2.boundary_breaches_count, 0);
 
     ws.send(JSON.stringify({ cmd: "crash_driver" }));
     const unconfirmed = await waitForPacket(packets, (p) => p.driver_online === false && p.actuator_output_confirmed === false);

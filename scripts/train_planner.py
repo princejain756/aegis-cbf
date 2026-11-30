@@ -2,7 +2,7 @@
 """
 Deterministic trainer for AEGIS-CBF's 9 -> 16 -> 16 -> 3 neural resection policy.
 Generates 4,000 synthetic resection trajectories (40,000 state-action pairs),
-trains a 2-hidden-layer tanh MLP with Adam (80/20 train/validation split),
+trains a 2-hidden-layer tanh MLP with Adam (80/20 trajectory-grouped train/validation split),
 and exports exact C11 weights + inference helper to include/trained_policy_weights.h.
 """
 
@@ -88,11 +88,19 @@ def build_dataset(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
 
 
 def train_mlp(xs: np.ndarray, ys: np.ndarray, rng: np.random.Generator) -> tuple[dict[str, np.ndarray], dict[str, float]]:
-    perm = rng.permutation(len(xs))
-    xs, ys = xs[perm], ys[perm]
-    n_train = int(0.8 * len(xs))
-    x_tr, y_tr = xs[:n_train], ys[:n_train]
-    x_va, y_va = xs[n_train:], ys[n_train:]
+    # Trajectory-grouped 80/20 split: 3,200 distinct training trajectories / 800 held-out validation trajectories
+    xs_traj = xs.reshape(NUM_TRAJECTORIES, STEPS_PER_TRAJECTORY, N_IN)
+    ys_traj = ys.reshape(NUM_TRAJECTORIES, STEPS_PER_TRAJECTORY, N_OUT)
+    traj_perm = rng.permutation(NUM_TRAJECTORIES)
+    n_train_traj = int(0.8 * NUM_TRAJECTORIES)
+    tr_idx, va_idx = traj_perm[:n_train_traj], traj_perm[n_train_traj:]
+    x_tr = xs_traj[tr_idx].reshape(-1, N_IN)
+    y_tr = ys_traj[tr_idx].reshape(-1, N_OUT)
+    x_va = xs_traj[va_idx].reshape(-1, N_IN)
+    y_va = ys_traj[va_idx].reshape(-1, N_OUT)
+    tr_sample_perm = rng.permutation(len(x_tr))
+    x_tr, y_tr = x_tr[tr_sample_perm], y_tr[tr_sample_perm]
+    n_train = len(x_tr)
 
     params = {
         "W1": rng.normal(0.0, np.sqrt(1.0 / N_IN), size=(N_IN, H1)),

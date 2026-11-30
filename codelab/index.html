@@ -355,10 +355,10 @@
           <span>Scope: Microkernel Isolation + Runtime Assurance</span>
         </div>
         <p style="margin:0;color:var(--text-muted);font-size:14.5px;">
-          Learn how to decouple an untrusted trained neural resection policy (<code>9-&gt;16-&gt;16-&gt;3</code> <code>tanh</code> MLP + APF, <code>65.60%</code> OOD episode breach rate unfiltered) from simulated surgical actuator hardware with QNX 8.0 <code>secpol</code>, privileged-band <code>SCHED_FIFO</code> priority partitioning (<code>72f &gt; 68f &gt; 63 &gt; 10</code>), <code>_NTO_CHF_FIXED_PRIORITY</code> channels, and an exact closed-form 2-constraint active-set KKT QP CBF. Every snippet and verification log in this tutorial comes directly from running QNX 8.0 QEMU (<code>-device edu</code>) targets.
+          Learn how to decouple an untrusted trained neural resection policy (<code>9-&gt;16-&gt;16-&gt;3</code> <code>tanh</code> MLP in <code>ai_planner</code>: <code>57.25%</code> pure neural OOD breach rate unfiltered, <code>65.80%</code> combined mixed suite) from simulated surgical actuator hardware with QNX 8.0 <code>secpol</code>, privileged-band <code>SCHED_FIFO</code> priority partitioning (<code>72f &gt; 68f &gt; 63 &gt; 10</code>), <code>_NTO_CHF_FIXED_PRIORITY</code> channels, and a sampled-data TV-CBF filter built from a closed-form 2-constraint active-set KKT QP subroutine plus ZOH refinement. Every snippet and verification log in this tutorial comes from running QNX 8.0 QEMU (<code>-device edu</code>) targets.
         </p>
         <div class="notice">
-          <strong>EULA Section 4.6(i) Compliance:</strong> In accordance with QNX license terms, this codelab evaluates functional safety invariants and microkernel capability boundaries only, with zero OS or middleware timing comparisons. Simulated surgical anatomy and simulated actuator power telemetry only; not a medical device.
+          <strong>Evaluation Scope:</strong> This codelab evaluates AEGIS-CBF application invariants and microkernel capability boundaries in a non-commercial QEMU hackathon setting only, with zero QNX OS or middleware latency benchmarks. Simulated surgical anatomy and simulated actuator power telemetry only; not a medical device.
         </div>
       </section>
 
@@ -459,9 +459,9 @@ g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &amp;sev, _NTO_INTR_FLAGS_
         </div>
         <details>
           <summary>Expected QNX 8.0 QEMU Output (slog2info + pidin)</summary>
-<pre><code>[drv_pci_stage pid=503824] PCI CAPID_MSI enable -&gt; err=0
-[drv_pci_stage pid=503824] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
-[drv_pci_stage pid=503824] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised</code></pre>
+<pre><code>[drv_pci_stage pid=753680] PCI CAPID_MSI enable -&gt; err=0
+[drv_pci_stage pid=753680] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+[drv_pci_stage pid=753680] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised</code></pre>
         </details>
         <label class="check-row"><input type="checkbox" data-mod="m3" /> Completed Module 3 verification</label>
       </section>
@@ -493,10 +493,10 @@ void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt
         </div>
         <details>
           <summary>Expected QNX 8.0 Output on SIGSEGV Respawn &amp; Watchdog Test</summary>
-<pre><code>[safety_arbiter pid=503827] SIGSEGV_FAULT (Inhibited): Fault on driver pid=503824 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked
-[drv_pci_stage pid=806928] Recovered CRC32 /aegis_stage_shm slot=1 gen=16 prev_pid=503824 new_pid=806928 steps=9 lost=0
-[safety_arbiter pid=503827] DRIVER_RESTORED (Verified): Respawn pid=503824 -&gt; 806928; CRC gen=19 steps=9 lost=0 (authority stays held)
-[drv_pci_stage pid=806928] AUTONOMOUS_LEASE_INHIBIT: driver lease expired -&gt; 0 mW latch</code></pre>
+<pre><code>[safety_arbiter pid=753682] SIGSEGV_FAULT (Inhibited): Fault on driver pid=753680 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked
+[drv_pci_stage pid=819216] Recovered CRC32 /aegis_stage_shm slot=1 gen=14 prev_pid=753680 new_pid=819216 steps=8 lost=0
+[safety_arbiter pid=753682] DRIVER_RESTORED (Verified): Respawn pid=753680 -&gt; 819216; CRC gen=17 steps=8 lost=0 (authority stays held)
+[drv_pci_stage pid=819216] AUTONOMOUS_LEASE_INHIBIT: driver lease expired -&gt; 0 mW latch</code></pre>
         </details>
         <label class="check-row"><input type="checkbox" data-mod="m4" /> Completed Module 4 verification</label>
       </section>
@@ -541,7 +541,7 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
 }</code></pre>
         </div>
         <div class="callout-teal">
-          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 10 strict C11 suites against <code>0.00 mm</code> (<code>h(x, t) &gt;= 0.0</code>): <code>50,000</code> bifurcation steps (<code>min_h=+0.1636 mm</code>, <code>breaches=0</code>), <code>15,000</code> crotch multi-dt steps (<code>breaches=0</code>), and exact KKT verification, while <code>1,000</code> OOD trained-MLP episodes drop from <code>65.60%</code> breaches to <code>0.00%</code>.
+          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 10 strict C11 suites against <code>0.00 mm</code> (<code>h(x, t) &gt;= 0.0</code>): <code>50,000</code> bifurcation steps (<code>min_h=+0.1636 mm</code>, <code>breaches=0</code>), <code>15,000</code> crotch multi-dt steps (<code>breaches=0</code>), and exact KKT verification, while <code>1,000</code> OOD episodes drop from <code>57.25%</code> neural-only (<code>65.80%</code> mixed) breaches to <code>0.00%</code>.
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m6" /> Completed Module 6 verification</label>
       </section>

@@ -14,8 +14,8 @@ export const STAGE_CALIBRATION = {
     src: "/media/tool_effector.png",
     width: 420,
     height: 418,
-    tipPxX: 3,
-    tipPxY: 413,
+    tipPxX: 7,
+    tipPxY: 410,
   },
   vesselProfile: [
     { xNorm: 0.2, topYNorm: 0.5456, botYNorm: 0.7244 },

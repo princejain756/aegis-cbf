@@ -1,4 +1,4 @@
-# Scope, Non-Claims, and EULA Section 4.6(i) Compliance
+# Scope, Non-Claims, and Evaluation Boundaries
 
 1. **Research Reference Only**: AEGIS-CBF is a software architecture and mixed-criticality runtime reference executing on QNX SDP 8.0 in QEMU. It is not a certified medical device, does not establish IEC 62304 or ISO 13485 compliance, and must not be used for clinical patient care.
 2. **QEMU Hardware Scope**: QEMU `-device edu` provides real virtualized PCI BAR0 MMIO and PCI MSI interrupt delivery (`CAPID_MSI`, `irq_vector=259`) via `InterruptAttachEvent()` for driver recovery and fault-containment verification, not physical motor dynamics or surgical tissue biomechanics.

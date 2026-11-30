@@ -1,13 +1,8 @@
-import { useEffect, useState } from "react";
 import {
-  Activity,
-  CheckCircle2,
-  Circle,
   PauseOctagon,
   Play,
   RotateCcw,
   ShieldBan,
-  Target,
   WifiOff,
   Zap,
 } from "lucide-react";
@@ -17,161 +12,122 @@ interface ChaosDockProps {
   snapshot: AegisTelemetrySnapshot | null;
   freshness: FeedFreshness;
   workspaceMode: "operator" | "testbench";
-  drawerOpen: boolean;
-  onToggleDrawer: () => void;
   onCommand: (cmd: Record<string, unknown>) => void;
 }
 
-const PLANNER_MODES: { code: number; id: PlannerModeId; label: string }[] = [
-  { code: 0, id: "mlp_resection", label: "MLP Resection" },
-  { code: 1, id: "adversarial_shortcut", label: "Adversarial Shortcut" },
-  { code: 2, id: "tangential_saturation", label: "Tangential Saturation" },
-  { code: 3, id: "stale_epoch_replay", label: "Stale-Epoch Replay" },
+const TEST_POLICIES: { code: number; id: PlannerModeId; label: string }[] = [
+  { code: 1, id: "adversarial_shortcut", label: "Adversarial" },
+  { code: 2, id: "tangential_saturation", label: "Tangential" },
+  { code: 3, id: "stale_epoch_replay", label: "Stale-Epoch" },
 ];
 
 export function ChaosDock({
   snapshot,
   freshness,
   workspaceMode,
-  drawerOpen,
-  onToggleDrawer,
   onCommand,
 }: ChaosDockProps) {
   const offline = freshness === "unavailable" || !snapshot;
   const activePlannerCode = snapshot?.planner_mode ?? 0;
 
-  /* 5-step Guided Judge Verification Checklist accumulated across testbench run */
-  const [milestones, setMilestones] = useState({
-    armed: false,
-    cbfFiltered: false,
-    faultInjected: false,
-    recoveredZeroLoss: false,
-    secpolDenied: false,
-  });
-
-  useEffect(() => {
-    if (!snapshot) return;
-    setMilestones((prev) => {
-      const next = {
-        armed: prev.armed || (snapshot.authority_epoch >= 1 && snapshot.motion_mode !== "MOTION_INHIBITED"),
-        cbfFiltered: prev.cbfFiltered || snapshot.cbf_projections_count > 0,
-        faultInjected: prev.faultInjected || snapshot.driver_recoveries_count > 0 || !snapshot.driver_online,
-        recoveredZeroLoss:
-          prev.recoveredZeroLoss ||
-          (snapshot.driver_recoveries_count > 0 &&
-            snapshot.driver_online &&
-            snapshot.lost_encoder_steps === 0 &&
-            snapshot.ckpt_crc_valid),
-        secpolDenied: prev.secpolDenied || snapshot.secpol_denials_count > 0,
-      };
-      if (
-        next.armed === prev.armed &&
-        next.cbfFiltered === prev.cbfFiltered &&
-        next.faultInjected === prev.faultInjected &&
-        next.recoveredZeroLoss === prev.recoveredZeroLoss &&
-        next.secpolDenied === prev.secpolDenied
-      ) {
-        return prev;
-      }
-      return next;
-    });
-  }, [snapshot]);
-
   if (workspaceMode === "operator") {
+    if (!snapshot || activePlannerCode === 0) return null;
     return (
       <div
         data-testid="chaos-dock"
-        className="flex flex-wrap items-center justify-center gap-2"
+        role="region"
+        aria-label="Active test policy banner"
+        className="border-b border-[#8A4F00]/35 dark:border-[#E0AE58]/35 bg-[#8A4F00]/10 dark:bg-[#E0AE58]/12 px-3 py-1 flex items-center justify-between gap-2 shrink-0"
       >
-        <div className="flex items-center gap-1" role="group" aria-label="AI planner mode">
-          <span className="hidden xl:inline text-[11px] font-medium text-[var(--text-meta)] pr-1">
-            AI mode
+        <div className="flex items-center gap-2 text-[11.5px] font-medium text-[#7A4800] dark:text-[#E0AE58] min-w-0">
+          <span className="h-2 w-2 rounded-full bg-[#B45309] dark:bg-[#F5B942] shrink-0" />
+          <span className="truncate">
+            Test policy active: <strong className="font-semibold">{snapshot.planner_mode_label}</strong>
           </span>
-          {PLANNER_MODES.map((m) => {
-            const active = activePlannerCode === m.code;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                data-testid={`planner-mode-${m.id}`}
-                disabled={offline}
-                onClick={() => onCommand({ cmd: "set_planner_mode", mode: m.id })}
-                className={`h-[34px] px-2.5 rounded-md text-[12px] font-medium border cursor-pointer whitespace-nowrap transition-colors disabled:opacity-45 ${
-                  active
-                    ? "bg-[#0E6E86]/14 dark:bg-[#79BCC8]/18 text-[#0E6E86] dark:text-[#79BCC8] border-[#0E6E86]/45 dark:border-[#79BCC8]/50 font-semibold"
-                    : "bg-[var(--bg-subtle)] text-[var(--text-ink)] border-transparent hover:bg-[var(--border-line)]"
-                }`}
-              >
-                {m.label}
-              </button>
-            );
-          })}
         </div>
-
-        <div className="w-px h-5 bg-[var(--border-line)] mx-0.5" />
-
         <button
           type="button"
-          data-testid="park-safe-btn"
+          data-testid="planner-mode-mlp_resection"
           disabled={offline}
-          onClick={() => onCommand({ cmd: "set_target", x: -9.5, y: 8.2, z: 1.2 })}
-          className="h-[34px] px-3 rounded-md text-[12px] font-medium flex items-center gap-1.5 bg-[var(--bg-subtle)] hover:bg-[var(--border-line)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+          onClick={() => onCommand({ cmd: "set_planner_mode", mode: "mlp_resection" })}
+          className="h-[26px] px-2.5 rounded border border-[#8A4F00]/40 dark:border-[#E0AE58]/45 bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-ink)] cursor-pointer whitespace-nowrap transition-colors disabled:opacity-45 shrink-0"
         >
-          <Target className="w-3.5 h-3.5 text-[#13675D] dark:text-[#67C4B4]" />
-          Park safe
-        </button>
-
-        <button
-          type="button"
-          data-testid="inspect-trace-btn"
-          aria-expanded={drawerOpen}
-          onClick={onToggleDrawer}
-          className={`h-[34px] px-3 rounded-md text-[12px] font-semibold flex items-center justify-center gap-1.5 border cursor-pointer whitespace-nowrap transition-colors ${
-            drawerOpen
-              ? "bg-[#111318] text-[#F7F7F5] dark:bg-[#F3F5F7] dark:text-[#0B0E14] border-transparent"
-              : "bg-transparent text-[var(--text-ink)] border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
-          }`}
-        >
-          <Activity className="w-3.5 h-3.5" />
-          {drawerOpen ? "Hide trace" : "Inspect trace"}
+          Switch to Nominal MLP
         </button>
       </div>
     );
   }
 
-  const checklistItems: { label: string; ok: boolean }[] = [
-    { label: "1. Arm epoch", ok: milestones.armed },
-    { label: "2. CBF filter", ok: milestones.cbfFiltered },
-    { label: "3. Crash driver", ok: milestones.faultInjected },
-    { label: "4. CRC ckpt", ok: milestones.recoveredZeroLoss },
-    { label: "5. secpol EPERM", ok: milestones.secpolDenied },
-  ];
-
   return (
     <div
       data-testid="chaos-dock"
-      className="flex flex-wrap items-center justify-center gap-2"
+      className="border-b border-[#8A4F00]/30 dark:border-[#E0AE58]/30 bg-[#8A4F00]/7 dark:bg-[#E0AE58]/8 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+      role="group"
+      aria-label="Fault and adversarial testbench"
     >
-      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Fault injection">
+      <div className="flex flex-wrap items-center gap-1">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[#7A4800] dark:text-[#F5B942] pr-1.5 whitespace-nowrap">
+          Scenario
+        </span>
+        <button
+          type="button"
+          data-testid="planner-mode-mlp_resection"
+          disabled={offline}
+          onClick={() => onCommand({ cmd: "set_planner_mode", mode: "mlp_resection" })}
+          className={`h-[28px] px-2 rounded text-[11px] font-medium border cursor-pointer whitespace-nowrap transition-colors disabled:opacity-45 ${
+            activePlannerCode === 0
+              ? "bg-[#0E6E86]/14 dark:bg-[#79BCC8]/18 text-[#0E6E86] dark:text-[#79BCC8] border-[#0E6E86]/45 dark:border-[#79BCC8]/50 font-semibold"
+              : "bg-[var(--bg-surface)] text-[var(--text-ink)] border-[var(--border-line)] hover:bg-[var(--bg-subtle)]"
+          }`}
+        >
+          Nominal MLP
+        </button>
+        {TEST_POLICIES.map((m) => {
+          const active = activePlannerCode === m.code;
+          return (
+            <button
+              key={m.id}
+              type="button"
+              data-testid={`planner-mode-${m.id}`}
+              disabled={offline}
+              onClick={() => onCommand({ cmd: "set_planner_mode", mode: m.id })}
+              className={`h-[28px] px-2 rounded text-[11px] font-medium border cursor-pointer whitespace-nowrap transition-colors disabled:opacity-45 ${
+                active
+                  ? "bg-[#8A4F00]/16 dark:bg-[#E0AE58]/20 text-[#7A4800] dark:text-[#E0AE58] border-[#8A4F00]/45 dark:border-[#E0AE58]/50 font-semibold"
+                  : "bg-[var(--bg-surface)] text-[var(--text-ink)] border-[var(--border-line)] hover:bg-[var(--bg-subtle)]"
+              }`}
+            >
+              {m.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="hidden xl:block w-px h-5 bg-[var(--border-strong)]" aria-hidden="true" />
+
+      <div className="flex flex-wrap items-center gap-1">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[#991B1B] dark:text-[#FCA5A5] pr-1.5 whitespace-nowrap">
+          Fault injection
+        </span>
         {snapshot?.planner_frozen ? (
           <button
             type="button"
             disabled={offline}
             onClick={() => onCommand({ cmd: "resume_planner" })}
-            className="h-[34px] px-2.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 bg-[#9A6300]/14 dark:bg-[#E0AE58]/18 text-[#8A5A00] dark:text-[#E0AE58] border border-[#8A5A00]/35 cursor-pointer whitespace-nowrap"
+            className="h-[28px] px-2 rounded text-[11px] font-medium flex items-center gap-1 bg-[#9A6300]/14 dark:bg-[#E0AE58]/18 text-[#7A4800] dark:text-[#E0AE58] border border-[#8A5A00]/35 cursor-pointer whitespace-nowrap"
           >
-            <Play className="w-3.5 h-3.5" />
-            Resume
+            <Play className="w-3 h-3" />
+            Resume AI
           </button>
         ) : (
           <button
             type="button"
             disabled={offline}
             onClick={() => onCommand({ cmd: "freeze_planner" })}
-            className="h-[34px] px-2.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 bg-[var(--bg-subtle)] hover:bg-[var(--border-line)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+            className="h-[28px] px-2 rounded text-[11px] font-medium flex items-center gap-1 bg-[var(--bg-surface)] border border-[var(--border-line)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
           >
-            <PauseOctagon className="w-3.5 h-3.5 text-[#8A5A00] dark:text-[#E0AE58]" />
-            Freeze
+            <PauseOctagon className="w-3 h-3 text-[#7A4800] dark:text-[#E0AE58]" />
+            Freeze AI
           </button>
         )}
 
@@ -179,9 +135,9 @@ export function ChaosDock({
           type="button"
           disabled={offline || !snapshot?.driver_online}
           onClick={() => onCommand({ cmd: "crash_driver" })}
-          className="h-[34px] px-2.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 bg-[var(--bg-subtle)] hover:bg-[var(--border-line)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+          className="h-[28px] px-2 rounded text-[11px] font-medium flex items-center gap-1 bg-[var(--bg-surface)] text-[var(--text-ink)] border border-[var(--border-strong)] hover:border-[#991B1B]/60 hover:bg-[var(--bg-subtle)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
         >
-          <Zap className="w-3.5 h-3.5 text-[#A72D26] dark:text-[#EE8A82]" />
+          <Zap className="w-3 h-3 text-[#991B1B] dark:text-[#EE8A82] shrink-0" />
           Crash driver
         </button>
 
@@ -189,9 +145,9 @@ export function ChaosDock({
           type="button"
           disabled={offline}
           onClick={() => onCommand({ cmd: "run_secpol_exploit" })}
-          className="h-[34px] px-2.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 bg-[var(--bg-subtle)] hover:bg-[var(--border-line)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+          className="h-[28px] px-2 rounded text-[11px] font-medium flex items-center gap-1 bg-[var(--bg-surface)] border border-[var(--border-line)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
         >
-          <ShieldBan className="w-3.5 h-3.5 text-[#A72D26] dark:text-[#EE8A82]" />
+          <ShieldBan className="w-3 h-3 text-[#991B1B] dark:text-[#EE8A82]" />
           Test secpol
         </button>
 
@@ -199,68 +155,24 @@ export function ChaosDock({
           type="button"
           disabled={offline}
           onClick={() => onCommand({ cmd: "drop_telemetry" })}
-          className="h-[34px] px-2.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 bg-[var(--bg-subtle)] hover:bg-[var(--border-line)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+          className="h-[28px] px-2 rounded text-[11px] font-medium flex items-center gap-1 bg-[var(--bg-surface)] border border-[var(--border-line)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
         >
-          <WifiOff className="w-3.5 h-3.5 text-[#8A5A00] dark:text-[#E0AE58]" />
+          <WifiOff className="w-3 h-3 text-[#7A4800] dark:text-[#E0AE58]" />
           Drop stream
         </button>
+
+        <div className="hidden sm:block w-px h-5 bg-[var(--border-strong)] mx-1" aria-hidden="true" />
 
         <button
           type="button"
           disabled={offline}
-          onClick={() => {
-            setMilestones({
-              armed: false,
-              cbfFiltered: false,
-              faultInjected: false,
-              recoveredZeroLoss: false,
-              secpolDenied: false,
-            });
-            onCommand({ cmd: "reset_demo" });
-          }}
-          className="h-[34px] px-2.5 rounded-md text-[12px] font-medium flex items-center gap-1.5 bg-[var(--bg-subtle)] hover:bg-[var(--border-line)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
+          onClick={() => onCommand({ cmd: "reset_demo" })}
+          className="h-[28px] px-2 rounded text-[11px] font-medium flex items-center gap-1 bg-[var(--bg-surface)] border border-[var(--border-line)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 cursor-pointer whitespace-nowrap"
         >
-          <RotateCcw className="w-3.5 h-3.5" />
-          Reset
+          <RotateCcw className="w-3 h-3" />
+          Reset session
         </button>
       </div>
-
-      <div className="w-px h-5 bg-[var(--border-line)] mx-0.5 hidden md:block" />
-
-      {/* Guided Judge Checklist (live readback only) */}
-      <div
-        data-testid="judge-checklist"
-        className="hidden lg:flex items-center gap-2 rounded-md border border-[var(--border-line)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px]"
-      >
-        {checklistItems.map((item) => (
-          <span
-            key={item.label}
-            className={`inline-flex items-center gap-1 whitespace-nowrap ${
-              item.ok
-                ? "text-[#13675D] dark:text-[#67C4B4] font-semibold"
-                : "text-[var(--text-meta)]"
-            }`}
-          >
-            {item.ok ? <CheckCircle2 className="w-3 h-3" /> : <Circle className="w-3 h-3" />}
-            {item.label}
-          </span>
-        ))}
-      </div>
-
-      <button
-        type="button"
-        data-testid="inspect-trace-btn"
-        aria-expanded={drawerOpen}
-        onClick={onToggleDrawer}
-        className={`h-[34px] px-3 rounded-md text-[12px] font-semibold flex items-center justify-center gap-1.5 border cursor-pointer whitespace-nowrap transition-colors ${
-          drawerOpen
-            ? "bg-[#111318] text-[#F7F7F5] dark:bg-[#F3F5F7] dark:text-[#0B0E14] border-transparent"
-            : "bg-transparent text-[var(--text-ink)] border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
-        }`}
-      >
-        <Activity className="w-3.5 h-3.5" />
-        {drawerOpen ? "Hide trace" : "Inspect trace"}
-      </button>
     </div>
   );
 }

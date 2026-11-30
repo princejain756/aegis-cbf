@@ -10,8 +10,11 @@ import {
   formatCheckpointStatus,
   formatHeaderEpoch,
   formatViewportStatus,
+  isValidEventRow,
   isValidTelemetryPacket,
+  resolveCanonicalClearance,
   resolveSessionMinH,
+  shouldAcceptBootSession,
   verifyBar0Id,
   verifyBar0Liveness,
 } from "../src/lib/truthContract.ts";
@@ -198,6 +201,44 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(isValidTelemetryPacket({ ...validPacket, tip_clearance_mm: Number.NaN }), false);
   assert.equal(isValidTelemetryPacket({ ...validPacket, actuator_output_confirmed: "yes" }), false);
   assert.equal(isValidTelemetryPacket({ ...validPacket, receipt: { request_id: "x" } }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, boundary_breaches_count: -1 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, events: [{ seq: "bad" }] }), false);
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      laser_latched_off: true,
+      actuator_output_confirmed: true,
+      applied_laser_mw: 850,
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      driver_online: false,
+      actuator_output_confirmed: true,
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      motion_mode: "MOTION_INHIBITED",
+      actuator_output_confirmed: true,
+      applied_laser_mw: 850,
+    }),
+    false
+  );
+  assert.equal(isValidTelemetryPacket({ ...validPacket, active_branch: 2 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, planner_mode: 9 }), false);
+  assert.equal(isValidEventRow({ seq: 1, elapsed_ms: 10, source: "s", event: "E", outcome: "Ok", detail: "d" }), true);
+  assert.equal(resolveCanonicalClearance({ signed_dist_mm: 2.254, tip_clearance_mm: 2.254, shaft_clearance_mm: 2.254 }).hMm, 0.25);
+
+  const retired = new Set(["0xOLD1", "0xOLD2"]);
+  assert.equal(shouldAcceptBootSession("0xCURR", retired, "0xCURR"), true);
+  assert.equal(shouldAcceptBootSession("0xCURR", retired, "0xNEW"), true);
+  assert.equal(shouldAcceptBootSession("0xCURR", retired, "0xOLD1"), false);
+  assert.equal(shouldAcceptBootSession("0xCURR", retired, ""), false);
 
   assert.equal(formatViewportStatus(null, "unavailable"), "Not sampled");
   assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED", actuator_output_confirmed: true }, "unavailable"), "State unconfirmed");
@@ -209,7 +250,8 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
 
   assert.equal(formatHeaderEpoch(null, "unavailable"), "EPOCH NOT SAMPLED");
   assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_ALLOWED", revoked_epoch: 0, authority_epoch: 2 }, "delayed"), "EPOCH UNCONFIRMED");
-  assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 1, authority_epoch: 1 }, "fresh"), "EPOCH HELD (REVOKED #1)");
+  assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 1, authority_epoch: 2 }, "fresh"), "E2 HELD · E1 REVOKED");
+  assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 0, authority_epoch: 0 }, "fresh"), "E0 HELD");
   assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_ALLOWED", revoked_epoch: 1, authority_epoch: 3 }, "fresh"), "EPOCH 3 ACTIVE");
 });
 
@@ -224,7 +266,7 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
 
   assert.equal(authority.includes('key="disarm-cta"'), true);
   assert.equal(authority.includes('key="rearm-cta"'), true);
-  assert.equal(authority.includes("lastArmedAtRef"), true);
+  assert.equal(authority.includes("wsConnected"), true);
   assert.equal(authority.includes("hold active"), false);
   assert.equal(chart.includes(': "0 mW"'), false);
   assert.equal(viewport.includes('tipGhost ? "Hold active"'), false);

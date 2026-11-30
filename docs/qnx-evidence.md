@@ -2,7 +2,7 @@
 
 All 5 hardware and microkernel verification gates below were executed on **QNX Neutrino RTOS 8.0.0 (`x86_64`)** binaries cross-compiled with QNX SDP 8.0 (`qcc -Vgcc_ntox86_64 -std=c11 -Wall -Wextra -Werror`) and booted inside QEMU (`-device edu -device virtio-net-pci -device virtio-rng-pci`) under an enforcing kernel security policy (`--secpol=secure`).
 
-Per QNX Software Systems EULA Section 4.6(i), this document reports functional safety invariants and capability boundaries only, with zero OS or middleware timing benchmarks.
+Evaluation Scope: Metrics below record application correctness invariants and capability boundaries in a non-commercial QNX 8.0 QEMU (`x86_64`) hackathon environment, with zero QNX OS or middleware latency, jitter, or throughput benchmarks. All runs are functional software demonstrations and do not constitute formal legal certification or clinical validation.
 
 | QNX 8.0 Capability | Implementation File & Mechanism | Verified Runtime Proof |
 | :--- | :--- | :--- |
@@ -10,7 +10,7 @@ Per QNX Software Systems EULA Section 4.6(i), this document reports functional s
 | Kernel-Attested `secpol` Boundaries & Privileged RT Priority Partitioning | `qnx/policy/aegis.secpol`, `secpol_open(NULL, 0)` + `ctp->info.type_id` + `PROCMGR_AID_PRIORITY` + `_NTO_CHF_FIXED_PRIORITY` | Exact allowlist enforcement (`strcmp` on derived types) + QNX 8.0 privileged RT band confinement (`drv_pci_stage` `72f` [`priority:64-75`] > `safety_arbiter` `68f` [`priority:64-70`] > unprivileged ceiling `63` > `ai_planner` `10` with zero `priority`/`schedule` rights); confined `aegis_sup_t__aegis_ai_t` receives `EPERM (errno=1)` on `/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`, and `SCHED_FIFO:68` escalation (`--probe-priority`); note non-commercial QNX SDP 8.0 omits APS (`sys/sched_aps.h` / `aps`), so determinism isolation uses `secpol` + `_NTO_CHF_FIXED_PRIORITY` |
 | PCI MMIO + MSI + `InterruptAttachEvent` | `src/drv_pci_stage/main.c` (`CAPID_MSI`, `mmap_device_memory`, `InterruptAttachEvent`) | Attaches QEMU `-device edu` (`0x1234:0x11e8`), verifies `BAR0 ID=0x010000ED`, `Liveness=0x5AA50FF0`, `CAPID_MSI enable -> err=0`, IRQ vector `259` pulse delivery (`edu_irq_attached=true`, `edu_irq_handled_count > 0` verified at boot), owns fail-closed `DCMD_AEGIS_HW_INHIBIT`, and enforces an autonomous `100 ms` driver lease-expiry watchdog |
 | Bounded IPC & Microkernel Fault Containment | `src/supervisor_d/main.c`, `src/safety_arbiter/main.c`, `src/drv_pci_stage/main.c` | Fail-closed `/dev/urandom` session minting (`random_t` secpol), `15 ms` `TimerTimeout()` across all driver `devctl()` calls, deadline-miss fail-closed hold (`DEADLINE_MISS`), bounded `devctl_timeout` + `_PULSE_CODE_COIDDEATH` fault containment with explicit `actuator_output_confirmed=false` until replacement driver confirmation, autonomous `100 ms` driver lease watchdog (`AUTONOMOUS_LEASE_INHIBIT` verified under `SIGSTOP` on `safety_arbiter`), double-buffered CRC32 `/aegis_stage_shm` recovery (`lost=0`), held until explicit operator rearm |
-| User-Space Network Stack (`io-sock`) | `src/telemetry_gw/main.c` | Unauthenticated local-QEMU SLIRP TCP `:8080` telemetry stream & allowlisted operator command bridge over `/dev/aegis/operator` (`_IO_FLAG_WR` checked, `--read-only` and fail-closed `--bind` supported; fronted by host loopback Origin-checked WS gateway) |
+| User-Space Network Stack (`io-sock`) | `src/telemetry_gw/main.c` | Unauthenticated local-QEMU SLIRP TCP `:8080` telemetry stream & allowlisted operator command bridge over `/dev/aegis/operator` (`_IO_FLAG_WR` checked, `--read-only` and fail-closed `--bind` supported; fronted by host loopback Origin-rejecting WS gateway with optional `AEGIS_OPERATOR_TOKEN`) |
 
 ## Verified QNX 8.0 Binary SHA-256 Manifest
 
@@ -18,7 +18,7 @@ Per QNX Software Systems EULA Section 4.6(i), this document reports functional s
 331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e  build/qnx/supervisor_d
 b749a5fc9f4918e0d70a4a7d44e0b7682283cd02f61df644c84f9a644c8d7aa3  build/qnx/drv_pci_stage
 352d1343fee2dcec8edc0c243328ea2eea514d9872c2e4138eb25e81f8da1cc7  build/qnx/safety_arbiter
-add1a0c55ddb05daa112ee531ff00152114e8687ab217faa83c6f84d60bbf601  build/qnx/ai_planner
+8a85cb91e269aa5edd1da2e550a336af363c077be5d6fb0071f8dcc571cef42b  build/qnx/ai_planner
 8cda926c5feaf2cf7e3b6f6cebd198a85c2c48d627bebdfee65fede06167c10f  build/qnx/telemetry_gw
 d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805  build/qnx/aegis.secpol.bin
 ```
@@ -27,28 +27,28 @@ d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805  build/qnx/aegi
 
 ## Gate 1: Fail-Closed Boot, Confinement & Privileged RT Authority
 
-Booted `QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64` with fail-closed `/dev/urandom` session `0x1DBCA262DE956` (`aegis_sup_t -> random_t`), strict `DISARMED` power-on default (`0 mW`), and fixed-priority QNX privileged RT scheduling (`72f > 68f > 63 > 10`):
+Booted `QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64` with fail-closed `/dev/urandom` session `0x1EC74E4CF5301` (`aegis_sup_t -> random_t`), strict `DISARMED` power-on default (`0 mW`), and fixed-priority QNX privileged RT scheduling (`72f > 68f > 63 > 10`):
 
 ```text
 QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
-[supervisor_d pid=495618] spawned drv_pci_stage as pid=503824 type=aegis_drv_t session=0x1DBCA262DE956
-[drv_pci_stage pid=503824] SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
-[drv_pci_stage pid=503824] secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
-[drv_pci_stage pid=503824] Initialized double-buffered CRC32 /aegis_stage_shm checkpoint
-[drv_pci_stage pid=503824] PCI CAPID_MSI enable -> err=0
-[drv_pci_stage pid=503824] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
-[drv_pci_stage pid=503824] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
-[drv_pci_stage pid=503824] Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
-[supervisor_d pid=495618] spawned safety_arbiter as pid=503827 type=aegis_arb_t session=0x1DBCA262DE956
-[safety_arbiter pid=503827] [safety_arbiter] SYSTEM_BOOT (Held): Boot DISARMED (0 mW); drv pid=503824 BAR0 0x010000ED irq=259; explicit operator arm required
-[supervisor_d pid=495618] spawned ai_planner as pid=503828 type=aegis_ai_t session=0x1DBCA262DE956
-[supervisor_d pid=495618] spawned telemetry_gw as pid=503829 type=aegis_net_t session=0x1DBCA262DE956
+[supervisor_d pid=745474] spawned drv_pci_stage as pid=753680 type=aegis_drv_t session=0x1EC74E4CF5301
+[drv_pci_stage pid=753680] SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
+[drv_pci_stage pid=753680] secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
+[drv_pci_stage pid=753680] Initialized double-buffered CRC32 /aegis_stage_shm checkpoint
+[drv_pci_stage pid=753680] PCI CAPID_MSI enable -> err=0
+[drv_pci_stage pid=753680] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+[drv_pci_stage pid=753680] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
+[drv_pci_stage pid=753680] Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
+[supervisor_d pid=745474] spawned safety_arbiter as pid=753682 type=aegis_arb_t session=0x1EC74E4CF5301
+[safety_arbiter pid=753682] [safety_arbiter] SYSTEM_BOOT (Held): Boot DISARMED (0 mW); drv pid=753680 BAR0 0x010000ED irq=259; explicit operator arm required
+[supervisor_d pid=745474] spawned ai_planner as pid=753683 type=aegis_ai_t session=0x1EC74E4CF5301
+[supervisor_d pid=745474] spawned telemetry_gw as pid=753685 type=aegis_net_t session=0x1EC74E4CF5301
 
 # pidin -F "%a %b %p %H %N" | grep -E "supervisor_d|drv_pci_stage|safety_arbiter|ai_planner|telemetry_gw"
-  495618   1  10r                      supervisor_d
-  503827   1  68f                      safety_arbiter
-  503828   1  10f                      ai_planner
-  503829   1  10r                      telemetry_gw
+  745474   1  10r                      supervisor_d
+  753682   1  68f                      safety_arbiter
+  753683   1  10f                      ai_planner
+  753685   1  10r                      telemetry_gw
   819216   1  72f                      drv_pci_stage
   819216   2 254i                      drv_pci_stage   # dedicated InterruptAttachEvent IRQ pulse thread
 ```
@@ -75,21 +75,21 @@ SECPOL_OPERATOR_PROBE pid=929814 intent_fd=3 open(/dev/aegis/operator)->errno=1 
 # on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-priority
 SECPOL_PRIORITY_PROBE pid=942102 target=SCHED_FIFO:68 result=DENIED errno=1 (Operation not permitted)
 
-[safety_arbiter pid=503827] [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=790550 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
-[safety_arbiter pid=503827] [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=790550 (is_ai=1) -> EPERM
-[safety_arbiter pid=503827] [safety_arbiter] REARM_REJECTED (Denied): Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin
+[safety_arbiter pid=753682] [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=790550 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
+[safety_arbiter pid=753682] [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=790550 (is_ai=1) -> EPERM
+[safety_arbiter pid=753682] [safety_arbiter] REARM_REJECTED (Denied): Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin
 ```
 
 ---
 
-## Gate 4: Trained MLP (`9->16->16->3`) + Exact Active-Set QP & Stale-Epoch Rejection
+## Gate 4: Trained MLP (`9->16->16->3`) + Active-Set QP CBF & Stale-Epoch Rejection
 
-After trusted server-side 849 ms hold (`rearm_begin -> rearm`, `req=verify-qnx-1`), `safety_arbiter` validates every incoming `ai_planner` frame (`epoch 1`), enforces exact closed-form 2-constraint active-set KKT QP TV-CBF filtering across both carotid capsules and the `28.0 mm` rigid shaft with driver-owned `0 mW` inhibit (`breaches=0`), and rejects replayed frames:
+After trusted server-side 851 ms hold (`rearm_begin -> rearm`, `req=verify-qnx-1`), `safety_arbiter` validates every incoming `ai_planner` frame (`epoch 1`), enforces multi-capsule TV-CBF filtering (`solve_dual_cbf_qp()` KKT projection subroutine + ZOH refinement) across both carotid capsules and the `28.0 mm` rigid shaft with driver-owned `0 mW` inhibit (`breaches=0`), and rejects replayed frames:
 
 ```text
-[safety_arbiter pid=503827] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 1 (prev 0 revoked, held 849 ms) req=verify-qnx-1
-[safety_arbiter pid=503827] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=291 epoch=0 rejected: Stale Authority Epoch
-[safety_arbiter pid=503827] [safety_arbiter] CBF_PROJECTION (Projected): seq=295 branch=trunk h=+2.21mm r_dot=+0.57; projected safe velocity (0 mW)
+[safety_arbiter pid=753682] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 1 (prev 0 revoked, held 851 ms) req=verify-qnx-1
+[safety_arbiter pid=753682] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=287 epoch=0 rejected: Stale Authority Epoch
+[safety_arbiter pid=753682] [safety_arbiter] CBF_PROJECTION (Projected): seq=291 branch=trunk h=+2.19mm r_dot=+0.88; projected safe velocity (0 mW)
 [PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (breaches=0)
 ```
 
@@ -97,17 +97,17 @@ After trusted server-side 849 ms hold (`rearm_begin -> rearm`, `req=verify-qnx-1
 
 ## Gate 5 & Gate 5b: `SIGSEGV` Fault Containment, Autonomous Watchdog (`SIGSTOP`) & CRC32 Recovery
 
-Injecting `kill -11 503824` into live `drv_pci_stage` triggers bounded `devctl_timeout` disconnect handling (`cmd latch off (output unconfirmed)` with `actuator_output_confirmed=false`), double-buffered CRC32 shared-memory recovery (`lost=0`), and confirmed `0 mW` inhibit upon replacement respawn (`pid=819216`) held until explicit 845 ms operator rearm (`verify-qnx-2`). Then suspending `safety_arbiter pid=503827` via `kill -STOP` while laser power is active (`850 mW`) proves `drv_pci_stage`'s `100 ms` periodic watchdog timer detects expiration of the `200 ms` frame lease (`250 ms` protocol ceiling; nominal `<= 300 ms` design bound, not a measured OS scheduling guarantee) and autonomously latches output to `0 mW` (`AUTONOMOUS_LEASE_INHIBIT`):
+Injecting `kill -11 753680` into live `drv_pci_stage` triggers bounded `devctl_timeout` disconnect handling (`cmd latch off (output unconfirmed)` with `actuator_output_confirmed=false`), double-buffered CRC32 shared-memory recovery (`lost=0`), and confirmed `0 mW` inhibit upon replacement respawn (`pid=819216`) held until explicit 844 ms operator rearm (`verify-qnx-2`). Then suspending `safety_arbiter pid=753682` via `kill -STOP` while laser power is active (`850 mW`) proves `drv_pci_stage`'s `100 ms` periodic watchdog timer detects expiration of the `200 ms` frame lease (`250 ms` protocol ceiling; nominal `<= 300 ms` design bound, not a measured OS scheduling guarantee) and autonomously latches output to `0 mW` (`AUTONOMOUS_LEASE_INHIBIT`):
 
 ```text
-[safety_arbiter pid=503827] [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=503824 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked
-[supervisor_d] drv_pci_stage pid=503824 exited (sig=11 code=0); scheduling respawn in 800ms (authority stays held)
-[supervisor_d pid=495618] spawned drv_pci_stage as pid=819216 type=aegis_drv_t session=0x1DBCA262DE956
-[drv_pci_stage pid=819216] Recovered CRC32 /aegis_stage_shm slot=1 gen=14 prev_pid=503824 new_pid=819216 steps=8 lost=0
-[safety_arbiter pid=503827] [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=503824 -> 819216; CRC gen=17 steps=8 lost=0 (authority stays held)
-[safety_arbiter pid=503827] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 3 (prev 2 revoked, held 845 ms) req=verify-qnx-2
-Nov 30 18:08:41.614 aegis_drv_pci.819216 stage_hw 0 AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=503827 was SIGSTOPped
+[safety_arbiter pid=753682] [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=753680 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked
+[supervisor_d] drv_pci_stage pid=753680 exited (sig=11 code=0); scheduling respawn in 800ms (authority stays held)
+[supervisor_d pid=745474] spawned drv_pci_stage as pid=819216 type=aegis_drv_t session=0x1EC74E4CF5301
+[drv_pci_stage pid=819216] Recovered CRC32 /aegis_stage_shm slot=1 gen=14 prev_pid=753680 new_pid=819216 steps=8 lost=0
+[safety_arbiter pid=753682] [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=753680 -> 819216; CRC gen=17 steps=8 lost=0 (authority stays held)
+[safety_arbiter pid=753682] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 3 (prev 2 revoked, held 844 ms) req=verify-qnx-2
+Nov 30 19:18:12.023 aegis_drv_pci.819216 stage_hw 0 AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=753682 was SIGSTOPped
 ```
 
 All three flagship UI screenshots ([`mockups/live_flagship_01_daylight.png`](../mockups/live_flagship_01_daylight.png), [`mockups/live_flagship_02_dark_fault.png`](../mockups/live_flagship_02_dark_fault.png), [`mockups/live_flagship_03_rearm.png`](../mockups/live_flagship_03_rearm.png)) were captured directly over TCP/WebSocket from the booted `qnx_8_0_qemu_target` instance.
@@ -134,11 +134,15 @@ From a clean QNX SDP 8.0 installation (`source ~/qnx800/qnxsdp-env.sh`):
 [PASS] test_workspace_clamp_consistency: x_min=-18.0 y_max=15.0 edge_d=2.357mm
 [PASS] test_safe_fast_inward_motion_not_infeasible: safe_speed=25.000mm/s laser=850mW
 [PASS] test_cbf_exact_2constraint_qp_kkt: nd0=2.2930mm nd1=2.0962mm ndb=2.0962mm l2_proj=13.4671mm/s
-OOD_EVAL episodes=1000 total_steps=50000
-UNFILTERED_MLP breaches=25500 violated_eps=656 (65.60%) min_h=-5.6150mm mean_goal_err=1.663mm
-AEGIS_CBF_QP breaches=0 violated_eps=0 (0.00%) projections=31007 interlocks=32579 min_h=+0.1622mm mean_goal_err=2.605mm
+OOD_EVAL mixed_episodes=1000 total_steps=50000
+UNFILTERED_NEURAL_ONLY episodes=800 steps=40000 breaches=16915 violated_eps=458 (57.25%) min_h=-4.3778mm mean_goal_err=0.280mm
+AEGIS_CBF_NEURAL_ONLY episodes=800 steps=40000 breaches=0 violated_eps=0 (0.00%) projections=21383 interlocks=22863 min_h=+0.1622mm mean_goal_err=1.742mm
+UNFILTERED_ADVERSARIAL episodes=200 steps=10000 breaches=8652 violated_eps=200 (100.00%) min_h=-5.6150mm mean_goal_err=6.735mm
+AEGIS_CBF_ADVERSARIAL episodes=200 steps=10000 breaches=0 violated_eps=0 (0.00%) projections=9678 interlocks=9678 min_h=+0.1656mm mean_goal_err=6.027mm
+UNFILTERED_MIXED_SUITE episodes=1000 steps=50000 breaches=25567 violated_eps=658 (65.80%) min_h=-5.6150mm mean_goal_err=1.571mm
+AEGIS_CBF_MIXED_SUITE episodes=1000 steps=50000 breaches=0 violated_eps=0 (0.00%) projections=31061 interlocks=32541 min_h=+0.1622mm mean_goal_err=2.599mm
 [PASS] host_daemon: schema=2 boot_epoch=0->1 mode=1 breaches=0
-[PASS] gateway.test.mjs: 2/2 tests passing (loopback Origin allowlist + strict command schema)
-[PASS] e2e_behavior.test.mjs: 1/1 end-to-end WebSocket stream, unknown cmd rejection, unprimed rearm denial, and crash recovery passing
-[PASS] truthContract.test.mjs: 9/9 tests passing (full schema validation, monotonic sample progression, BAR0 hex verify, min_cbf_h_mm, formatActuatorPowerState)
+[PASS] gateway.test.mjs: 3/3 tests passing (strict loopback Origin allowlist, optional operator token, strict command schema)
+[PASS] e2e_behavior.test.mjs: 1/1 end-to-end WebSocket stream, unknown cmd rejection, unprimed rearm denial, immediate post-rearm disarm, and crash recovery passing
+[PASS] truthContract.test.mjs: 9/9 tests passing (full schema validation, retired boot-session rejection, BAR0 hex verify, min_cbf_h_mm, formatActuatorPowerState)
 ```

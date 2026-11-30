@@ -9,6 +9,7 @@ import {
   classifySource,
   isValidTelemetryPacket,
   REARM_TIMEOUT_MS,
+  shouldAcceptBootSession,
 } from "../lib/truthContract";
 
 const WS_URL = import.meta.env.VITE_AEGIS_WS_URL || "ws://127.0.0.1:8081";
@@ -24,6 +25,7 @@ export function useAegisTelemetry() {
   const [rearmNotice, setRearmNotice] = useState<string | null>(null);
   const lastPacketAtRef = useRef<number>(0);
   const lastBootRef = useRef<string>("");
+  const retiredBootSessionsRef = useRef<Set<string>>(new Set());
   const lastTicksRef = useRef<number>(-1);
   const lastEventSeqRef = useRef<number>(-1);
   const lastElapsedRef = useRef<number>(-1);
@@ -63,6 +65,15 @@ export function useAegisTelemetry() {
           const parsed: unknown = JSON.parse(String(ev.data));
           if (!isValidTelemetryPacket(parsed)) return;
           const data = parsed;
+          if (
+            !shouldAcceptBootSession(
+              lastBootRef.current || null,
+              retiredBootSessionsRef.current,
+              data.boot_session
+            )
+          ) {
+            return;
+          }
           if (lastBootRef.current === data.boot_session) {
             if (
               data.total_control_ticks < lastTicksRef.current ||
@@ -79,10 +90,12 @@ export function useAegisTelemetry() {
               return;
             }
           }
-          lastPacketAtRef.current = performance.now();
+          const nowMs = performance.now();
+          lastPacketAtRef.current = nowMs;
           setSampleAgeMs(0);
 
           if (lastBootRef.current && lastBootRef.current !== data.boot_session) {
+            retiredBootSessionsRef.current.add(lastBootRef.current);
             setTrail([]);
             setHistory([]);
           }
@@ -96,6 +109,9 @@ export function useAegisTelemetry() {
 
           const sample: BarrierSample = {
             elapsed_ms: data.elapsed_ms,
+            rx_ms: nowMs,
+            authority_epoch: data.authority_epoch,
+            motion_mode: data.motion_mode,
             signed_dist_mm: data.signed_dist_mm,
             cbf_h_mm: data.cbf_h_mm,
             carotid_radius_mm: data.carotid_radius_mm,
@@ -106,7 +122,9 @@ export function useAegisTelemetry() {
             cbf_active: Boolean(data.cbf_active),
             infeasible_hold: Boolean(data.infeasible_hold),
           };
-          setHistory((prev) => [...prev.slice(-(MAX_HISTORY_SAMPLES - 1)), sample]);
+          setHistory((prev) =>
+            [...prev, sample].filter((s) => (s.rx_ms ?? nowMs) >= nowMs - 10000).slice(-MAX_HISTORY_SAMPLES)
+          );
 
           if (data.driver_online) {
             setTrail((prev) => {
@@ -198,7 +216,10 @@ export function useAegisTelemetry() {
     const payload = {
       schema_version: 2,
       truth_contract: "aegis-cbf-v2",
-      source_verified: sourceInfo.isLiveQnx,
+      source_reported_qnx: sourceInfo.isLiveQnx,
+      freshness_basis: "client_receive_clock",
+      provenance_note:
+        "Target-reported schema field over local QEMU/loopback bridge; not cryptographically attested",
       exported_at: new Date().toISOString(),
       freshness: classifyFreshness(wsConnected, Boolean(snapshot), sampleAgeMs),
       sample_age_ms: snapshot ? sampleAgeMs : null,

@@ -2,9 +2,9 @@
 
 **Estimated Lab Time:** 45 minutes | **Target:** QNX SDP 8.0 (`x86_64` QEMU / hardware) | **Repository:** [princejain756/aegis-cbf](https://github.com/princejain756/aegis-cbf)
 
-This standalone tutorial teaches you how to isolate an untrusted AI motion planner (trained `9->16->16->3` `tanh` MLP + APF in `ai_planner`, `65.60%` OOD episode breach rate unfiltered) from simulated surgical actuator hardware on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, privileged-band `SCHED_FIFO` priority partitioning (`72f > 68f > 63 > 10`), `_NTO_CHF_FIXED_PRIORITY` resource manager channels, split resource managers, kernel-attested caller identity checks, trusted server-side 750 ms operator hold verification, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and an exact closed-form 2-constraint active-set KKT QP Time-Varying Control Barrier Function (TV-CBF) filter.
+This standalone tutorial teaches you how to isolate an untrusted AI motion planner (trained `9->16->16->3` `tanh` MLP in `ai_planner`: `57.25%` pure neural OOD breach rate unfiltered, `65.80%` combined mixed suite) from simulated surgical actuator hardware on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, privileged-band `SCHED_FIFO` priority partitioning (`72f > 68f > 63 > 10`), `_NTO_CHF_FIXED_PRIORITY` resource manager channels, split resource managers, kernel-attested caller identity checks, trusted server-side 750 ms operator hold verification, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and a sampled-data multi-capsule TV-CBF filter (`solve_dual_cbf_qp()` KKT projection subroutine plus ZOH refinement heuristic).
 
-> **Research & Compliance Notice:** This guide uses synthetic surgical carotid geometry, simulated actuator power telemetry, and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. It is not a medical device. Per QNX Software Systems EULA Section 4.6(i), all benchmarks or timing discussions reflect functional correctness invariants and capability boundaries only, with zero OS or middleware latency comparisons.
+> **Research & Scope Notice:** This guide uses synthetic surgical carotid geometry, simulated actuator power telemetry, and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. It is not a medical device. Published benchmarks and timing discussions cover AEGIS-CBF application correctness invariants and capability boundaries in a non-commercial QEMU hackathon setting only, with zero QNX OS or middleware latency comparisons.
 
 ---
 
@@ -193,7 +193,7 @@ int rc = devctl(g_arb.drv_fd, DCMD_AEGIS_HW_ACTUATE, &hw, sizeof(hw), NULL);
 Real end-effectors have rigid geometry, and vessels pulsate over time (`r(t)`). AEGIS-CBF avoids point-mass simplifications:
 
 - **Carotid Bifurcation + 28 mm Laser Shaft SDF**: `aegis_bifurcation_probe_sdf()` computes exact 3D segment-to-segment distance between the `[tip, tip + 28 mm * u_axis]` laser probe and both pulsing capsules (`trunk R_0=3.20 mm`, `branch R_0=2.35 mm`, `1.15 Hz`).
-- **Exact Closed-Form 2-Constraint Active-Set KKT QP + ZOH Swept Refinement**:
+- **Closed-Form 2-Constraint Active-Set KKT QP Subroutine + ZOH Refinement Heuristic**:
 ```c
 /* Evaluates 0-active, 1-active (2 candidates), and 2-active Gram-matrix KKT QP */
 double u_qp[3];
@@ -229,12 +229,12 @@ source ~/qnx800/qnxsdp-env.sh
 [PASS] Gate 1 & Gate 2: QNX 8.0 processes, SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
 [PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (breaches=0)
-[PASS] Gate 5: SIGSEGV pid 503824 -> 819216, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=503827 was SIGSTOPped
+[PASS] Gate 5: SIGSEGV pid 753680 -> 819216, 0 lost steps, CRC valid, held until rearm
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=753682 was SIGSTOPped
 ```
 
 **Final Self-Check Rubric:**
 - [ ] All 5 `pidin` processes run under distinct confined `secpol` types with `drv_pci_stage` (`72f`) and `safety_arbiter` (`68f`) isolated above the `1..63` unprivileged band via `_NTO_CHF_FIXED_PRIORITY`.
 - [ ] `ai_planner` returns `EPERM` on all 4 negative probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`, and `SCHED_FIFO:68`).
 - [ ] `kill -11` revokes authority and recovers `/aegis_stage_shm` with `lost_encoder_steps == 0` while remaining `MOTION_INHIBITED`.
-- [ ] C11 invariant suite records `10/10` passes (`50,000` steps `min_h = +0.1636 mm`, `breaches = 0`) and `1,000`-episode OOD eval drops trained MLP violations from `65.60%` to `0.00%`.
+- [ ] C11 invariant suite records `10/10` passes (`50,000` steps `min_h = +0.1636 mm`, `breaches = 0`) and `1,000`-episode OOD eval drops policy violations from `57.25%` (`458/800` neural-only) and `65.80%` (`658/1,000` mixed) to `0.00%` (`0/1,000`).

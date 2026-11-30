@@ -24,6 +24,9 @@ export type ActiveBranchCode = 0 | 1;
 
 export interface BarrierSample {
   elapsed_ms: number;
+  rx_ms?: number;
+  authority_epoch?: number;
+  motion_mode?: AegisTelemetrySnapshot["motion_mode"];
   signed_dist_mm: number;
   cbf_h_mm: number;
   carotid_radius_mm: number;

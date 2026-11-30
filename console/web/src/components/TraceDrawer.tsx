@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, X } from "lucide-react";
+import { CheckCircle2, Circle, Download, X } from "lucide-react";
 import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
 import {
   classifySource,
@@ -8,10 +8,19 @@ import {
   verifyBar0Liveness,
 } from "../lib/truthContract";
 
+export interface VerificationMilestones {
+  armed: boolean;
+  cbfFiltered: boolean;
+  faultInjected: boolean;
+  recoveredZeroLoss: boolean;
+  secpolDenied: boolean;
+}
+
 interface TraceDrawerProps {
   open: boolean;
   snapshot: AegisTelemetrySnapshot | null;
   freshness?: FeedFreshness;
+  milestones?: VerificationMilestones;
   onClose: () => void;
   onExportTrace: () => void;
 }
@@ -31,7 +40,14 @@ function statusClass(status: "Match" | "Mismatch" | "Not sampled"): string {
   return "text-[var(--text-meta)]";
 }
 
-export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onExportTrace }: TraceDrawerProps) {
+export function TraceDrawer({
+  open,
+  snapshot,
+  freshness = "fresh",
+  milestones,
+  onClose,
+  onExportTrace,
+}: TraceDrawerProps) {
   const [tab, setTab] = useState<TabId>("event_log");
 
   useEffect(() => {
@@ -59,7 +75,7 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
     <aside
       data-testid="trace-drawer"
       aria-label="Diagnostics and trace inspector"
-      className="w-full sm:w-[420px] shrink-0 h-full border-t sm:border-t-0 sm:border-l border-[var(--border-line)] bg-[var(--bg-surface)] flex flex-col overflow-hidden"
+      className="w-full sm:w-[376px] shrink-0 h-full border-t sm:border-t-0 sm:border-l border-[var(--border-line)] bg-[var(--bg-surface)] flex flex-col overflow-hidden"
     >
       {/* Sticky 46px header */}
       <div className="h-[46px] px-4 border-b border-[var(--border-line)] flex items-center justify-between gap-2 shrink-0">
@@ -69,27 +85,14 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
             {sourceInfo.drawerLabel}
           </span>
         </div>
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            data-testid="export-audit-json"
-            onClick={onExportTrace}
-            disabled={!snapshot}
-            title="Export audit JSON"
-            className="h-8 px-2 rounded-md flex items-center gap-1 text-[11px] font-medium border border-[var(--border-line)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            Export JSON
-          </button>
-          <button
-            type="button"
-            aria-label="Close diagnostics"
-            onClick={onClose}
-            className="h-8 w-8 rounded-md flex items-center justify-center hover:bg-[var(--bg-subtle)] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <button
+          type="button"
+          aria-label="Close diagnostics"
+          onClick={onClose}
+          className="h-8 w-8 rounded-md flex items-center justify-center hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0"
+        >
+          <X className="w-4 h-4" />
+        </button>
       </div>
 
       {/* Distinct tabs */}
@@ -118,29 +121,43 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
         ))}
       </div>
 
-      {/* Scrollable body */}
-      <div className="flex-1 overflow-y-auto p-4 text-[12px]">
-        {tab === "event_log" && (
-          <div className="flex flex-col gap-3">
-            {isInhibited && rootFault && (
-              <div className="rounded-md border border-[#A72D26]/35 bg-[#A72D26]/8 dark:border-[#EE8A82]/35 dark:bg-[#EE8A82]/10 p-3 flex flex-col gap-1">
-                <div className="flex items-center justify-between text-[11px] font-semibold text-[#A72D26] dark:text-[#EE8A82]">
-                  <span>{freshness === "fresh" ? "CAUSE OF INHIBIT" : "LAST OBSERVED CAUSE (STALE)"}</span>
-                  <span className="numeral">{formatElapsed(rootFault.elapsed_ms)} · #{rootFault.seq}</span>
+      {/* Scrollable body with fixed bottom gradient mask */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div className="drawer-scroll flex-1 overflow-y-scroll p-3.5 pb-4 text-[12px]">
+          {tab === "event_log" && (
+            <div className="flex flex-col gap-2.5">
+              {isInhibited && rootFault && (
+                <div className="rounded-md border border-[#991B1B]/35 bg-[#991B1B]/8 dark:border-[#EE8A82]/35 dark:bg-[#EE8A82]/10 p-2.5 flex flex-col gap-1">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-[#991B1B] dark:text-[#EE8A82]">
+                    <span>{freshness === "fresh" ? "CAUSE OF INHIBIT" : "LAST OBSERVED CAUSE (STALE)"}</span>
+                    <span className="numeral">{formatElapsed(rootFault.elapsed_ms)} (#{rootFault.seq})</span>
+                  </div>
+                  <div className="text-[12.5px] font-medium text-[var(--text-ink)]">
+                    {rootFault.detail}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] numeral">
+                    BAR0 ID {bar0Id.observed} ({bar0Id.status}) / {formatCheckpointStatus(snapshot)}
+                  </div>
                 </div>
-                <div className="text-[13px] font-medium text-[var(--text-ink)]">
-                  {rootFault.detail}
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)] numeral">
-                  BAR0 ID {bar0Id.observed} ({bar0Id.status}) · {formatCheckpointStatus(snapshot)}
-                </div>
-              </div>
-            )}
+              )}
 
-            <div className="grid grid-cols-3 gap-2 border-b border-[var(--border-line)] pb-2.5">
+              {snapshot && snapshot.revoked_epoch > 0 && (
+                <div className="rounded border border-[var(--border-line)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] numeral flex flex-col gap-0.5">
+                  <span className="text-[var(--text-meta)] uppercase text-[10px]">Epoch chain</span>
+                  <span className="font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
+                    {isInhibited
+                      ? `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} held`
+                      : snapshot.receipt?.prev_epoch && snapshot.receipt.prev_epoch > snapshot.revoked_epoch
+                        ? `E${snapshot.revoked_epoch} revoked → E${snapshot.receipt.prev_epoch} held/revoked → E${snapshot.authority_epoch} granted`
+                        : `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} granted`}
+                  </span>
+                </div>
+              )}
+
+            <div className="grid grid-cols-[0.8fr_0.8fr_1.4fr] gap-2 border-b border-[var(--border-line)] pb-2">
               <div>
-                <div className="text-[11px] text-[var(--text-meta)]">Active epoch</div>
-                <div className="numeral font-semibold">
+                <div className="text-[10.5px] text-[var(--text-meta)]">Active epoch</div>
+                <div className="numeral text-[11.5px] font-semibold whitespace-nowrap">
                   {!snapshot
                     ? "Not sampled"
                     : freshness !== "fresh"
@@ -151,49 +168,108 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-[var(--text-meta)]">Revoked epoch</div>
-                <div className="numeral text-[var(--text-muted)]">
+                <div className="text-[10.5px] text-[var(--text-meta)]">Fault-revoked</div>
+                <div className="numeral text-[11.5px] text-[var(--text-muted)] whitespace-nowrap">
                   {snapshot?.revoked_epoch ? `Epoch ${snapshot.revoked_epoch}` : "None"}
                 </div>
               </div>
-              <div>
-                <div className="text-[11px] text-[var(--text-meta)]">Last grant</div>
-                <div className="numeral text-[var(--text-muted)] truncate">
-                  {snapshot?.receipt?.request_id || "Initial arm"}
+              <div className="min-w-0">
+                <div className="text-[10.5px] text-[var(--text-meta)]">Last grant</div>
+                <div className="numeral text-[11.5px] text-[var(--text-muted)] whitespace-nowrap truncate">
+                  {snapshot?.receipt?.new_epoch
+                    ? `E${snapshot.receipt.new_epoch} (${snapshot.receipt.request_id || "Initial"})`
+                    : "None"}
                 </div>
               </div>
             </div>
 
-            <div className="text-[11px] text-[var(--text-meta)]">
-              Time origin: process boot (+00:00.000) · monotonic clock
+            <div className="recessed-well rounded-md px-2.5 py-2 grid grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
+              <div className="flex flex-col gap-0.5 border-r border-[var(--border-line)] pr-3 min-w-0">
+                <span className="text-[var(--text-meta)] uppercase text-[10px]">Boot session</span>
+                <span className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
+                  {snapshot?.boot_session || "offline"}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5 min-w-0">
+                <span className="text-[var(--text-meta)] uppercase text-[10px]">Plan → Act seq</span>
+                <span className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap">
+                  {snapshot ? `#${snapshot.last_planner_seq} → #${snapshot.last_actuated_seq}` : "N/A"}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5 border-r border-[var(--border-line)] pr-3 min-w-0">
+                <span className="text-[var(--text-meta)] uppercase text-[10px]">CBF / Total ticks</span>
+                <span className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap">
+                  {snapshot ? `${snapshot.cbf_projections_count} / ${snapshot.total_control_ticks}` : "N/A"}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5 min-w-0">
+                <span className="text-[var(--text-meta)] uppercase text-[10px]">Role / Rearm denials</span>
+                <span className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap">
+                  {snapshot
+                    ? `${snapshot.arbiter_role_denials_count ?? 0} / ${snapshot.rearm_rejections_count ?? 0}`
+                    : "N/A"}
+                </span>
+              </div>
             </div>
 
             <div className="divide-y divide-[var(--border-line)]">
               {events.map((ev) => (
-                <div key={ev.seq} className="py-2 flex flex-col gap-1">
-                  <div className="grid grid-cols-[84px_1fr_auto] items-center gap-2">
-                    <span className="numeral text-[11px] text-[var(--text-meta)]">
+                <div key={ev.seq} className="py-1.5 flex flex-col gap-0.5">
+                  <div className="grid grid-cols-[78px_1fr_auto] items-center gap-2">
+                    <span className="numeral text-[10.5px] text-[var(--text-meta)]">
                       {formatElapsed(ev.elapsed_ms)}
                     </span>
-                    <span className="numeral text-[12px] font-medium text-[var(--text-muted)] truncate">
-                      {ev.source} · #{ev.seq}
+                    <span className="numeral text-[11px] font-medium text-[var(--text-muted)] truncate">
+                      {ev.source} (#{ev.seq})
                     </span>
                     <span
                       className={`text-[11px] font-semibold ${
                         ev.outcome === "Denied" || ev.outcome === "Inhibited"
-                          ? "text-[#A72D26] dark:text-[#EE8A82]"
-                          : ev.outcome === "Verified" || ev.outcome === "Allowed"
-                            ? "text-[#13675D] dark:text-[#67C4B4]"
-                            : "text-[#8A5A00] dark:text-[#E0AE58]"
+                          ? "text-[#991B1B] dark:text-[#EE8A82]"
+                          : ev.outcome === "Verified" || ev.outcome === "Allowed" || ev.outcome === "Active"
+                            ? "text-[#0F5E54] dark:text-[#67C4B4]"
+                            : "text-[#7A4800] dark:text-[#E0AE58]"
                       }`}
                     >
                       {ev.outcome}
                     </span>
                   </div>
-                  <div className="text-[13px] text-[var(--text-ink)]">{ev.detail}</div>
+                  <div className="text-[12.5px] leading-[17px] text-[var(--text-ink)]">{ev.detail}</div>
                 </div>
               ))}
             </div>
+
+            {milestones && (
+              <div
+                data-testid="judge-checklist"
+                className="rounded border border-[var(--border-line)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[10.5px] flex flex-col gap-1"
+              >
+                <span className="text-[10px] font-medium uppercase tracking-[0.04em] text-[var(--text-meta)]">
+                  Test milestones
+                </span>
+                <div className="grid grid-cols-3 gap-x-2 gap-y-1">
+                  {[
+                    { label: "1. Arm", ok: milestones.armed },
+                    { label: "2. CBF", ok: milestones.cbfFiltered },
+                    { label: "3. Crash", ok: milestones.faultInjected },
+                    { label: "4. CRC", ok: milestones.recoveredZeroLoss },
+                    { label: "5. secpol", ok: milestones.secpolDenied },
+                  ].map((item) => (
+                    <span
+                      key={item.label}
+                      className={`inline-flex items-center gap-1 whitespace-nowrap ${
+                        item.ok
+                          ? "text-[#0F5E54] dark:text-[#67C4B4] font-semibold"
+                          : "text-[var(--text-meta)]"
+                      }`}
+                    >
+                      {item.ok ? <CheckCircle2 className="w-3 h-3" /> : <Circle className="w-3 h-3" />}
+                      {item.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -310,7 +386,7 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
         {tab === "raw_trace" && (
           <div className="flex flex-col gap-3">
             <div className="text-[12px] text-[var(--text-meta)] border-b border-[var(--border-line)] pb-2">
-              EULA §4.6(i) scope: application correctness invariants only; zero OS timing or latency benchmarks.
+              Evaluation scope: application correctness invariants only; zero OS timing or latency benchmarks. Target-reported fields are not cryptographically attested.
             </div>
             <pre className="numeral text-[12px] leading-[18px] bg-[var(--bg-subtle)] p-3 rounded-md overflow-x-auto">
               {snapshot
@@ -333,6 +409,25 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
             </pre>
           </div>
         )}
+      </div>
+      </div>
+      <div className="shrink-0 border-t border-[var(--border-line)] bg-[var(--bg-subtle)] px-3.5 py-1.5 text-[11px] text-[var(--text-muted)] flex items-center justify-between gap-2">
+        <span className="truncate">
+          {tab === "event_log"
+            ? `${events.length} buffered events (scroll ↓ · latest #${events[0]?.seq ?? 0})`
+            : `Diagnostics · ${tab}`}
+        </span>
+        <button
+          type="button"
+          data-testid="export-audit-json"
+          onClick={onExportTrace}
+          disabled={!snapshot}
+          title="Export audit JSON"
+          className="h-6 px-2 rounded flex items-center gap-1 text-[11px] font-medium border border-[var(--border-line)] bg-[var(--bg-surface)] hover:bg-[var(--bg-canvas)] disabled:opacity-40 cursor-pointer shrink-0"
+        >
+          <Download className="w-3 h-3" />
+          Export JSON
+        </button>
       </div>
     </aside>
   );

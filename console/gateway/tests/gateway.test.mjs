@@ -1,13 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isAllowedOrigin, validateCommandMessage } from "../server.mjs";
+import { isAllowedOrigin, isAuthorizedRequest, validateCommandMessage } from "../server.mjs";
 
-test("isAllowedOrigin allows loopback origins and rejects external origins", () => {
+test("isAllowedOrigin allows loopback origins and rejects empty or external origins", () => {
   assert.equal(isAllowedOrigin("http://127.0.0.1:4173"), true);
   assert.equal(isAllowedOrigin("http://localhost:5173"), true);
-  assert.equal(isAllowedOrigin(""), true);
+  assert.equal(isAllowedOrigin(""), false);
+  assert.equal(isAllowedOrigin("", { allowEmptyOrigin: true }), true);
   assert.equal(isAllowedOrigin("https://evil.example.com"), false);
   assert.equal(isAllowedOrigin("not a url"), false);
+});
+
+test("isAuthorizedRequest validates optional operator bearer/query token", () => {
+  assert.equal(isAuthorizedRequest({ headers: {}, url: "/" }, ""), true);
+  assert.equal(
+    isAuthorizedRequest({ headers: { authorization: "Bearer sec-123" }, url: "/" }, "sec-123"),
+    true
+  );
+  assert.equal(
+    isAuthorizedRequest({ headers: {}, url: "/?token=sec-123" }, "sec-123"),
+    true
+  );
+  assert.equal(isAuthorizedRequest({ headers: {}, url: "/" }, "sec-123"), false);
+  assert.equal(
+    isAuthorizedRequest({ headers: { authorization: "Bearer wrong" }, url: "/" }, "sec-123"),
+    false
+  );
 });
 
 test("validateCommandMessage enforces strict allowlist, bounds, and readOnly guard", () => {

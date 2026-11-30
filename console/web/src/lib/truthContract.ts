@@ -42,22 +42,22 @@ export function classifySource(
   if (src === "qnx_8_0_qemu_target" || src === "qnx_8_0_target") {
     return {
       kind: "qnx_target",
-      headerBadge: "QNX 8.0 QEMU Target · Non-Clinical",
-      drawerLabel: "QNX 8.0 Verified",
+      headerBadge: "QNX 8.0 QEMU Target (Non-Clinical)",
+      drawerLabel: "QNX 8.0 Reported",
       isLiveQnx: true,
     };
   }
   if (src === "host_c11_reference") {
     return {
       kind: "host_reference",
-      headerBadge: "Host C11 Reference · Non-Clinical",
+      headerBadge: "Host C11 Reference (Non-Clinical)",
       drawerLabel: "Host C11 Sim",
       isLiveQnx: false,
     };
   }
   return {
     kind: "unverified",
-    headerBadge: src ? `Target (${src}) · Non-Clinical` : "Target Disconnected · Non-Clinical",
+    headerBadge: src ? `Target (${src}) (Non-Clinical)` : "Target Disconnected (Non-Clinical)",
     drawerLabel: src ? `Target (${src})` : "No telemetry stream",
     isLiveQnx: false,
   };
@@ -203,8 +203,59 @@ function isFiniteNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+function isNonNegNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
 function isVec3(v: unknown): v is [number, number, number] {
   return Array.isArray(v) && v.length === 3 && v.every(isFiniteNum);
+}
+
+export function isValidEventRow(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const ev = raw as Record<string, unknown>;
+  return (
+    isNonNegNum(ev.seq) &&
+    isNonNegNum(ev.elapsed_ms) &&
+    typeof ev.source === "string" &&
+    typeof ev.event === "string" &&
+    typeof ev.outcome === "string" &&
+    typeof ev.detail === "string"
+  );
+}
+
+export interface CanonicalClearance {
+  dMm: number;
+  hMm: number;
+  tipMm: number;
+  shaftMm: number;
+}
+
+export function resolveCanonicalClearance(
+  snapshot:
+    | Pick<AegisTelemetrySnapshot, "signed_dist_mm" | "tip_clearance_mm" | "shaft_clearance_mm">
+    | null
+    | undefined
+): CanonicalClearance {
+  if (!snapshot) {
+    return {
+      dMm: Number.NaN,
+      hMm: Number.NaN,
+      tipMm: Number.NaN,
+      shaftMm: Number.NaN,
+    };
+  }
+  const tipMm = Number.isFinite(snapshot.tip_clearance_mm)
+    ? Number(snapshot.tip_clearance_mm.toFixed(2))
+    : Number.NaN;
+  const shaftMm = Number.isFinite(snapshot.shaft_clearance_mm)
+    ? Number(snapshot.shaft_clearance_mm.toFixed(2))
+    : Number.NaN;
+  const dMm = Number.isFinite(snapshot.signed_dist_mm)
+    ? Number(snapshot.signed_dist_mm.toFixed(2))
+    : Number.NaN;
+  const hMm = Number.isFinite(dMm) ? Number((dMm - 2.0).toFixed(2)) : Number.NaN;
+  return { dMm, hMm, tipMm, shaftMm };
 }
 
 export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnapshot {
@@ -224,7 +275,7 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
     return false;
   }
   if (
-    !isFiniteNum(obj.elapsed_ms) ||
+    !isNonNegNum(obj.elapsed_ms) ||
     !isFiniteNum(obj.signed_dist_mm) ||
     !isFiniteNum(obj.tip_clearance_mm) ||
     !isFiniteNum(obj.shaft_clearance_mm) ||
@@ -232,18 +283,19 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
     !isFiniteNum(obj.min_cbf_h_mm) ||
     !isFiniteNum(obj.cbf_psi) ||
     !isFiniteNum(obj.carotid_radius_mm) ||
-    !isFiniteNum(obj.applied_laser_mw) ||
-    !isFiniteNum(obj.authority_epoch) ||
-    !isFiniteNum(obj.revoked_epoch) ||
-    !isFiniteNum(obj.event_seq) ||
-    !isFiniteNum(obj.total_control_ticks) ||
-    !isFiniteNum(obj.lease_remaining_ms) ||
-    !isFiniteNum(obj.boundary_breaches_count) ||
-    !isFiniteNum(obj.cbf_projections_count) ||
-    !isFiniteNum(obj.driver_recoveries_count) ||
-    !isFiniteNum(obj.secpol_denials_count) ||
-    !isFiniteNum(obj.lost_encoder_steps) ||
-    !isFiniteNum(obj.ckpt_generation)
+    obj.carotid_radius_mm <= 0 ||
+    !isNonNegNum(obj.applied_laser_mw) ||
+    !isNonNegNum(obj.authority_epoch) ||
+    !isNonNegNum(obj.revoked_epoch) ||
+    !isNonNegNum(obj.event_seq) ||
+    !isNonNegNum(obj.total_control_ticks) ||
+    !isNonNegNum(obj.lease_remaining_ms) ||
+    !isNonNegNum(obj.boundary_breaches_count) ||
+    !isNonNegNum(obj.cbf_projections_count) ||
+    !isNonNegNum(obj.driver_recoveries_count) ||
+    !isNonNegNum(obj.secpol_denials_count) ||
+    !isNonNegNum(obj.lost_encoder_steps) ||
+    !isNonNegNum(obj.ckpt_generation)
   ) {
     return false;
   }
@@ -260,18 +312,62 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
   ) {
     return false;
   }
-  if (!Array.isArray(obj.events)) return false;
+  if (
+    obj.laser_latched_off === true &&
+    obj.actuator_output_confirmed === true &&
+    (obj.applied_laser_mw as number) > 0
+  ) {
+    return false;
+  }
+  if (obj.driver_online === false && obj.actuator_output_confirmed === true) {
+    return false;
+  }
+  if (
+    obj.motion_mode === "MOTION_INHIBITED" &&
+    obj.actuator_output_confirmed === true &&
+    (obj.applied_laser_mw as number) > 0
+  ) {
+    return false;
+  }
+  if (obj.active_branch !== undefined && obj.active_branch !== 0 && obj.active_branch !== 1) {
+    return false;
+  }
+  if (
+    obj.planner_mode !== undefined &&
+    (!isNonNegNum(obj.planner_mode) || obj.planner_mode > 3)
+  ) {
+    return false;
+  }
+  if (
+    (obj.planner_pid !== undefined && !isNonNegNum(obj.planner_pid)) ||
+    (obj.arbiter_pid !== undefined && !isNonNegNum(obj.arbiter_pid)) ||
+    (obj.driver_pid !== undefined && !isNonNegNum(obj.driver_pid)) ||
+    (obj.prev_driver_pid !== undefined && !isNonNegNum(obj.prev_driver_pid))
+  ) {
+    return false;
+  }
+  if (!Array.isArray(obj.events) || !obj.events.every(isValidEventRow)) return false;
   if (!obj.receipt || typeof obj.receipt !== "object" || Array.isArray(obj.receipt)) return false;
   const r = obj.receipt as Record<string, unknown>;
   if (
     typeof r.request_id !== "string" ||
-    !isFiniteNum(r.prev_epoch) ||
-    !isFiniteNum(r.new_epoch) ||
-    !isFiniteNum(r.elapsed_ms)
+    !isNonNegNum(r.prev_epoch) ||
+    !isNonNegNum(r.new_epoch) ||
+    !isNonNegNum(r.elapsed_ms)
   ) {
     return false;
   }
   return true;
+}
+
+export function shouldAcceptBootSession(
+  currentSession: string | null,
+  retiredSessions: ReadonlySet<string>,
+  incomingSession: string
+): boolean {
+  if (!incomingSession || typeof incomingSession !== "string") return false;
+  if (incomingSession === currentSession) return true;
+  return !retiredSessions.has(incomingSession);
 }
 
 export function formatViewportStatus(
@@ -300,7 +396,10 @@ export function formatHeaderEpoch(
   if (!snapshot) return "EPOCH NOT SAMPLED";
   if (freshness !== "fresh") return "EPOCH UNCONFIRMED";
   if (snapshot.motion_mode === "MOTION_INHIBITED") {
-    return `EPOCH HELD (REVOKED #${snapshot.revoked_epoch || snapshot.authority_epoch || 0})`;
+    const authEpoch = snapshot.authority_epoch ?? 0;
+    return snapshot.revoked_epoch > 0
+      ? `E${authEpoch} HELD · E${snapshot.revoked_epoch} REVOKED`
+      : `E${authEpoch} HELD`;
   }
   return `EPOCH ${snapshot.authority_epoch ?? 0} ACTIVE`;
 }
