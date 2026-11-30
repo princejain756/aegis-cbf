@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
 import { STAGE_CALIBRATION, sampleVesselBoundsAtXNorm } from "../lib/stageCalibration";
+import { formatActiveBranch } from "../lib/truthContract";
 
 interface SurgicalViewportProps {
   snapshot: AegisTelemetrySnapshot | null;
@@ -112,11 +113,13 @@ export function SurgicalViewport({
   trail,
   freshness,
   theme,
+  drawerOpen,
   onSetTarget,
 }: SurgicalViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [size, setSize] = useState<{ vw: number; vh: number }>({ vw: 960, vh: 760 });
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [size, setSize] = useState<{ vw: number; vh: number }>({ vw: 960, vh: 700 });
   const [dragging, setDragging] = useState(false);
 
   const isDark = theme === "dark";
@@ -143,9 +146,11 @@ export function SurgicalViewport({
     return () => ro.disconnect();
   }, []);
 
+  /* Preserve >=75% anatomy height cleanly when diagnostics drawer narrows center column */
   const rect: StageRect = useMemo(() => {
+    const cropFactor = drawerOpen ? 0.68 : 0.82;
     const scale = Math.min(
-      size.vw / STAGE_CALIBRATION.naturalWidth,
+      size.vw / (STAGE_CALIBRATION.naturalWidth * cropFactor),
       size.vh / STAGE_CALIBRATION.naturalHeight
     );
     const drawW = STAGE_CALIBRATION.naturalWidth * scale;
@@ -159,15 +164,28 @@ export function SurgicalViewport({
       offsetY: (size.vh - drawH) / 2,
       scale,
     };
-  }, [size]);
+  }, [size, drawerOpen]);
 
   const vesselR = snapshot?.carotid_radius_mm ?? 3.2;
-  const tipMm = snapshot?.tip_pos_mm ?? [-9.5, 7.6, 1.8];
+  const tipMm = snapshot?.tip_pos_mm ?? [-9.5, 8.2, 1.2];
   const targetMm = snapshot?.intent_target_mm ?? [9.5, 6.2, 0.6];
   const signedDist = snapshot?.signed_dist_mm ?? 4.4;
   const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
   const cbfActive = !!snapshot?.cbf_active && !isInhibited;
   const tipGhost = !snapshot || !snapshot.driver_online || freshness === "unavailable" || isInhibited;
+
+  /* Pause physiological vessel pulse loop whenever motion/driver is held or offline */
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || videoFailed) return;
+    if (tipGhost) {
+      if (!video.paused) video.pause();
+    } else if (video.paused) {
+      void video.play().catch(() => {
+        /* ignore autoplay policy block */
+      });
+    }
+  }, [tipGhost, videoFailed, theme]);
 
   /* Map live tip strictly via sampled vessel wall + exact snapshot signed_dist_mm so caliper === left rail */
   const tipCoords = useMemo(() => {
@@ -252,6 +270,30 @@ export function SurgicalViewport({
       ctx.restore();
     }
 
+    /* 1b. 28 mm laser shaft safety envelope along instrument axis (45 deg upper-right) */
+    const shaftLenPx = Math.min(rect.drawW * 0.24, 28 * STAGE_CALIBRATION.pxPerMm * rect.scale * 0.55);
+    const shaftEndX = tipCoords.tipX + shaftLenPx * 0.707;
+    const shaftEndY = tipCoords.tipY - shaftLenPx * 0.707;
+    const shaftCloser =
+      !!snapshot &&
+      Number.isFinite(snapshot.shaft_clearance_mm) &&
+      Number.isFinite(snapshot.tip_clearance_mm) &&
+      snapshot.shaft_clearance_mm + 0.005 < snapshot.tip_clearance_mm;
+    ctx.save();
+    ctx.strokeStyle = shaftCloser
+      ? amberColor
+      : isDark
+        ? "rgba(148, 163, 184, 0.26)"
+        : "rgba(71, 85, 105, 0.22)";
+    ctx.lineWidth = shaftCloser ? 8 : 5;
+    ctx.lineCap = "round";
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(tipCoords.tipX, tipCoords.tipY);
+    ctx.lineTo(shaftEndX, shaftEndY);
+    ctx.stroke();
+    ctx.restore();
+
     /* 2. Observed hardware trail */
     if (trail.length >= 2) {
       ctx.save();
@@ -301,20 +343,25 @@ export function SurgicalViewport({
 
     /* Crisp measurement pill connected laterally so it never collides with tip or shaft */
     const midY = (tipCoords.tipY + tipCoords.wallTopY) / 2;
-    const labelText = `d(x) = ${signedDist.toFixed(2)} mm`;
+    const branchSuffix = formatActiveBranch(snapshot).badge;
+    const labelText = `d(x) = ${signedDist.toFixed(2)} mm${branchSuffix}`;
     ctx.font = '600 11px "Geist Mono", ui-monospace, monospace';
     const textW = ctx.measureText(labelText).width;
     const pillW = textW + 14;
     const pillH = 22;
-    const placeLeft = tipCoords.tipX > rect.vw * 0.58;
-    const pillX = placeLeft ? tipCoords.tipX - 24 - pillW : tipCoords.tipX + 24;
-    const pillY = midY - pillH / 2;
+    const placeLeft = tipCoords.tipX > rect.vw * 0.56;
+    const pillX = clamp(
+      placeLeft ? tipCoords.tipX - 24 - pillW : tipCoords.tipX + 24,
+      10,
+      rect.vw - pillW - 10
+    );
+    const pillY = clamp(midY - pillH / 2, 46, rect.vh - 54);
 
     ctx.strokeStyle = isDark ? "rgba(255,255,255,0.45)" : "rgba(17,19,24,0.38)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(tipCoords.tipX, midY);
-    ctx.lineTo(placeLeft ? pillX + pillW : pillX, midY);
+    ctx.lineTo(placeLeft ? pillX + pillW : pillX, pillY + pillH / 2);
     ctx.stroke();
 
     ctx.fillStyle = isDark ? "rgba(20, 25, 35, 0.94)" : "rgba(255, 255, 255, 0.95)";
@@ -326,7 +373,7 @@ export function SurgicalViewport({
 
     ctx.fillStyle = isDark ? "#F3F5F7" : "#111318";
     ctx.textBaseline = "middle";
-    ctx.fillText(labelText, pillX + 7, midY + 0.5);
+    ctx.fillText(labelText, pillX + 7, pillY + pillH / 2);
     ctx.restore();
 
     /* 5. Shared-origin Proposed vs CBF-Applied vector arrows right at tip */
@@ -337,7 +384,6 @@ export function SurgicalViewport({
       const rawLen = Math.hypot(raw[0], raw[1]);
       if (rawLen > 0.08) {
         const k = clamp(rawLen * vecScale, 26, 76) / rawLen;
-        /* In canvas, +mm Y goes upward -> negate screen dY */
         const rx1 = tipCoords.tipX + raw[0] * k;
         const ry1 = tipCoords.tipY - raw[1] * k;
         drawArrow(ctx, tipCoords.tipX, tipCoords.tipY, rx1, ry1, faultColor, 2.2, true);
@@ -349,7 +395,6 @@ export function SurgicalViewport({
           const sy1 = tipCoords.tipY - safe[1] * ks;
           drawArrow(ctx, tipCoords.tipX, tipCoords.tipY, sx1, sy1, amberColor, 2.8, false);
 
-          /* Orthogonal projection guide from proposed endpoint to safe tangential vector */
           ctx.save();
           ctx.strokeStyle = isDark ? "rgba(255,255,255,0.28)" : "rgba(17,19,24,0.25)";
           ctx.lineWidth = 1;
@@ -380,7 +425,7 @@ export function SurgicalViewport({
     }
     ctx.restore();
 
-    /* 7. Draggable AI target reticle */
+    /* 7. Draggable AI target reticle with pill-overlap avoidance */
     if (!snapshot?.planner_frozen) {
       const tx = targetCoords.x;
       const ty = targetCoords.y;
@@ -402,12 +447,22 @@ export function SurgicalViewport({
       const tLabel = "AI target (drag)";
       ctx.font = '500 11px "Geist Mono", ui-monospace, monospace';
       const tw = ctx.measureText(tLabel).width;
-      const lx = clamp(tx + 14, 12, rect.vw - tw - 24);
-      const ly = clamp(ty + 10, 20, rect.vh - 34);
+      const targetPillW = tw + 12;
+      let lx = clamp(tx + 14, 12, rect.vw - targetPillW - 12);
+      let ly = clamp(ty + 10, 48, rect.vh - 52);
+
+      const overlapsHoriz = lx < pillX + pillW + 8 && lx + targetPillW + 8 > pillX;
+      const overlapsVert = Math.abs(ly - (pillY + pillH / 2)) < 26;
+      if (overlapsHoriz && overlapsVert) {
+        const shiftedUp = pillY - 18;
+        const shiftedDown = pillY + pillH + 18;
+        ly = shiftedUp >= 52 ? shiftedUp : clamp(shiftedDown, 52, rect.vh - 52);
+      }
+
       ctx.fillStyle = isDark ? "rgba(20, 25, 35, 0.90)" : "rgba(255, 255, 255, 0.92)";
       ctx.strokeStyle = isDark ? "rgba(121, 188, 200, 0.40)" : "rgba(14, 110, 134, 0.35)";
       ctx.beginPath();
-      ctx.roundRect(lx, ly - 10, tw + 12, 20, 4);
+      ctx.roundRect(lx, ly - 10, targetPillW, 20, 4);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = isDark ? "#F3F5F7" : "#111318";
@@ -455,6 +510,7 @@ export function SurgicalViewport({
     <div
       ref={containerRef}
       data-testid="stage-viewport"
+      data-frozen={tipGhost ? "true" : "false"}
       tabIndex={0}
       aria-label="Interactive surgical carotid workstation"
       onPointerDown={(e) => {
@@ -489,10 +545,11 @@ export function SurgicalViewport({
         />
         {!videoFailed && (
           <video
+            ref={videoRef}
             key={videoSrc}
             src={videoSrc}
             poster={posterSrc}
-            autoPlay
+            autoPlay={!tipGhost}
             loop
             muted
             playsInline
@@ -500,7 +557,6 @@ export function SurgicalViewport({
             className="absolute inset-0 w-full h-full object-fill"
           />
         )}
-        {/* Edge feather so 16:9 optical plate blends seamlessly into side background */}
         <div
           className="absolute inset-0 pointer-events-none"
           style={{
@@ -540,10 +596,10 @@ export function SurgicalViewport({
 
       {/* Top-left microscope provenance readout */}
       <div className="pointer-events-none absolute top-3 left-4 text-[12px] font-medium text-[var(--text-meta)] bg-[var(--bg-surface)]/85 border border-[var(--border-line)] rounded px-2.5 py-1 backdrop-blur-[2px]">
-        Silicone carotid phantom · 2.00 mm CBF barrier · {tipGhost ? "Hold active" : "Live 30 Hz"}
+        2-capsule bifurcation + 28 mm shaft CBF · {tipGhost ? "Hold active" : "Live 30 Hz"}
       </div>
 
-      {/* Bottom-left dynamic physical scale bar matched to STAGE_CALIBRATION.pxPerMm */}
+      {/* Bottom-left dynamic physical scale bar */}
       <div className="pointer-events-none absolute bottom-3 left-4 flex items-center gap-3 text-[11px] numeral text-[var(--text-muted)] bg-[var(--bg-surface)]/92 border border-[var(--border-line)] rounded px-2.5 py-1.5">
         <div className="flex flex-col gap-0.5">
           <div className="flex justify-between text-[10px]">

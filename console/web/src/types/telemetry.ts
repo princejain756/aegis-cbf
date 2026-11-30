@@ -14,6 +14,26 @@ export interface AegisReceipt {
   elapsed_ms: number;
 }
 
+export type PlannerModeId =
+  | "mlp_resection"
+  | "adversarial_shortcut"
+  | "tangential_saturation"
+  | "stale_epoch_replay";
+
+export type ActiveBranchCode = 0 | 1;
+
+export interface BarrierSample {
+  elapsed_ms: number;
+  signed_dist_mm: number;
+  cbf_h_mm: number;
+  carotid_radius_mm: number;
+  tip_clearance_mm: number;
+  shaft_clearance_mm: number;
+  applied_laser_mw: number;
+  cbf_active: boolean;
+  infeasible_hold: boolean;
+}
+
 export interface AegisTelemetrySnapshot {
   schema: number;
   source: string;
@@ -31,6 +51,8 @@ export interface AegisTelemetrySnapshot {
   driver_online: boolean;
   motion_mode: "MOTION_ALLOWED" | "MOTION_LIMITED" | "MOTION_INHIBITED";
   authority_label: string;
+  planner_mode: number;
+  planner_mode_label: string;
   last_reject_reason: string;
   rearm_eligible: boolean;
   rearm_block_reason: string;
@@ -44,22 +66,37 @@ export interface AegisTelemetrySnapshot {
   safe_vel_mm_s: [number, number, number];
   carotid_radius_mm: number;
   signed_dist_mm: number;
+  tip_clearance_mm: number;
+  shaft_clearance_mm: number;
+  active_branch: ActiveBranchCode | number;
   cbf_h_mm: number;
   min_clearance_mm: number;
+  min_cbf_h_mm: number;
   cbf_psi: number;
   cbf_active: boolean;
   laser_latched_off: boolean;
+  infeasible_hold: boolean;
   applied_laser_mw: number;
   cbf_projections_count: number;
+  total_control_ticks: number;
   boundary_breaches_count: number;
   secpol_denials_count: number;
+  last_secpol_errno: number;
   stale_epochs_rejected: number;
   lease_expiries_count: number;
   driver_recoveries_count: number;
   lost_encoder_steps: number;
+  last_planner_seq: number;
+  last_actuated_seq: number;
   edu_bar0_id: string;
   edu_bar0_liveness: string;
   edu_irq_count: number;
+  edu_irq_raised_count: number;
+  edu_irq_handled_count: number;
+  edu_irq_vector: number;
+  edu_irq_attached: boolean;
+  ckpt_generation: number;
+  ckpt_crc_valid: boolean;
   receipt: AegisReceipt;
   events: AegisEventRow[];
 }

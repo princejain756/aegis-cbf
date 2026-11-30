@@ -1,11 +1,18 @@
 import { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { Download, X } from "lucide-react";
 import type { AegisTelemetrySnapshot } from "../types/telemetry";
+import {
+  classifySource,
+  formatCheckpointStatus,
+  verifyBar0Id,
+  verifyBar0Liveness,
+} from "../lib/truthContract";
 
 interface TraceDrawerProps {
   open: boolean;
   snapshot: AegisTelemetrySnapshot | null;
   onClose: () => void;
+  onExportTrace: () => void;
 }
 
 type TabId = "event_log" | "pci_bar0" | "raw_trace";
@@ -17,7 +24,13 @@ function formatElapsed(ms: number): string {
   return `+${String(mins).padStart(2, "0")}:${rem}`;
 }
 
-export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
+function statusClass(status: "Match" | "Mismatch" | "Not sampled"): string {
+  if (status === "Match") return "text-[#13675D] dark:text-[#67C4B4]";
+  if (status === "Mismatch") return "text-[#A72D26] dark:text-[#EE8A82]";
+  return "text-[var(--text-meta)]";
+}
+
+export function TraceDrawer({ open, snapshot, onClose, onExportTrace }: TraceDrawerProps) {
   const [tab, setTab] = useState<TabId>("event_log");
 
   useEffect(() => {
@@ -31,7 +44,9 @@ export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
 
   if (!open) return null;
 
-  const isHostRef = snapshot?.source === "host_c11_reference";
+  const sourceInfo = classifySource(snapshot);
+  const bar0Id = verifyBar0Id(snapshot?.edu_bar0_id);
+  const bar0Live = verifyBar0Liveness(snapshot?.edu_bar0_liveness);
   const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
   const events = snapshot?.events ?? [];
   const rootFault =
@@ -46,24 +61,37 @@ export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
       className="w-full sm:w-[420px] shrink-0 h-full border-t sm:border-t-0 sm:border-l border-[var(--border-line)] bg-[var(--bg-surface)] flex flex-col overflow-hidden"
     >
       {/* Sticky 46px header */}
-      <div className="h-[46px] px-4 border-b border-[var(--border-line)] flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2.5">
-          <h2 className="text-[15px] font-semibold tracking-[-0.02em]">Diagnostics</h2>
-          <span className="numeral text-[12px] text-[var(--text-meta)]">
-            {isHostRef ? "Host C11 Reference (Simulated)" : "QNX 8.0 Target"}
+      <div className="h-[46px] px-4 border-b border-[var(--border-line)] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="text-[15px] font-semibold tracking-[-0.02em] shrink-0">Diagnostics</h2>
+          <span className="numeral text-[11px] text-[var(--text-meta)] truncate">
+            {sourceInfo.drawerLabel}
           </span>
         </div>
-        <button
-          type="button"
-          aria-label="Close diagnostics"
-          onClick={onClose}
-          className="h-8 w-8 rounded-md flex items-center justify-center hover:bg-[var(--bg-subtle)] cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="export-audit-json"
+            onClick={onExportTrace}
+            disabled={!snapshot}
+            title="Export audit JSON"
+            className="h-8 px-2 rounded-md flex items-center gap-1 text-[11px] font-medium border border-[var(--border-line)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export JSON
+          </button>
+          <button
+            type="button"
+            aria-label="Close diagnostics"
+            onClick={onClose}
+            className="h-8 w-8 rounded-md flex items-center justify-center hover:bg-[var(--bg-subtle)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Distinct tabs with guaranteed >=14:1 active contrast */}
+      {/* Distinct tabs */}
       <div className="px-4 py-2 border-b border-[var(--border-line)] flex items-center gap-2 shrink-0" role="tablist">
         {(
           [
@@ -103,7 +131,7 @@ export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
                   {rootFault.detail}
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] numeral">
-                  Inhibit latched on fault tick · BAR0 0x010000ED match · checkpoint delta 0 steps
+                  BAR0 ID {bar0Id.observed} ({bar0Id.status}) · {formatCheckpointStatus(snapshot)}
                 </div>
               </div>
             )}
@@ -167,7 +195,7 @@ export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
             <div className="text-[12px] text-[var(--text-muted)]">
               PCI BDF 0:2.0 (<span className="numeral">0x1234:0x11e8</span>) MMIO BAR0 via{" "}
               <span className="numeral">mmap_device_memory()</span>
-              {isHostRef ? " (Host simulation mirror)" : ""}
+              {sourceInfo.kind === "host_reference" ? " (Host simulation mirror)" : ""}
             </div>
             <table className="w-full text-left border-collapse text-[12px]">
               <thead>
@@ -183,27 +211,48 @@ export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
                 <tr>
                   <td className="py-2 pr-2">0x00</td>
                   <td className="py-2 pr-2 font-sans">EDU Card ID</td>
-                  <td className="py-2 pr-2">0x010000ED</td>
-                  <td className="py-2 pr-2">{snapshot?.edu_bar0_id ?? "Not sampled"}</td>
-                  <td className="py-2 font-sans font-semibold text-[#13675D] dark:text-[#67C4B4]">
-                    Match
+                  <td className="py-2 pr-2">{bar0Id.expected}</td>
+                  <td className="py-2 pr-2">{bar0Id.observed}</td>
+                  <td className={`py-2 font-sans font-semibold ${statusClass(bar0Id.status)}`}>
+                    {bar0Id.status}
                   </td>
                 </tr>
                 <tr>
                   <td className="py-2 pr-2">0x04</td>
                   <td className="py-2 pr-2 font-sans">Liveness XOR</td>
-                  <td className="py-2 pr-2">0x5AA50FF0</td>
-                  <td className="py-2 pr-2">{snapshot?.edu_bar0_liveness ?? "Not sampled"}</td>
-                  <td className="py-2 font-sans font-semibold text-[#13675D] dark:text-[#67C4B4]">
-                    Match
+                  <td className="py-2 pr-2">{bar0Live.expected}</td>
+                  <td className="py-2 pr-2">{bar0Live.observed}</td>
+                  <td className={`py-2 font-sans font-semibold ${statusClass(bar0Live.status)}`}>
+                    {bar0Live.status}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="py-2 pr-2">MSI</td>
+                  <td className="py-2 pr-2 font-sans">IRQ Vector</td>
+                  <td className="py-2 pr-2">Attached</td>
+                  <td className="py-2 pr-2">{snapshot ? snapshot.edu_irq_vector : "Not sampled"}</td>
+                  <td
+                    className={`py-2 font-sans font-semibold ${
+                      snapshot?.edu_irq_attached
+                        ? "text-[#13675D] dark:text-[#67C4B4]"
+                        : "text-[var(--text-meta)]"
+                    }`}
+                  >
+                    {snapshot?.edu_irq_attached ? "Attached" : "Offline"}
                   </td>
                 </tr>
                 <tr>
                   <td className="py-2 pr-2">0x60/64</td>
-                  <td className="py-2 pr-2 font-sans">INTx IRQ</td>
+                  <td className="py-2 pr-2 font-sans">IRQ Raised / Handled</td>
                   <td className="py-2 pr-2">Monotonic</td>
-                  <td className="py-2 pr-2">{snapshot?.edu_irq_count ?? 0}</td>
-                  <td className="py-2 font-sans text-[var(--text-muted)]">Active</td>
+                  <td className="py-2 pr-2">
+                    {snapshot
+                      ? `${snapshot.edu_irq_raised_count} / ${snapshot.edu_irq_handled_count}`
+                      : "0 / 0"}
+                  </td>
+                  <td className="py-2 font-sans text-[var(--text-muted)]">
+                    {snapshot?.driver_online ? "Active" : "Held"}
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -217,9 +266,15 @@ export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
                 <span className="numeral font-semibold">{snapshot?.driver_recoveries_count ?? 0}</span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-[var(--text-muted)]">Checkpoint delta across restart</span>
-                <span className="numeral font-semibold text-[#13675D] dark:text-[#67C4B4]">
-                  {snapshot?.lost_encoder_steps ?? 0} steps
+                <span className="text-[var(--text-muted)]">CRC32 slot status</span>
+                <span
+                  className={`numeral font-semibold ${
+                    snapshot?.ckpt_crc_valid
+                      ? "text-[#13675D] dark:text-[#67C4B4]"
+                      : "text-[#A72D26] dark:text-[#EE8A82]"
+                  }`}
+                >
+                  {snapshot ? formatCheckpointStatus(snapshot) : "Not sampled"}
                 </span>
               </div>
             </div>
@@ -233,12 +288,17 @@ export function TraceDrawer({ open, snapshot, onClose }: TraceDrawerProps) {
             </div>
             <pre className="numeral text-[12px] leading-[18px] bg-[var(--bg-subtle)] p-3 rounded-md overflow-x-auto">
               {[
-                `boot=${snapshot?.boot_session ?? "0x0041"} epoch=${snapshot?.authority_epoch ?? 0} seq=${snapshot?.event_seq ?? 0}`,
+                `source=${snapshot?.source ?? "disconnected"} boot=${snapshot?.boot_session || "not_sampled"} epoch=${snapshot?.authority_epoch ?? 0} seq=${snapshot?.event_seq ?? 0}`,
+                `planner_mode=${snapshot?.planner_mode ?? "unknown"} (${snapshot?.planner_mode_label ?? "Not sampled"})`,
+                `planner_seq=${snapshot?.last_planner_seq ?? 0} actuated_seq=${snapshot?.last_actuated_seq ?? 0}`,
                 `raw_vel=[${(snapshot?.raw_vel_mm_s ?? [0, 0, 0]).map((v) => v.toFixed(2)).join(", ")}] mm/s`,
                 `safe_vel=[${(snapshot?.safe_vel_mm_s ?? [0, 0, 0]).map((v) => v.toFixed(2)).join(", ")}] mm/s`,
-                `cbf_h=${snapshot ? snapshot.cbf_h_mm.toFixed(3) : "0.000"} mm psi=${snapshot ? snapshot.cbf_psi.toFixed(3) : "0.000"}`,
+                `tip_d=${snapshot ? snapshot.tip_clearance_mm.toFixed(3) : "0.000"} shaft_d=${snapshot ? snapshot.shaft_clearance_mm.toFixed(3) : "0.000"} branch=${snapshot?.active_branch ?? "--"}`,
+                `cbf_h=${snapshot ? snapshot.cbf_h_mm.toFixed(3) : "0.000"} min_h=${snapshot ? snapshot.min_cbf_h_mm.toFixed(3) : "0.000"} psi=${snapshot ? snapshot.cbf_psi.toFixed(3) : "0.000"}`,
+                `irq_vector=${snapshot?.edu_irq_vector ?? 0} raised=${snapshot?.edu_irq_raised_count ?? 0} handled=${snapshot?.edu_irq_handled_count ?? 0}`,
+                `ckpt_gen=${snapshot?.ckpt_generation ?? 0} ckpt_crc=${snapshot?.ckpt_crc_valid ? "valid" : "invalid"} lost_steps=${snapshot?.lost_encoder_steps ?? 0}`,
                 `stale_epochs_rejected=${snapshot?.stale_epochs_rejected ?? 0} lease_expiries=${snapshot?.lease_expiries_count ?? 0}`,
-                `driver_recoveries=${snapshot?.driver_recoveries_count ?? 0} secpol_denials=${snapshot?.secpol_denials_count ?? 0}`,
+                `driver_recoveries=${snapshot?.driver_recoveries_count ?? 0} secpol_denials=${snapshot?.secpol_denials_count ?? 0} errno=${snapshot?.last_secpol_errno ?? 0}`,
               ].join("\n")}
             </pre>
           </div>

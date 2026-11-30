@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import {
+  classifyFreshness,
+  classifySource,
+  formatActiveBranch,
+  formatCheckpointStatus,
+  resolveSessionMinH,
+  verifyBar0Id,
+  verifyBar0Liveness,
+} from "../src/lib/truthContract.ts";
+
+test("classifySource never defaults missing or host source to live QNX", () => {
+  const nullSrc = classifySource(null);
+  assert.equal(nullSrc.kind, "unverified");
+  assert.equal(nullSrc.isLiveQnx, false);
+
+  const hostSrc = classifySource({ source: "host_c11_reference" });
+  assert.equal(hostSrc.kind, "host_reference");
+  assert.equal(hostSrc.isLiveQnx, false);
+  assert.match(hostSrc.headerBadge, /Host C11 Reference/);
+
+  const qnxSrc = classifySource({ source: "qnx_8_0_qemu_target" });
+  assert.equal(qnxSrc.kind, "qnx_target");
+  assert.equal(qnxSrc.isLiveQnx, true);
+  assert.match(qnxSrc.headerBadge, /QNX 8\.0 QEMU Target/);
+  assert.ok(qnxSrc.drawerLabel.length <= 18);
+});
+
+test("classifyFreshness enforces 250ms fresh and 1000ms delayed cutoffs", () => {
+  assert.equal(classifyFreshness(false, true, 10), "unavailable");
+  assert.equal(classifyFreshness(true, false, 10), "unavailable");
+  assert.equal(classifyFreshness(true, true, 0), "fresh");
+  assert.equal(classifyFreshness(true, true, 250), "fresh");
+  assert.equal(classifyFreshness(true, true, 251), "delayed");
+  assert.equal(classifyFreshness(true, true, 999), "delayed");
+  assert.equal(classifyFreshness(true, true, 1000), "unavailable");
+});
+
+test("verifyBar0Id and verifyBar0Liveness reject mismatches and missing samples", () => {
+  assert.equal(verifyBar0Id("0x010000ED").status, "Match");
+  assert.equal(verifyBar0Id("0x10000ed").status, "Match");
+  assert.equal(verifyBar0Id("0xDEADBEEF").status, "Mismatch");
+  assert.equal(verifyBar0Id(undefined).status, "Not sampled");
+
+  assert.equal(verifyBar0Liveness("0x5AA50FF0").status, "Match");
+  assert.equal(verifyBar0Liveness("0x00000000").status, "Mismatch");
+  assert.equal(verifyBar0Liveness("Not sampled").status, "Not sampled");
+});
+
+test("resolveSessionMinH binds strictly to min_cbf_h_mm rather than min_clearance_mm", () => {
+  const snap = { min_cbf_h_mm: 0.115, cbf_h_mm: 1.42, min_clearance_mm: 2.115 };
+  assert.equal(resolveSessionMinH(snap), 0.115);
+
+  const initSnap = { min_cbf_h_mm: 999, cbf_h_mm: 3.079 };
+  assert.equal(resolveSessionMinH(initSnap), 3.079);
+  assert.ok(Number.isNaN(resolveSessionMinH(null)));
+});
+
+test("formatCheckpointStatus surfaces lost steps, generation, and CRC validity", () => {
+  assert.equal(
+    formatCheckpointStatus({ lost_encoder_steps: 0, ckpt_generation: 100, ckpt_crc_valid: true }),
+    "0 lost · #100 · CRC OK"
+  );
+  assert.equal(
+    formatCheckpointStatus({ lost_encoder_steps: 3, ckpt_generation: 42, ckpt_crc_valid: false }),
+    "3 lost · #42 · CRC FAIL"
+  );
+});
+
+test("formatActiveBranch translates numeric C enum 0/1 and tip vs shaft clearance", () => {
+  assert.deepEqual(
+    formatActiveBranch({ active_branch: 0, tip_clearance_mm: 2.1, shaft_clearance_mm: 3.4 }),
+    { label: "Main trunk", badge: "" }
+  );
+  assert.deepEqual(
+    formatActiveBranch({ active_branch: 1, tip_clearance_mm: 3.1, shaft_clearance_mm: 1.9 }),
+    { label: "Shaft · Ext.", badge: " · ext shaft" }
+  );
+  assert.deepEqual(formatActiveBranch(null), { label: "Not sampled", badge: "" });
+});
+
+test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {
+  const srcRoot = path.resolve(import.meta.dirname, "../src");
+  const authority = fs.readFileSync(path.join(srcRoot, "components/AuthorityCard.tsx"), "utf8");
+  const drawer = fs.readFileSync(path.join(srcRoot, "components/TraceDrawer.tsx"), "utf8");
+  const app = fs.readFileSync(path.join(srcRoot, "App.tsx"), "utf8");
+
+  assert.equal(authority.includes('key="disarm-cta"'), true);
+  assert.equal(authority.includes('key="rearm-cta"'), true);
+  assert.equal(authority.includes("lastArmedAtRef"), true);
+  assert.equal(authority.includes("min_clearance_mm"), false);
+  assert.equal(authority.includes("0x0041"), false);
+  assert.equal(drawer.includes("0x0041"), false);
+  assert.equal(app.includes("0x0041"), false);
+  assert.equal(drawer.includes("BAR0 0x010000ED match · checkpoint delta 0 steps"), false);
+  for (const text of [authority, drawer, app]) {
+    assert.equal(/[—–]/.test(text), false, "No em or en dashes allowed in UI copy");
+  }
+});

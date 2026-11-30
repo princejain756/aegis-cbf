@@ -6,13 +6,21 @@ import {
   formatMmSigned,
   formatMw,
 } from "../lib/displayLabels";
+import {
+  FRESHNESS_FRESH_MS,
+  formatActiveBranch,
+  formatCheckpointStatus,
+  resolveSessionMinH,
+} from "../lib/truthContract";
 
 interface AuthorityCardProps {
   snapshot: AegisTelemetrySnapshot | null;
   freshness: FeedFreshness;
   sampleAgeMs: number;
   pendingRearmId: string | null;
+  rearmNotice: string | null;
   onRearm: (requestId: string) => void;
+  onDisarm: () => void;
 }
 
 const HOLD_MS = 800;
@@ -22,10 +30,14 @@ export function AuthorityCard({
   freshness,
   sampleAgeMs,
   pendingRearmId,
+  rearmNotice,
   onRearm,
+  onDisarm,
 }: AuthorityCardProps) {
   const [holdPct, setHoldPct] = useState(0);
   const holdStartRef = useRef<number | null>(null);
+  const lastArmedAtRef = useRef<number>(0);
+  const prevInhibitedRef = useRef<boolean>(true);
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const firedRef = useRef<boolean>(false);
@@ -44,11 +56,24 @@ export function AuthorityCard({
     setHoldPct(0);
   }, []);
 
+  const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
   const canRearm =
     freshness === "fresh" &&
     !!snapshot &&
+    isInhibited &&
     snapshot.rearm_eligible &&
     !pendingRearmId;
+  const canDisarm =
+    freshness === "fresh" &&
+    !!snapshot &&
+    !isInhibited;
+
+  useEffect(() => {
+    if (prevInhibitedRef.current && !isInhibited) {
+      lastArmedAtRef.current = performance.now();
+    }
+    prevInhibitedRef.current = isInhibited;
+  }, [isInhibited]);
 
   useEffect(() => {
     if (!canRearm) {
@@ -87,6 +112,7 @@ export function AuthorityCard({
         timerRef.current = null;
       }
       setHoldPct(0);
+      lastArmedAtRef.current = performance.now();
       const reqId = `rearm-${Date.now().toString(36)}`;
       onRearm(reqId);
     };
@@ -118,7 +144,6 @@ export function AuthorityCard({
             ? "Motion limited"
             : "Motion allowed";
 
-  const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
   const driverRecoveredPendingRearm =
     !!snapshot && isInhibited && snapshot.driver_online && snapshot.prev_driver_pid !== snapshot.driver_pid;
 
@@ -126,14 +151,16 @@ export function AuthorityCard({
     !snapshot
       ? "Waiting for target stream on :8081"
       : freshness !== "fresh"
-        ? `Sample stale (${sampleAgeMs} ms > 500 ms limit) · hold active`
-        : isInhibited
-          ? driverRecoveredPendingRearm
-            ? `Driver respawned (${snapshot.prev_driver_pid} -> ${snapshot.driver_pid}) · epoch revoked`
-            : snapshot.rearm_block_reason || snapshot.authority_label
-          : snapshot.cbf_active
-            ? "3D CBF tangential projection limiting inward motion"
-            : `Lease ${snapshot.lease_remaining_ms} ms remaining`;
+        ? `Sample stale (${sampleAgeMs} ms > ${FRESHNESS_FRESH_MS} ms limit) · hold active`
+        : rearmNotice
+          ? rearmNotice
+          : isInhibited
+            ? driverRecoveredPendingRearm
+              ? `Driver ${snapshot.prev_driver_pid} -> ${snapshot.driver_pid} · epoch revoked`
+              : snapshot.rearm_block_reason || snapshot.authority_label
+            : snapshot.cbf_active
+              ? "Lipschitz 3D CBF tangential filter active"
+              : `Lease ${snapshot.lease_remaining_ms} ms remaining`;
 
   const tone =
     freshness === "unavailable" || isInhibited || (snapshot && !snapshot.driver_online)
@@ -151,10 +178,7 @@ export function AuthorityCard({
 
   const dMm = snapshot?.signed_dist_mm ?? Number.NaN;
   const hMm = snapshot?.cbf_h_mm ?? Number.NaN;
-  const minObsH =
-    snapshot && Number.isFinite(snapshot.min_clearance_mm) && snapshot.min_clearance_mm < 50
-      ? snapshot.min_clearance_mm
-      : hMm;
+  const minObsH = resolveSessionMinH(snapshot);
 
   /* Signed scale range -2.0 mm .. +6.0 mm -> 0..100%; 0.00 mm boundary sits at exact 25% */
   const gaugePct = Number.isFinite(hMm)
@@ -167,19 +191,25 @@ export function AuthorityCard({
   const prereqPlannerOk = !!snapshot && !snapshot.planner_frozen;
   const prereqFreshOk = freshness === "fresh";
 
+  const armPrompt =
+    (snapshot?.authority_epoch ?? 0) === 0 ? "Hold 0.8s to arm" : "Hold 0.8s to re-arm";
+
+  const branchInfo = formatActiveBranch(snapshot);
+  const branchLabel = branchInfo.label;
+
   return (
     <aside
       aria-label="Motion authority"
       data-testid="authority-card"
       className="w-full sm:w-[348px] shrink-0 h-full border-b sm:border-b-0 sm:border-r border-[var(--border-line)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3.5 overflow-y-auto select-none"
     >
-      {/* Top Hero: Motion Authority + inline cause + deliberate re-arm right where eye lands */}
+      {/* Top Hero: Motion Authority + inline cause + deliberate arm/disarm right where eye lands */}
       <div className="border-b border-[var(--border-line)] pb-3.5 flex flex-col gap-2.5">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-meta)]">
           <span>ACTUATOR AUTHORITY</span>
           <span className="numeral">
             {freshness === "fresh"
-              ? `Stream ${sampleAgeMs} ms (<500 ms)`
+              ? `UI poll age ${sampleAgeMs} ms (<=${FRESHNESS_FRESH_MS} ms)`
               : freshness === "delayed"
                 ? `STALE ${sampleAgeMs} ms`
                 : "Offline"}
@@ -199,11 +229,11 @@ export function AuthorityCard({
           </h1>
         </div>
 
-        <p className="text-[13px] leading-[18px] text-[var(--text-muted)] truncate">
+        <p className="text-[12.5px] leading-[17px] text-[var(--text-muted)] line-clamp-2 min-h-[17px]">
           {statusSubline}
         </p>
 
-        {/* Explicit Stage motion vs Output power split (zero layout shift across states) */}
+        {/* Explicit Stage motion vs Output power split */}
         <div className="grid grid-cols-2 gap-2 py-1.5 border-y border-[var(--border-line)] text-[12px]">
           <div className="flex items-center justify-between pr-2 border-r border-[var(--border-line)]">
             <span className="text-[var(--text-meta)]">Stage</span>
@@ -225,7 +255,7 @@ export function AuthorityCard({
           </div>
         </div>
 
-        {/* Prerequisites + 0.8s Hold Re-Arm pinned at fixed coordinates across all states */}
+        {/* Prerequisites + pinned primary authority CTA */}
         <div className="h-5 flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
           <span className="inline-flex items-center gap-1">
             {prereqDriverOk ? (
@@ -253,85 +283,118 @@ export function AuthorityCard({
           </span>
         </div>
 
-        <button
-          type="button"
-          data-testid="rearm-button"
-          data-hold-pct={Math.round(holdPct)}
-          disabled={!canRearm}
-          onPointerDown={startHold}
-          onMouseDown={startHold}
-          onPointerUp={cancelHold}
-          onMouseUp={cancelHold}
-          onPointerLeave={cancelHold}
-          onPointerCancel={cancelHold}
-          onKeyDown={(e) => {
-            if ((e.key === " " || e.code === "Space" || e.key === "Enter") && !e.repeat) {
-              e.preventDefault();
-              startHold();
-            } else if (e.key === "Escape") {
-              cancelHold();
-            }
-          }}
-          onKeyUp={(e) => {
-            if (e.key === " " || e.code === "Space" || e.key === "Enter") {
-              cancelHold();
-            }
-          }}
-          className={`relative overflow-hidden w-full h-[42px] rounded-md px-3 flex items-center justify-between text-[13px] font-semibold border transition-colors ${
-            canRearm
-              ? "bg-[#A72D26]/10 dark:bg-[#EE8A82]/14 text-[#8B201A] dark:text-[#F6B4AE] border-[#A72D26]/55 dark:border-[#EE8A82]/60 cursor-pointer hover:bg-[#A72D26]/16"
-              : "bg-[var(--bg-subtle)] text-[var(--text-meta)] border-[var(--border-line)] cursor-not-allowed"
-          }`}
-        >
-          {holdPct > 0 && (
-            <span
-              aria-hidden="true"
-              className="absolute inset-y-0 left-0 bg-[#A72D26]/20 dark:bg-[#EE8A82]/25 pointer-events-none"
-              style={{ width: `${holdPct}%` }}
-            />
-          )}
-          <span className="relative truncate">
-            {pendingRearmId
-              ? "Waiting for receipt"
-              : isInhibited
-                ? canRearm
-                  ? "Hold 0.8s to re-arm"
-                  : snapshot?.rearm_block_reason || "Re-arm blocked"
-                : snapshot?.receipt?.new_epoch
-                  ? `Epoch ${snapshot.receipt.new_epoch} armed`
-                  : "Authority armed (standby)"}
-          </span>
-          <svg className="relative w-5 h-5 shrink-0 -rotate-90" viewBox="0 0 24 24" aria-hidden="true">
-            <circle
-              cx="12"
-              cy="12"
-              r="9"
-              fill="none"
-              stroke="currentColor"
-              strokeOpacity="0.4"
-              strokeWidth="3"
-            />
-            <circle
-              cx="12"
-              cy="12"
-              r="9"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="3"
-              strokeDasharray={56.55}
-              strokeDashoffset={56.55 * (1 - holdPct / 100)}
-            />
-          </svg>
-        </button>
+        {canDisarm ? (
+          <button
+            key="disarm-cta"
+            type="button"
+            data-testid="disarm-button"
+            onClick={() => {
+              if (performance.now() - lastArmedAtRef.current < 650) return;
+              onDisarm();
+            }}
+            className="w-full h-[42px] rounded-md px-3 flex items-center justify-between text-[13px] font-semibold border border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-ink)] hover:bg-[#A72D26]/10 hover:text-[#8B201A] dark:hover:bg-[#EE8A82]/14 dark:hover:text-[#F6B4AE] cursor-pointer transition-colors"
+          >
+            <span className="truncate">Disarm system (0 mW hold)</span>
+            <Lock className="w-4 h-4 shrink-0" />
+          </button>
+        ) : (
+          <button
+            key="rearm-cta"
+            type="button"
+            data-testid="rearm-button"
+            data-hold-pct={Math.round(holdPct)}
+            disabled={!canRearm}
+            onPointerDown={startHold}
+            onMouseDown={startHold}
+            onPointerUp={cancelHold}
+            onMouseUp={cancelHold}
+            onPointerLeave={cancelHold}
+            onPointerCancel={cancelHold}
+            onKeyDown={(e) => {
+              if ((e.key === " " || e.code === "Space" || e.key === "Enter") && !e.repeat) {
+                e.preventDefault();
+                startHold();
+              } else if (e.key === "Escape") {
+                cancelHold();
+              }
+            }}
+            onKeyUp={(e) => {
+              if (e.key === " " || e.code === "Space" || e.key === "Enter") {
+                cancelHold();
+              }
+            }}
+            className={`relative overflow-hidden w-full h-[42px] rounded-md px-3 flex items-center justify-between text-[13px] font-semibold border transition-colors ${
+              canRearm
+                ? "bg-[#A72D26]/10 dark:bg-[#EE8A82]/14 text-[#8B201A] dark:text-[#F6B4AE] border-[#A72D26]/55 dark:border-[#EE8A82]/60 cursor-pointer hover:bg-[#A72D26]/16"
+                : "bg-[var(--bg-subtle)] text-[var(--text-meta)] border-[var(--border-line)] cursor-not-allowed"
+            }`}
+          >
+            {holdPct > 0 && (
+              <span
+                aria-hidden="true"
+                className="absolute inset-y-0 left-0 bg-[#A72D26]/20 dark:bg-[#EE8A82]/25 pointer-events-none"
+                style={{ width: `${holdPct}%` }}
+              />
+            )}
+            <span className="relative truncate">
+              {pendingRearmId
+                ? "Waiting for receipt"
+                : isInhibited
+                  ? canRearm
+                    ? armPrompt
+                    : snapshot?.rearm_block_reason || "Re-arm blocked"
+                  : "Stream hold active"}
+            </span>
+            <svg className="relative w-5 h-5 shrink-0 -rotate-90" viewBox="0 0 24 24" aria-hidden="true">
+              <circle
+                cx="12"
+                cy="12"
+                r="9"
+                fill="none"
+                stroke="currentColor"
+                strokeOpacity="0.4"
+                strokeWidth="3"
+              />
+              <circle
+                cx="12"
+                cy="12"
+                r="9"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="3"
+                strokeDasharray={56.55}
+                strokeDashoffset={56.55 * (1 - holdPct / 100)}
+              />
+            </svg>
+          </button>
+        )}
       </div>
 
-      {/* Clearance & Signed 0.00 mm Margin Scale (true quarter-width 0.0 mm tick + needle) */}
+      {/* Clearance & Signed 0.00 mm Margin Scale */}
       <div className="flex flex-col gap-2 border-b border-[var(--border-line)] pb-3.5">
         <div className="flex items-baseline justify-between text-[13px]">
           <span className="text-[var(--text-muted)]">Applied clearance d(x)</span>
           <span className="numeral text-[15px] font-semibold text-[var(--text-ink)]">
             {formatMmSigned(dMm).replace("+", "")}
           </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5 text-[11px] text-[var(--text-muted)] bg-[var(--bg-subtle)] rounded px-2 py-1.5">
+          <div>
+            <div className="text-[10px] text-[var(--text-meta)]">Tip dist</div>
+            <div className="numeral font-semibold text-[var(--text-ink)]">
+              {snapshot ? `${snapshot.tip_clearance_mm.toFixed(2)} mm` : "--"}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-[var(--text-meta)]">Shaft (28 mm)</div>
+            <div className="numeral font-semibold text-[var(--text-ink)]">
+              {snapshot ? `${snapshot.shaft_clearance_mm.toFixed(2)} mm` : "--"}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] text-[var(--text-meta)]">Closest</div>
+            <div className="font-semibold text-[var(--text-ink)] truncate">{branchLabel}</div>
+          </div>
         </div>
         <div className="flex items-baseline justify-between text-[13px]">
           <span className="text-[var(--text-muted)]">Required shell d_min</span>
@@ -355,12 +418,10 @@ export function AuthorityCard({
         {/* Signed -2..+6 mm scale with exact 0.0 mm tick at 25% + vertical needle */}
         <div className="pt-1.5 pb-0.5">
           <div className="relative h-3 w-full rounded bg-[var(--bg-subtle)]" aria-hidden="true">
-            {/* Breach zone left of 0.0 mm */}
             <div
               className="absolute top-0 bottom-0 left-0 rounded-l bg-[#A72D26]/18 dark:bg-[#EE8A82]/22"
               style={{ width: "25%" }}
             />
-            {/* Measured margin bar from 25% tick */}
             {freshness === "fresh" && (
               <div
                 className={`absolute top-0 bottom-0 transition-all duration-75 ${
@@ -373,12 +434,10 @@ export function AuthorityCard({
                 style={{ left: `${fillLeftPct}%`, width: `${fillWidthPct}%` }}
               />
             )}
-            {/* Quarter-width 0.0 mm boundary tick */}
             <div
               className="absolute -top-0.5 -bottom-0.5 w-[2px] bg-[var(--text-muted)]"
               style={{ left: "25%" }}
             />
-            {/* Live needle marker */}
             {freshness === "fresh" && Number.isFinite(hMm) && (
               <div
                 className="absolute -top-1 -bottom-1 w-[3px] -ml-[1.5px] rounded-xs bg-[var(--text-ink)]"
@@ -450,13 +509,25 @@ export function AuthorityCard({
               : "Not sampled"}
           </span>
         </div>
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-[var(--text-muted)]">Seq (Plan -&gt; Act)</span>
+          <span className="numeral text-[var(--text-ink)] truncate">
+            {snapshot ? `#${snapshot.last_planner_seq} -> #${snapshot.last_actuated_seq}` : "Not sampled"}
+          </span>
+        </div>
       </div>
 
       {/* Plain tabular session invariant strip */}
       <div className="flex flex-col gap-1.5 text-[13px]">
         <div className="flex items-baseline justify-between gap-2">
-          <span className="text-[var(--text-muted)]">Boundary breaches</span>
-          <span className="numeral font-semibold text-[#13675D] dark:text-[#67C4B4]">
+          <span className="text-[var(--text-muted)]">Boundary breaches (0.00 mm)</span>
+          <span
+            className={`numeral font-semibold ${
+              (snapshot?.boundary_breaches_count ?? 0) > 0
+                ? "text-[#A72D26] dark:text-[#EE8A82]"
+                : "text-[#13675D] dark:text-[#67C4B4]"
+            }`}
+          >
             {formatInt(snapshot?.boundary_breaches_count ?? 0)}
           </span>
         </div>
@@ -466,22 +537,23 @@ export function AuthorityCard({
             {Number.isFinite(minObsH) ? `${formatMmSigned(minObsH)} (since boot)` : "Not sampled"}
           </span>
         </div>
-        <div className="flex items-baseline justify-between">
-          <span className="text-[var(--text-muted)]">CBF control ticks</span>
-          <span className="numeral font-semibold">
-            {formatInt(snapshot?.cbf_projections_count ?? 0)}
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-[var(--text-muted)]">CBF projections</span>
+          <span className="numeral text-[var(--text-ink)]">
+            {formatInt(snapshot?.cbf_projections_count ?? 0)} /{" "}
+            {formatInt(snapshot?.total_control_ticks ?? 0)}
           </span>
         </div>
-        <div className="flex items-baseline justify-between">
-          <span className="text-[var(--text-muted)]">secpol EACCES blocks</span>
-          <span className="numeral font-semibold">
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-[var(--text-muted)]">Kernel secpol denials (EPERM)</span>
+          <span className="numeral text-[var(--text-ink)]">
             {formatInt(snapshot?.secpol_denials_count ?? 0)}
           </span>
         </div>
-        <div className="flex items-baseline justify-between">
-          <span className="text-[var(--text-muted)]">Checkpoint delta</span>
-          <span className="numeral font-semibold text-[#13675D] dark:text-[#67C4B4]">
-            {formatInt(snapshot?.lost_encoder_steps ?? 0)} steps
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-[var(--text-muted)]">Checkpoint</span>
+          <span className="numeral text-[12px] text-[var(--text-ink)] truncate">
+            {formatCheckpointStatus(snapshot)}
           </span>
         </div>
       </div>

@@ -1,0 +1,159 @@
+import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
+
+export const FRESHNESS_FRESH_MS = 250;
+export const FRESHNESS_DELAYED_MS = 1000;
+export const REARM_TIMEOUT_MS = 3000;
+export const EXPECTED_BAR0_ID = "0x010000ED";
+export const EXPECTED_BAR0_LIVENESS = "0x5AA50FF0";
+
+export type TargetSourceKind = "qnx_target" | "host_reference" | "unverified";
+
+export interface SourceDescriptor {
+  kind: TargetSourceKind;
+  headerBadge: string;
+  drawerLabel: string;
+  isLiveQnx: boolean;
+}
+
+export interface RegisterVerification {
+  observed: string;
+  expected: string;
+  status: "Match" | "Mismatch" | "Not sampled";
+  ok: boolean;
+}
+
+export function classifyFreshness(
+  wsConnected: boolean,
+  hasSnapshot: boolean,
+  sampleAgeMs: number
+): FeedFreshness {
+  if (!wsConnected || !hasSnapshot || !Number.isFinite(sampleAgeMs)) {
+    return "unavailable";
+  }
+  if (sampleAgeMs <= FRESHNESS_FRESH_MS) return "fresh";
+  if (sampleAgeMs < FRESHNESS_DELAYED_MS) return "delayed";
+  return "unavailable";
+}
+
+export function classifySource(
+  snapshot: Pick<AegisTelemetrySnapshot, "source"> | null | undefined
+): SourceDescriptor {
+  const src = typeof snapshot?.source === "string" ? snapshot.source.trim().toLowerCase() : "";
+  if (src === "qnx_8_0_qemu_target" || src === "qnx_8_0_target") {
+    return {
+      kind: "qnx_target",
+      headerBadge: "QNX 8.0 QEMU Target · Non-Clinical",
+      drawerLabel: "QNX 8.0 Verified",
+      isLiveQnx: true,
+    };
+  }
+  if (src === "host_c11_reference") {
+    return {
+      kind: "host_reference",
+      headerBadge: "Host C11 Reference · Non-Clinical",
+      drawerLabel: "Host C11 Sim",
+      isLiveQnx: false,
+    };
+  }
+  return {
+    kind: "unverified",
+    headerBadge: src ? `Target (${src}) · Non-Clinical` : "Target Disconnected · Non-Clinical",
+    drawerLabel: src ? `Target (${src})` : "No telemetry stream",
+    isLiveQnx: false,
+  };
+}
+
+function normalizeHex(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || /^not sampled$/i.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 16);
+  if (!Number.isFinite(parsed)) return trimmed.toUpperCase();
+  return `0x${(parsed >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+}
+
+export function verifyBar0Id(observedRaw: string | null | undefined): RegisterVerification {
+  const normalized = normalizeHex(observedRaw);
+  if (!normalized) {
+    return {
+      observed: "Not sampled",
+      expected: EXPECTED_BAR0_ID,
+      status: "Not sampled",
+      ok: false,
+    };
+  }
+  const ok = normalized === EXPECTED_BAR0_ID;
+  return {
+    observed: normalized,
+    expected: EXPECTED_BAR0_ID,
+    status: ok ? "Match" : "Mismatch",
+    ok,
+  };
+}
+
+export function verifyBar0Liveness(observedRaw: string | null | undefined): RegisterVerification {
+  const normalized = normalizeHex(observedRaw);
+  if (!normalized) {
+    return {
+      observed: "Not sampled",
+      expected: EXPECTED_BAR0_LIVENESS,
+      status: "Not sampled",
+      ok: false,
+    };
+  }
+  const ok = normalized === EXPECTED_BAR0_LIVENESS;
+  return {
+    observed: normalized,
+    expected: EXPECTED_BAR0_LIVENESS,
+    status: ok ? "Match" : "Mismatch",
+    ok,
+  };
+}
+
+export function resolveSessionMinH(
+  snapshot: Pick<AegisTelemetrySnapshot, "min_cbf_h_mm" | "cbf_h_mm"> | null | undefined
+): number {
+  if (!snapshot) return Number.NaN;
+  const minH = Number(snapshot.min_cbf_h_mm);
+  if (Number.isFinite(minH) && minH < 50) return minH;
+  const curH = Number(snapshot.cbf_h_mm);
+  return Number.isFinite(curH) ? curH : Number.NaN;
+}
+
+export function formatCheckpointStatus(
+  snapshot: Pick<AegisTelemetrySnapshot, "lost_encoder_steps" | "ckpt_generation" | "ckpt_crc_valid"> | null | undefined
+): string {
+  if (!snapshot) return "Checkpoint not sampled";
+  const delta = Number.isFinite(snapshot.lost_encoder_steps)
+    ? Math.trunc(snapshot.lost_encoder_steps)
+    : 0;
+  const gen = Number.isFinite(snapshot.ckpt_generation)
+    ? Math.trunc(snapshot.ckpt_generation)
+    : 0;
+  const crcText = snapshot.ckpt_crc_valid ? "CRC OK" : "CRC FAIL";
+  return `${delta} lost · #${gen} · ${crcText}`;
+}
+
+export function formatActiveBranch(
+  snapshot: Pick<
+    AegisTelemetrySnapshot,
+    "active_branch" | "tip_clearance_mm" | "shaft_clearance_mm"
+  > | null | undefined
+): { label: string; badge: string } {
+  if (!snapshot) return { label: "Not sampled", badge: "" };
+  const shaftCloser =
+    Number.isFinite(snapshot.shaft_clearance_mm) &&
+    Number.isFinite(snapshot.tip_clearance_mm) &&
+    snapshot.shaft_clearance_mm + 0.005 < snapshot.tip_clearance_mm;
+  const branchText = snapshot.active_branch === 1 ? "Ext." : "Trunk";
+  if (shaftCloser) {
+    return {
+      label: `Shaft · ${branchText}`,
+      badge: snapshot.active_branch === 1 ? " · ext shaft" : " · shaft",
+    };
+  }
+  return {
+    label: snapshot.active_branch === 1 ? "Ext. carotid" : "Main trunk",
+    badge: snapshot.active_branch === 1 ? " · ext" : "",
+  };
+}
