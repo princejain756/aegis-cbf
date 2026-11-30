@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import { useAegisTelemetry } from "./hooks/useAegisTelemetry";
-import { SurgicalStage3D } from "./components/SurgicalStage3D";
+import { SurgicalViewport } from "./components/SurgicalViewport";
 import { AuthorityCard } from "./components/AuthorityCard";
 import { ChaosDock } from "./components/ChaosDock";
 import { TraceDrawer } from "./components/TraceDrawer";
@@ -77,7 +77,7 @@ export function App() {
         />
 
         <div className="flex-1 min-w-0 min-h-[340px] sm:min-h-0">
-          <SurgicalStage3D
+          <SurgicalViewport
             snapshot={snapshot}
             trail={trail}
             freshness={freshness}

@@ -199,9 +199,31 @@ export function AuthorityCard({
           </h1>
         </div>
 
-        <p className="text-[13px] leading-[18px] text-[var(--text-muted)]">
+        <p className="text-[13px] leading-[18px] text-[var(--text-muted)] truncate">
           {statusSubline}
         </p>
+
+        {/* Explicit Stage motion vs Output power split (zero layout shift across states) */}
+        <div className="grid grid-cols-2 gap-2 py-1.5 border-y border-[var(--border-line)] text-[12px]">
+          <div className="flex items-center justify-between pr-2 border-r border-[var(--border-line)]">
+            <span className="text-[var(--text-meta)]">Stage</span>
+            <span className={`font-semibold ${headlineColor}`}>
+              {isInhibited ? "Inhibited" : snapshot?.cbf_active ? "Limited" : "Allowed"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between pl-1">
+            <span className="text-[var(--text-meta)]">Output</span>
+            <span
+              className={`numeral font-semibold ${
+                snapshot?.laser_latched_off
+                  ? "text-[#8A5A00] dark:text-[#E0AE58]"
+                  : "text-[#13675D] dark:text-[#67C4B4]"
+              }`}
+            >
+              {snapshot?.laser_latched_off ? "0 mW Latched" : `${formatMw(snapshot?.applied_laser_mw)}`}
+            </span>
+          </div>
+        </div>
 
         {/* Prerequisites + 0.8s Hold Re-Arm pinned at fixed coordinates across all states */}
         <div className="h-5 flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
@@ -364,15 +386,19 @@ export function AuthorityCard({
               />
             )}
           </div>
-          <div className="relative h-4 text-[11px] text-[var(--text-meta)] numeral mt-1">
-            <span className="absolute left-0">-2.0 mm</span>
-            <span
-              className="absolute font-semibold text-[var(--text-ink)] -translate-x-1/2 whitespace-nowrap"
-              style={{ left: "25%" }}
-            >
-              0.0 mm · Boundary
-            </span>
-            <span className="absolute right-0">+6.0 mm</span>
+          <div className="relative text-[11px] text-[var(--text-meta)] numeral mt-1">
+            <div className="flex justify-between">
+              <span>-2.0 mm</span>
+              <span>+6.0 mm</span>
+            </div>
+            <div className="relative h-4 mt-0.5">
+              <span
+                className="absolute font-semibold text-[var(--text-ink)] -translate-x-1/2 whitespace-nowrap"
+                style={{ left: "25%" }}
+              >
+                0.0 mm boundary
+              </span>
+            </div>
           </div>
         </div>
 
