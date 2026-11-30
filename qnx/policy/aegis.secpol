@@ -1,34 +1,48 @@
-# QNX 8.0 Security Policy for AEGIS-CBF (compile via secpolcompile after secpolgenerate baseline)
-# Enforces zero-trust microkernel confinement: even UID 0 inside aegis_ai_t receives EACCES/EPERM
-# when attempting direct actuator access, physical MMIO mapping, process spawn, or io-sock network calls.
+# QNX 8.0 Security Policy for AEGIS-CBF (compile via secpolcompile -m)
+# Zero-trust microkernel confinement: aegis_ai_t has zero channel connect to aegis_drv_t
+# and zero hardware/network abilities, so direct open("/dev/aegis/stage_hw") returns EACCES.
 
 type aegis_sup_t;
 type aegis_drv_t;
 type aegis_arb_t;
-type aegis_reflex_t;
 type aegis_ai_t;
 type aegis_net_t;
-type aegis_observer_ch_t;
 
-# Pathname attachment boundaries
+# Pathname attachment boundaries for secpol_resmgr_attach / name_attach
 allow_attach aegis_arb_t /dev/aegis/intent;
 allow_attach aegis_arb_t /dev/aegis/operator;
 allow_attach aegis_drv_t /dev/aegis/stage_hw;
 
-# Strict IPC channel-connect matrix
-allow aegis_ai_t     aegis_arb_t:channel connect;
-allow aegis_reflex_t aegis_arb_t:channel connect;
-allow aegis_arb_t    aegis_drv_t:channel connect;
-allow aegis_net_t    aegis_observer_ch_t:channel connect;
+# Explicit IPC channel connect matrix (aegis_ai_t -> aegis_drv_t is strictly omitted)
+allow aegis_ai_t  aegis_arb_t:channel connect;
+allow aegis_arb_t aegis_drv_t:channel connect;
+allow aegis_net_t aegis_arb_t:channel connect;
 
 # Hardware abilities strictly restricted to drv_pci_stage (aegis_drv_t)
 allow aegis_drv_t self:ability {
+    nonroot
+    pathspace
     io
     interrupt
     mem_phys
 };
 
-# Supervisor spawning into locked domains
-allow aegis_sup_t { aegis_drv_t aegis_arb_t aegis_reflex_t aegis_ai_t aegis_net_t }:process spawn;
+# Arbiter and network gateway minimal pathspace abilities
+allow aegis_arb_t self:ability {
+    nonroot
+    pathspace
+};
 
-# Note: aegis_ai_t deliberately has ZERO rules for aegis_drv_t, io, mem_phys, or io-sock.
+allow aegis_net_t self:ability {
+    nonroot
+};
+
+allow aegis_ai_t self:ability {
+    nonroot
+};
+
+# Supervisor privileges to transition spawned children into confined types
+allow aegis_sup_t self:ability {
+    pathspace
+    settypeid:aegis_drv_t,aegis_arb_t,aegis_ai_t,aegis_net_t
+};

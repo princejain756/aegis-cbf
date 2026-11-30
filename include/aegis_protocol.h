@@ -141,6 +141,123 @@ typedef struct {
     uint64_t edu_irq_count;
 } telemetry_snapshot_t;
 
+#define AEGIS_CKPT_MAGIC            0x41434B50u /* "ACKP" */
+#define AEGIS_MAX_EVENTS_RING       8
+#define AEGIS_CMD_LINE_MAX          256
+
+typedef struct {
+    uint64_t seq;
+    int64_t  elapsed_ms;
+    char     source[24];
+    char     event[32];
+    char     outcome[24];
+    char     detail[160];
+} aegis_event_row_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t boot_session;
+    uint64_t encoder_steps;
+    uint64_t lost_encoder_steps;
+    double   tip_pos_mm[3];
+    uint32_t edu_bar0_id;
+    uint32_t edu_bar0_liveness;
+    uint64_t edu_irq_count;
+    int32_t  last_driver_pid;
+    int32_t  prev_driver_pid;
+    uint64_t driver_recoveries;
+} aegis_ckpt_t;
+
+typedef struct {
+    motion_frame_t frame;
+    double         dt_sec;
+    uint32_t       reset_pos;
+} aegis_hw_actuate_req_t;
+
+typedef struct {
+    int32_t  ok;
+    int32_t  err_code;
+    int32_t  driver_pid;
+    uint32_t edu_bar0_id;
+    uint32_t edu_bar0_liveness;
+    uint64_t edu_irq_count;
+    uint64_t encoder_steps;
+    uint64_t lost_encoder_steps;
+    double   tip_pos_mm[3];
+} aegis_hw_reply_t;
+
+typedef union {
+    aegis_hw_actuate_req_t req;
+    aegis_hw_reply_t       reply;
+} aegis_hw_devctl_t;
+
+typedef struct {
+    int32_t        planner_pid;
+    motion_frame_t frame;
+    uint32_t       secpol_probe_errno;
+} aegis_propose_req_t;
+
+typedef struct {
+    int32_t  accepted;
+    uint32_t authority_state;
+    uint64_t authority_epoch;
+    uint64_t boot_session;
+    double   tip_pos_mm[3];
+    int32_t  planner_frozen;
+    int32_t  run_exploit_probe;
+} aegis_propose_reply_t;
+
+typedef union {
+    aegis_propose_req_t   req;
+    aegis_propose_reply_t reply;
+} aegis_intent_devctl_t;
+
+typedef struct {
+    char json_line[AEGIS_CMD_LINE_MAX];
+} aegis_cmd_req_t;
+
+typedef struct {
+    telemetry_snapshot_t base;
+    uint64_t revoked_epoch;
+    int32_t  prev_planner_pid;
+    int32_t  prev_driver_pid;
+    int32_t  planner_frozen;
+    int32_t  driver_online;
+    int32_t  rearm_eligible;
+    int32_t  recent_secpol_denial;
+    int64_t  elapsed_ms;
+    int64_t  lease_remaining_ms;
+    double   cardiac_phase;
+    double   wall_witness_mm[3];
+    double   intent_target_mm[3];
+    double   carotid_radius_mm;
+    double   signed_dist_mm;
+    double   cbf_h_mm;
+    double   cbf_psi;
+    char     motion_mode[24];
+    char     authority_label[32];
+    char     last_reject_reason_str[32];
+    char     rearm_block_reason[96];
+    char     receipt_req_id[64];
+    uint64_t receipt_prev_epoch;
+    uint64_t receipt_new_epoch;
+    int64_t  receipt_elapsed_ms;
+    int32_t  ring_count;
+    aegis_event_row_t events[AEGIS_MAX_EVENTS_RING];
+} aegis_full_snapshot_t;
+
+#ifdef __QNX__
+#include <devctl.h>
+#define DCMD_AEGIS_HW_ACTUATE      __DIOTF(_DCMD_MISC, 0x10, aegis_hw_devctl_t)
+#define DCMD_AEGIS_HW_STATUS       __DIOF(_DCMD_MISC, 0x11, aegis_hw_devctl_t)
+#define DCMD_AEGIS_HW_RESET        __DIOTF(_DCMD_MISC, 0x12, aegis_hw_devctl_t)
+#define DCMD_AEGIS_PROPOSE         __DIOTF(_DCMD_MISC, 0x20, aegis_intent_devctl_t)
+#define DCMD_AEGIS_CMD             __DIOT(_DCMD_MISC, 0x21, aegis_cmd_req_t)
+#define DCMD_AEGIS_SNAPSHOT        __DIOF(_DCMD_MISC, 0x22, aegis_full_snapshot_t)
+#define DCMD_AEGIS_EXPLOIT_PROBE   __DIOT(_DCMD_MISC, 0x23, int32_t)
+#endif
+
 #ifdef __cplusplus
 }
 #endif

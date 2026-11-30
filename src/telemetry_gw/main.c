@@ -1,13 +1,266 @@
-/*
- * QNX 8.0 Read-Only io-sock Telemetry Exporter (aegis_net_t, SCHED_RR prio 20)
- * Subscribes via MsgRegisterEvent/MsgDeliverEvent + read-only shm_ctl snapshot
- * and streams NDJSON over TCP :8080 without touching actuator channels.
- */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "aegis_protocol.h"
-#include <stdio.h>
 
-int main(void) {
-    printf("telemetry_gw targets QNX 8.0 (qcc -Vgcc_ntox86_64).\n");
+#ifdef __QNX__
+#include <secpol/secpol.h>
+#include <sys/slog2.h>
+
+static volatile sig_atomic_t g_running = 1;
+static void on_sigterm(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static int64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int64_t g_drop_until_ns = 0;
+
+static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
+    if (client_fd < 0) return;
+    if (monotonic_ns() < g_drop_until_ns) return;
+
+    char events_json[2600];
+    size_t off = 0;
+    off += (size_t)snprintf(events_json + off, sizeof(events_json) - off, "[");
+    int max_emit = s->ring_count < AEGIS_MAX_EVENTS_RING ? s->ring_count : AEGIS_MAX_EVENTS_RING;
+    for (int i = 0; i < max_emit; i++) {
+        const aegis_event_row_t *r = &s->events[i];
+        off += (size_t)snprintf(
+            events_json + off, sizeof(events_json) - off,
+            "%s{\"seq\":%llu,\"elapsed_ms\":%lld,\"source\":\"%s\",\"event\":\"%s\",\"outcome\":\"%s\",\"detail\":\"%s\"}",
+            (i > 0) ? "," : "",
+            (unsigned long long)r->seq,
+            (long long)r->elapsed_ms,
+            r->source,
+            r->event,
+            r->outcome,
+            r->detail
+        );
+        if (off >= sizeof(events_json) - 32) break;
+    }
+    snprintf(events_json + off, sizeof(events_json) - off, "]");
+
+    char buf[4096];
+    int n = snprintf(
+        buf, sizeof(buf),
+        "{\"schema\":1,\"source\":\"qnx_8_0_qemu_target\",\"boot_session\":\"0x%04llX\","
+        "\"elapsed_ms\":%lld,\"authority_epoch\":%llu,\"revoked_epoch\":%llu,\"event_seq\":%llu,"
+        "\"planner_pid\":%d,\"prev_planner_pid\":%d,\"arbiter_pid\":%d,"
+        "\"driver_pid\":%d,\"prev_driver_pid\":%d,"
+        "\"planner_frozen\":%s,\"driver_online\":%s,"
+        "\"motion_mode\":\"%s\",\"authority_label\":\"%s\","
+        "\"last_reject_reason\":\"%s\","
+        "\"rearm_eligible\":%s,\"rearm_block_reason\":\"%s\","
+        "\"recent_secpol_denial\":%s,"
+        "\"lease_remaining_ms\":%lld,\"cardiac_phase\":%.4f,"
+        "\"tip_pos_mm\":[%.3f,%.3f,%.3f],\"wall_witness_mm\":[%.3f,%.3f,%.3f],"
+        "\"intent_target_mm\":[%.3f,%.3f,%.3f],"
+        "\"raw_vel_mm_s\":[%.3f,%.3f,%.3f],\"safe_vel_mm_s\":[%.3f,%.3f,%.3f],"
+        "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"cbf_h_mm\":%.3f,"
+        "\"min_clearance_mm\":%.3f,\"cbf_psi\":%.3f,"
+        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"applied_laser_mw\":%u,"
+        "\"cbf_projections_count\":%llu,\"boundary_breaches_count\":%llu,"
+        "\"secpol_denials_count\":%llu,\"stale_epochs_rejected\":%llu,"
+        "\"lease_expiries_count\":%llu,\"driver_recoveries_count\":%llu,"
+        "\"lost_encoder_steps\":%llu,"
+        "\"edu_bar0_id\":\"0x%08X\",\"edu_bar0_liveness\":\"0x%08X\",\"edu_irq_count\":%llu,"
+        "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
+        "\"events\":%s}\n",
+        (unsigned long long)s->base.boot_session,
+        (long long)s->elapsed_ms,
+        (unsigned long long)s->base.authority_epoch,
+        (unsigned long long)s->revoked_epoch,
+        (unsigned long long)s->base.event_seq,
+        s->base.planner_pid, s->prev_planner_pid, s->base.arbiter_pid,
+        s->base.driver_pid, s->prev_driver_pid,
+        s->planner_frozen ? "true" : "false",
+        s->driver_online ? "true" : "false",
+        s->motion_mode,
+        s->authority_label,
+        s->last_reject_reason_str,
+        s->rearm_eligible ? "true" : "false",
+        s->rearm_block_reason,
+        s->recent_secpol_denial ? "true" : "false",
+        (long long)s->lease_remaining_ms,
+        s->cardiac_phase,
+        s->base.tip_pos_mm[0], s->base.tip_pos_mm[1], s->base.tip_pos_mm[2],
+        s->wall_witness_mm[0], s->wall_witness_mm[1], s->wall_witness_mm[2],
+        s->intent_target_mm[0], s->intent_target_mm[1], s->intent_target_mm[2],
+        s->base.raw_vel_mm_s[0], s->base.raw_vel_mm_s[1], s->base.raw_vel_mm_s[2],
+        s->base.safe_vel_mm_s[0], s->base.safe_vel_mm_s[1], s->base.safe_vel_mm_s[2],
+        s->carotid_radius_mm,
+        s->signed_dist_mm,
+        s->cbf_h_mm,
+        s->base.min_clearance_mm,
+        s->cbf_psi,
+        s->base.cbf_active ? "true" : "false",
+        s->base.laser_latched_off ? "true" : "false",
+        s->base.applied_laser_mw,
+        (unsigned long long)s->base.cbf_projections_count,
+        (unsigned long long)s->base.boundary_breaches_count,
+        (unsigned long long)s->base.secpol_denials_count,
+        (unsigned long long)s->base.stale_epochs_rejected,
+        (unsigned long long)s->base.lease_expiries_count,
+        (unsigned long long)s->base.driver_recoveries_count,
+        (unsigned long long)s->base.lost_encoder_steps,
+        s->base.edu_bar0_id,
+        s->base.edu_bar0_liveness,
+        (unsigned long long)s->base.edu_irq_count,
+        s->receipt_req_id,
+        (unsigned long long)s->receipt_prev_epoch,
+        (unsigned long long)s->receipt_new_epoch,
+        (long long)s->receipt_elapsed_ms,
+        events_json
+    );
+    if (n > 0) {
+        ssize_t w = send(client_fd, buf, (size_t)n, 0);
+        (void)w;
+    }
+}
+
+int main(int argc, char **argv) {
+    int port = (argc > 1) ? atoi(argv[1]) : 8080;
+    signal(SIGTERM, on_sigterm);
+    signal(SIGINT, on_sigterm);
+    signal(SIGPIPE, SIG_IGN);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        perror("socket");
+        return EXIT_FAILURE;
+    }
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind");
+        close(srv);
+        return EXIT_FAILURE;
+    }
+    if (listen(srv, 4) != 0) {
+        perror("listen");
+        close(srv);
+        return EXIT_FAILURE;
+    }
+    fcntl(srv, F_SETFL, O_NONBLOCK);
+
+    fprintf(stdout, "[telemetry_gw pid=%d] listening on 0.0.0.0:%d (QNX 8.0 io-sock)\n",
+            (int)getpid(), port);
+    fflush(stdout);
+
+    int intent_fd = -1;
+    int client_fd = -1;
+    char rx_buf[1024];
+    size_t rx_len = 0;
+
+    while (g_running) {
+        if (intent_fd < 0) {
+            intent_fd = open(AEGIS_DEV_INTENT, O_RDWR);
+        }
+
+        struct pollfd pfds[2];
+        int nfds = 1;
+        pfds[0].fd = srv;
+        pfds[0].events = POLLIN;
+        if (client_fd >= 0) {
+            pfds[1].fd = client_fd;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        int pr = poll(pfds, (nfds_t)nfds, 33);
+        if (pr > 0) {
+            if (pfds[0].revents & POLLIN) {
+                int c = accept(srv, NULL, NULL);
+                if (c >= 0) {
+                    if (client_fd >= 0) close(client_fd);
+                    client_fd = c;
+                    fcntl(client_fd, F_SETFL, O_NONBLOCK);
+                    rx_len = 0;
+                }
+            }
+            if (client_fd >= 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                ssize_t r = recv(client_fd, rx_buf + rx_len, sizeof(rx_buf) - 1 - rx_len, 0);
+                if (r <= 0) {
+                    if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                        close(client_fd);
+                        client_fd = -1;
+                        rx_len = 0;
+                    }
+                } else {
+                    rx_len += (size_t)r;
+                    rx_buf[rx_len] = '\0';
+                    char *nl = NULL;
+                    while ((nl = strchr(rx_buf, '\n')) != NULL) {
+                        *nl = '\0';
+                        if (strstr(rx_buf, "\"drop_telemetry\"") != NULL) {
+                            g_drop_until_ns = monotonic_ns() + 1800000000LL;
+                        } else if (intent_fd >= 0) {
+                            aegis_cmd_req_t cmd;
+                            memset(&cmd, 0, sizeof(cmd));
+                            snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
+                                     (int)(sizeof(cmd.json_line) - 1), rx_buf);
+                            if (devctl(intent_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
+                                close(intent_fd);
+                                intent_fd = -1;
+                            }
+                        }
+                        size_t rem = rx_len - (size_t)(nl - rx_buf + 1);
+                        memmove(rx_buf, nl + 1, rem);
+                        rx_len = rem;
+                        rx_buf[rx_len] = '\0';
+                    }
+                    if (rx_len >= sizeof(rx_buf) - 1) {
+                        rx_len = 0;
+                    }
+                }
+            }
+        }
+
+        if (client_fd >= 0 && intent_fd >= 0) {
+            aegis_full_snapshot_t snap;
+            memset(&snap, 0, sizeof(snap));
+            if (devctl(intent_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
+                send_snapshot_json(client_fd, &snap);
+            } else {
+                close(intent_fd);
+                intent_fd = -1;
+            }
+        }
+    }
+
+    if (client_fd >= 0) close(client_fd);
+    if (intent_fd >= 0) close(intent_fd);
+    close(srv);
     return 0;
 }
+#else
+int main(void) {
+    printf("telemetry_gw targets QNX 8.0 io-sock.\n");
+    return 0;
+}
+#endif

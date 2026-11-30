@@ -3,12 +3,13 @@ CFLAGS_HOST ?= -std=c11 -O2 -Wall -Wextra -Werror -pedantic -Iinclude
 LDFLAGS_HOST ?= -lm
 
 QCC ?= qcc -Vgcc_ntox86_64
-CFLAGS_QNX ?= -std=c11 -O2 -Wall -Wextra -Iinclude
+CFLAGS_QNX ?= -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude
 LDFLAGS_QNX ?= -lm -lslog2 -lsecpol -lpci
+SECPOLCOMPILE ?= secpolcompile
 
 COMMON_SRCS = src/common/cbf_math.c src/common/authority_fsm.c
 
-.PHONY: all host-test host-daemon qnx clean
+.PHONY: all host-test host-daemon qnx secpol clean
 
 all: host-test
 
@@ -22,13 +23,15 @@ host-test: build
 host-daemon: build
 	$(CC_HOST) $(CFLAGS_HOST) $(COMMON_SRCS) src/host_harness/aegis_target_host.c -o build/host/aegis_target_host $(LDFLAGS_HOST)
 
+secpol: build
+	$(SECPOLCOMPILE) -m -o build/qnx/aegis.secpol.bin qnx/policy/aegis.secpol
+
 qnx: build
 	$(QCC) $(CFLAGS_QNX) $(COMMON_SRCS) src/drv_pci_stage/main.c -o build/qnx/drv_pci_stage $(LDFLAGS_QNX)
 	$(QCC) $(CFLAGS_QNX) $(COMMON_SRCS) src/safety_arbiter/main.c -o build/qnx/safety_arbiter -lm -lslog2 -lsecpol
-	$(QCC) $(CFLAGS_QNX) src/reflex_guard/main.c -o build/qnx/reflex_guard -lm -lslog2
-	$(QCC) $(CFLAGS_QNX) src/ai_planner/main.c -o build/qnx/ai_planner -lm -lslog2
+	$(QCC) $(CFLAGS_QNX) src/ai_planner/main.c -o build/qnx/ai_planner -lm -lslog2 -lsecpol
 	$(QCC) $(CFLAGS_QNX) src/supervisor_d/main.c -o build/qnx/supervisor_d -lslog2 -lsecpol
-	$(QCC) $(CFLAGS_QNX) src/telemetry_gw/main.c -o build/qnx/telemetry_gw -lslog2 -lsocket
+	$(QCC) $(CFLAGS_QNX) src/telemetry_gw/main.c -o build/qnx/telemetry_gw -lslog2 -lsocket -lsecpol
 
 clean:
 	rm -rf build
