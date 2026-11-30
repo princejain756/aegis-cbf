@@ -195,7 +195,7 @@ export function SurgicalViewport({
     const wallTopY =
       rect.offsetY + (topYNorm * STAGE_CALIBRATION.naturalHeight - pulsePx) * rect.scale;
     const tipX = rect.offsetX + xNorm * rect.drawW;
-    const distPx = Math.max(0, signedDist) * STAGE_CALIBRATION.pxPerMm * rect.scale;
+    const distPx = Math.max(-2.0, signedDist) * STAGE_CALIBRATION.pxPerMm * rect.scale;
     const tipY = clamp(wallTopY - distPx, rect.offsetY + 28, rect.offsetY + rect.drawH - 28);
     return { tipX, tipY, wallTopY, xNorm };
   }, [tipMm, vesselR, signedDist, rect]);

@@ -16,7 +16,7 @@ This standalone tutorial teaches you how to isolate an untrusted AI motion plann
 | `drv_pci_stage` | `aegis_sup_t__aegis_drv_t` | Owns `/dev/aegis/stage_hw`, maps QEMU PCI `edu` BAR0 via `mmap_device_memory()`, attaches MSI/IRQ pulses via `InterruptAttachEvent()`, verifies arbiter `type_id`, commits CRC32 `/aegis_stage_shm`. |
 | `safety_arbiter` | `aegis_sup_t__aegis_arb_t` | Owns `/dev/aegis/intent` (AI planner) and `/dev/aegis/operator` (operator console), validates `motion_frame_t`, runs 2-capsule bifurcation + 28 mm shaft TV-CBF, enforces `250 ms` leases and `15 ms` `TimerTimeout()`. |
 | `ai_planner` | `aegis_sup_t__aegis_ai_t` | Runs 30 Hz MLP+APF motion planning; zero permission to open `/dev/aegis/stage_hw` or `/dev/aegis/operator` (`procnto` returns `EPERM`). |
-| `telemetry_gw` | `aegis_sup_t__aegis_net_t` | Polls read-only state via `/dev/aegis/operator` and streams NDJSON over QNX `io-sock` TCP `:8080`. |
+| `telemetry_gw` | `aegis_sup_t__aegis_net_t` | Unauthenticated local-QEMU TCP `:8080` telemetry stream & allowlisted JSON operator command bridge (`--read-only` and fail-closed `--bind <ipv4>`). |
 
 ---
 
@@ -120,7 +120,7 @@ static bool caller_is_authorized_arbiter(resmgr_context_t *ctp, pid_t *pid_out) 
 
 User-space QNX drivers attach to PCI hardware without kernel code using `libpci` and `mmap_device_memory()`:
 
-1. Locate QEMU `-device edu` (`0x1234:0x11e8`) via `pci_device_find()`, enable Memory Space + Bus Master bits (`0x0006`) and clear INTx disable (`~0x0400`), and enable MSI (`CAPID_MSI`). Fail closed if probe or ID check (`0x010000ED`) fails.
+1. Locate QEMU `-device edu` (`0x1234:0x11e8`) via `pci_device_find()`, enable Memory Space + Bus Master + MSI (`CAPID_MSI`, verifying `err=0` and `irq_vector=259`). Fail closed if probe or ID check (`0x010000ED`) fails.
 2. Map BAR0 (`PROT_READ | PROT_WRITE | PROT_NOCACHE`), write `0xA55AF00Fu` to `0x04`, and verify hardware liveness invert reads back `0x5AA50FF0u`.
 3. Attach QNX interrupt pulses instead of spin-polling IRQ status:
 ```c

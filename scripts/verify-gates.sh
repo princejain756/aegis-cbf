@@ -254,6 +254,8 @@ for _ in range(90):
         break
 assert respawn_ok and held_snap is not None, "Gate 5 driver respawn not observed"
 assert held_snap["motion_mode"] == "MOTION_INHIBITED", "Gate 5 failed: respawn silent-resumed motion"
+assert held_snap["applied_laser_mw"] == 0 and held_snap["laser_latched_off"] is True, \
+    f"Gate 5 failed: respawn did not confirm 0 mW driver inhibit (mw={held_snap.get('applied_laser_mw')}, latch={held_snap.get('laser_latched_off')})"
 assert held_snap["lost_encoder_steps"] == 0 and held_snap["ckpt_crc_valid"], "Gate 5 checkpoint integrity failed"
 
 sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-2"}\n')

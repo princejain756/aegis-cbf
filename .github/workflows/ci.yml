@@ -20,8 +20,8 @@ jobs:
 
       - name: Install gateway and web dependencies
         run: |
-          cd console/gateway && npm ci || npm install
-          cd ../web && npm ci || npm install
+          cd console/gateway && npm ci
+          cd ../web && npm ci
 
       - name: Run full host invariant, daemon, WS security, and UI truth-contract gates
         run: ./scripts/verify-gates.sh --mode host

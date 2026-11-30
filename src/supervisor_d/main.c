@@ -50,10 +50,8 @@ static uint64_t mint_boot_session(void) {
             return (s & 0x0000FFFFFFFFFFFFULL) | 0x0001000000000000ULL;
         }
     }
-    uint64_t t = (uint64_t)monotonic_ns();
-    uint64_t p = (uint64_t)getpid();
-    s = (t ^ (p * 0x9E3779B97F4A7C15ULL)) & 0x0000FFFFFFFFFFFFULL;
-    return s | 0x0001000000000000ULL;
+    fprintf(stderr, "[supervisor_d] FATAL: /dev/urandom entropy read failed; failing closed\n");
+    exit(EXIT_FAILURE);
 }
 
 static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc_t *c) {

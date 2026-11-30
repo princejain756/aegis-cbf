@@ -221,7 +221,9 @@ int main(int argc, char **argv) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        fprintf(stderr, "[telemetry_gw] FATAL: invalid --bind IPv4 address '%s'\n", bind_ip);
+        close(srv);
+        return EXIT_FAILURE;
     }
 
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {

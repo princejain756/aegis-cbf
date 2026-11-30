@@ -44,6 +44,8 @@ typedef struct {
     int               irq_attached;
     int               self_coid;
     int               irq_pulse_code;
+    int               lease_pulse_code;
+    int64_t           active_lease_deadline_ns;
     unsigned          arb_type_derived;
     unsigned          arb_type_plain;
     secpol_file_t    *sec_hdl;
@@ -127,6 +129,7 @@ static void drv_init_shm_checkpoint(void) {
         g_drv.shadow.driver_recoveries += 1u;
         g_drv.shadow.applied_laser_mw = 0u;
         g_drv.shadow.actuator_inhibited = 1u;
+        g_drv.active_lease_deadline_ns = 0;
         drv_commit_shadow();
         char msg[180];
         snprintf(msg, sizeof(msg),
@@ -149,6 +152,7 @@ static void drv_init_shm_checkpoint(void) {
         g_drv.shadow.prev_driver_pid = me;
         g_drv.shadow.applied_laser_mw = 0u;
         g_drv.shadow.actuator_inhibited = 1u;
+        g_drv.active_lease_deadline_ns = 0;
         g_drv.active_slot = 1u; /* first commit lands in slot 0 with generation = 1 */
         g_drv.ckpt_crc_valid = 1u;
         drv_commit_shadow();
@@ -306,7 +310,9 @@ static void drv_attach_edu_irq(dispatch_t *dpp) {
         return;
     }
     g_drv.irq_pulse_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, on_edu_irq_pulse, NULL);
-    g_drv.self_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
+    if (g_drv.self_coid < 0) {
+        g_drv.self_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
+    }
     if (g_drv.irq_pulse_code < 0 || g_drv.self_coid < 0) {
         drv_log_info("Failed to setup QNX IRQ pulse side channel");
         return;
@@ -356,7 +362,56 @@ static int io_open_stage(resmgr_context_t *ctp, io_open_t *msg, RESMGR_HANDLE_T 
     return iofunc_open_default(ctp, msg, handle, extra);
 }
 
+static void drv_enforce_autonomous_lease(int64_t now) {
+    if (!g_drv.shadow.actuator_inhibited &&
+        g_drv.active_lease_deadline_ns > 0 &&
+        now >= g_drv.active_lease_deadline_ns) {
+        g_drv.shadow.applied_laser_mw = 0u;
+        g_drv.shadow.actuator_inhibited = 1u;
+        g_drv.active_lease_deadline_ns = 0;
+        drv_commit_shadow();
+        drv_log_info("AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch");
+    }
+}
+
+static int on_drv_lease_pulse(message_context_t *ctp, int code, unsigned flags, void *handle) {
+    (void)ctp;
+    (void)code;
+    (void)flags;
+    (void)handle;
+    drv_enforce_autonomous_lease(monotonic_ns());
+    return 0;
+}
+
+static void drv_start_lease_watchdog(dispatch_t *dpp) {
+    g_drv.lease_pulse_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, on_drv_lease_pulse, NULL);
+    if (g_drv.self_coid < 0) {
+        g_drv.self_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
+    }
+    if (g_drv.lease_pulse_code < 0 || g_drv.self_coid < 0) {
+        drv_log_info("FATAL: failed to initialize driver lease watchdog pulse");
+        exit(EXIT_FAILURE);
+    }
+    struct sigevent sev;
+    SIGEV_PULSE_INIT(&sev, g_drv.self_coid, SIGEV_PULSE_PRIO_INHERIT, g_drv.lease_pulse_code, 0);
+    timer_t tid;
+    if (timer_create(CLOCK_MONOTONIC, &sev, &tid) != 0) {
+        perror("drv_pci_stage timer_create");
+        exit(EXIT_FAILURE);
+    }
+    struct itimerspec its;
+    its.it_value.tv_sec = 0;
+    its.it_value.tv_nsec = 100000000L;
+    its.it_interval.tv_sec = 0;
+    its.it_interval.tv_nsec = 100000000L;
+    if (timer_settime(tid, 0, &its, NULL) != 0) {
+        perror("drv_pci_stage timer_settime");
+        exit(EXIT_FAILURE);
+    }
+}
+
 static void fill_hw_reply(aegis_hw_reply_t *rep, int32_t ok, int32_t err_code) {
+    drv_enforce_autonomous_lease(monotonic_ns());
     memset(rep, 0, sizeof(*rep));
     rep->ok = ok;
     rep->err_code = err_code;
@@ -435,6 +490,9 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
             g_drv.shadow.encoder_steps += 1u;
             g_drv.shadow.applied_laser_mw = req.frame.laser_req_mw;
             g_drv.shadow.actuator_inhibited = (req.frame.laser_req_mw == 0u) ? 1u : 0u;
+            g_drv.active_lease_deadline_ns = (g_drv.shadow.actuator_inhibited == 0u)
+                ? req.frame.valid_until_ns
+                : 0;
 
             if (g_drv.bar0 != NULL) {
                 edu_wr32(AEGIS_EDU_REG_LIVENESS, 0xA55AF00Fu);
@@ -450,6 +508,7 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
         if (ok == 0) {
             g_drv.shadow.applied_laser_mw = 0u;
             g_drv.shadow.actuator_inhibited = 1u;
+            g_drv.active_lease_deadline_ns = 0;
             drv_commit_shadow();
         }
         fill_hw_reply(&payload->reply, ok, err);
@@ -468,6 +527,7 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
     if (dcmd == (int)DCMD_AEGIS_HW_INHIBIT) {
         g_drv.shadow.applied_laser_mw = 0u;
         g_drv.shadow.actuator_inhibited = 1u;
+        g_drv.active_lease_deadline_ns = 0;
         drv_commit_shadow();
         fill_hw_reply(&payload->reply, 1, 0);
         msg->o.ret_val = EOK;
@@ -485,6 +545,7 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
         g_drv.shadow.last_sequence = 0u;
         g_drv.shadow.applied_laser_mw = 0u;
         g_drv.shadow.actuator_inhibited = 1u;
+        g_drv.active_lease_deadline_ns = 0;
         drv_commit_shadow();
         fill_hw_reply(&payload->reply, 1, 0);
         msg->o.ret_val = EOK;
@@ -497,6 +558,10 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
 
 int main(int argc, char **argv) {
     g_drv.boot_session = 0x0001000000000001ULL;
+    g_drv.self_coid = -1;
+    g_drv.irq_id = -1;
+    g_drv.irq_pulse_code = -1;
+    g_drv.lease_pulse_code = -1;
     for (int i = 1; i + 1 < argc; i++) {
         if (strcmp(argv[i], "--boot-session") == 0) {
             g_drv.boot_session = strtoull(argv[i + 1], NULL, 0);
@@ -534,6 +599,7 @@ int main(int argc, char **argv) {
     }
 
     drv_attach_edu_irq(dpp);
+    drv_start_lease_watchdog(dpp);
 
     resmgr_attr_t rattr;
     memset(&rattr, 0, sizeof(rattr));

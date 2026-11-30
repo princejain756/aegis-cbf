@@ -8,6 +8,7 @@ type aegis_drv_t;
 type aegis_arb_t;
 type aegis_ai_t;
 type aegis_net_t;
+type random_t;
 
 # Pathname attachment boundaries for secpol_resmgr_attach
 allow_attach aegis_arb_t /dev/aegis/intent;
@@ -59,6 +60,6 @@ allow aegis_sup_t self:ability {
     pathspace
     prot_exec
     map_fixed
-    channel_connect:aegis_drv_t,aegis_arb_t
+    channel_connect:aegis_drv_t,aegis_arb_t,random_t
     settypeid:aegis_drv_t,aegis_arb_t,aegis_ai_t,aegis_net_t
 };

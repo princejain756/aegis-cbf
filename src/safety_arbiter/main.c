@@ -421,17 +421,13 @@ static void step_control(int64_t now, double dt) {
             }
             sync_reply_from_drv(&hw.reply);
             g_arb.expected_encoder_steps = hw.reply.encoder_steps;
-        } else if (cbf.infeasible_hold) {
+        } else if (cbf.infeasible_hold || cbf.laser_latched_off) {
             inhibit_driver_output(now);
         }
 
         g_arb.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
         g_arb.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
         g_arb.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
-        if (cbf.infeasible_hold || cbf.laser_latched_off) {
-            g_arb.laser_latched_off = true;
-            g_arb.applied_laser_mw = 0u;
-        }
         compute_wall_witness();
         return;
     }
@@ -931,6 +927,11 @@ static int io_devctl_operator(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OC
     unsigned dcmd = (unsigned)msg->i.dcmd;
 
     if (dcmd == (unsigned)DCMD_AEGIS_CMD) {
+        const iofunc_ocb_t *op_ocb = (const iofunc_ocb_t *)ocb;
+        if (op_ocb == NULL || (op_ocb->ioflag & _IO_FLAG_WR) == 0) {
+            g_arb.arbiter_role_denials_count += 1u;
+            return EPERM;
+        }
         if ((size_t)msg->i.nbytes < sizeof(aegis_cmd_req_t)) {
             return EINVAL;
         }
