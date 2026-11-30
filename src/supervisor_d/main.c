@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,7 +22,8 @@ typedef struct {
     const char *name;
     const char *bin_name;
     const char *secpol_type;
-    const char *wait_dev;
+    const char *wait_dev_a;
+    const char *wait_dev_b;
     pid_t       pid;
     int64_t     respawn_at_ns;
 } child_proc_t;
@@ -38,7 +40,23 @@ static int64_t monotonic_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-static pid_t spawn_role(const char *bin_dir, child_proc_t *c) {
+static uint64_t mint_boot_session(void) {
+    uint64_t s = 0u;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, &s, sizeof(s));
+        close(fd);
+        if (n == (ssize_t)sizeof(s) && s != 0u) {
+            return (s & 0x0000FFFFFFFFFFFFULL) | 0x0001000000000000ULL;
+        }
+    }
+    uint64_t t = (uint64_t)monotonic_ns();
+    uint64_t p = (uint64_t)getpid();
+    s = (t ^ (p * 0x9E3779B97F4A7C15ULL)) & 0x0000FFFFFFFFFFFFULL;
+    return s | 0x0001000000000000ULL;
+}
+
+static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc_t *c) {
     char path[256];
     snprintf(path, sizeof(path), "%s/%s", bin_dir, c->bin_name);
 
@@ -50,34 +68,64 @@ static pid_t spawn_role(const char *bin_dir, child_proc_t *c) {
 
     int sec_rc = secpol_posix_spawnattr_settypeid(NULL, &attr, c->secpol_type, 0);
     if (sec_rc != 0) {
-        fprintf(stderr, "[supervisor_d] note: secpol_posix_spawnattr_settypeid(%s) returned %d (%s); spawning with inherited type\n",
+        fprintf(stderr,
+                "[supervisor_d FATAL] secpol_posix_spawnattr_settypeid(%s) failed: rc=%d (%s); failing closed (zero inherited type fallback)\n",
                 c->secpol_type, sec_rc, strerror(sec_rc));
+        fflush(stderr);
+        posix_spawnattr_destroy(&attr);
+        return -1;
     }
 
-    char *argv[2];
+    char *argv[4];
     argv[0] = path;
-    argv[1] = NULL;
+    argv[1] = (char *)"--boot-session";
+    argv[2] = (char *)session_arg;
+    argv[3] = NULL;
     extern char **environ;
 
     pid_t pid = -1;
     int rc = posix_spawn(&pid, path, NULL, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
-        fprintf(stderr, "[supervisor_d] posix_spawn(%s) failed: %s\n", path, strerror(rc));
+        fprintf(stderr, "[supervisor_d FATAL] posix_spawn(%s) failed: %s\n", path, strerror(rc));
+        fflush(stderr);
         return -1;
     }
 
     c->pid = pid;
     c->respawn_at_ns = 0;
-    fprintf(stdout, "[supervisor_d pid=%d] spawned %s as pid=%d type=%s\n",
-            (int)getpid(), c->name, (int)pid, c->secpol_type);
+    fprintf(stdout, "[supervisor_d pid=%d] spawned %s as pid=%d type=%s session=%s\n",
+            (int)getpid(), c->name, (int)pid, c->secpol_type, session_arg);
     fflush(stdout);
 
-    if (c->wait_dev != NULL) {
+    if (c->wait_dev_a != NULL || c->wait_dev_b != NULL) {
         struct stat st;
-        for (int i = 0; i < 60; i++) {
-            if (stat(c->wait_dev, &st) == 0) break;
+        for (int i = 0; i < 80; i++) {
+            int wstatus = 0;
+            pid_t dead = waitpid(pid, &wstatus, WNOHANG);
+            if (dead == pid) {
+                fprintf(stderr, "[supervisor_d FATAL] %s pid=%d exited before attaching device nodes (fail closed)\n",
+                        c->name, (int)pid);
+                fflush(stderr);
+                c->pid = -1;
+                return -1;
+            }
+            bool ok_a = (c->wait_dev_a == NULL) || (stat(c->wait_dev_a, &st) == 0 || errno == EPERM || errno == EACCES);
+            bool ok_b = (c->wait_dev_b == NULL) || (stat(c->wait_dev_b, &st) == 0 || errno == EPERM || errno == EACCES);
+            if (ok_a && ok_b) break;
             usleep(50000);
+        }
+        bool fin_a = (c->wait_dev_a == NULL) || (stat(c->wait_dev_a, &st) == 0 || errno == EPERM || errno == EACCES);
+        bool fin_b = (c->wait_dev_b == NULL) || (stat(c->wait_dev_b, &st) == 0 || errno == EPERM || errno == EACCES);
+        if (!fin_a || !fin_b) {
+            fprintf(stderr, "[supervisor_d FATAL] timed out waiting for %s device nodes (%s %s)\n",
+                    c->name,
+                    c->wait_dev_a ? c->wait_dev_a : "-",
+                    c->wait_dev_b ? c->wait_dev_b : "-");
+            fflush(stderr);
+            kill(pid, SIGTERM);
+            c->pid = -1;
+            return -1;
         }
     }
     return pid;
@@ -94,15 +142,26 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sigterm);
     signal(SIGINT, on_sigterm);
 
+    uint64_t boot_session = mint_boot_session();
+    char session_arg[32];
+    snprintf(session_arg, sizeof(session_arg), "0x%012llX", (unsigned long long)boot_session);
+
     child_proc_t procs[4] = {
-        { "drv_pci_stage",  "drv_pci_stage",  "aegis_drv_t", AEGIS_DEV_STAGE_HW, -1, 0 },
-        { "safety_arbiter", "safety_arbiter", "aegis_arb_t", AEGIS_DEV_INTENT,   -1, 0 },
-        { "ai_planner",     "ai_planner",     "aegis_ai_t",  NULL,               -1, 0 },
-        { "telemetry_gw",   "telemetry_gw",   "aegis_net_t", NULL,               -1, 0 }
+        { "drv_pci_stage",  "drv_pci_stage",  "aegis_drv_t", AEGIS_DEV_STAGE_HW, NULL,               -1, 0 },
+        { "safety_arbiter", "safety_arbiter", "aegis_arb_t", AEGIS_DEV_INTENT,   AEGIS_DEV_OPERATOR, -1, 0 },
+        { "ai_planner",     "ai_planner",     "aegis_ai_t",  NULL,               NULL,               -1, 0 },
+        { "telemetry_gw",   "telemetry_gw",   "aegis_net_t", NULL,               NULL,               -1, 0 }
     };
 
     for (int i = 0; i < 4; i++) {
-        spawn_role(bin_dir, &procs[i]);
+        if (spawn_role(bin_dir, session_arg, &procs[i]) <= 0) {
+            fprintf(stderr, "[supervisor_d FATAL] startup aborted because %s failed closed\n", procs[i].name);
+            fflush(stderr);
+            for (int j = i - 1; j >= 0; j--) {
+                if (procs[j].pid > 0) kill(procs[j].pid, SIGTERM);
+            }
+            return EXIT_FAILURE;
+        }
     }
 
     while (g_running) {
@@ -127,7 +186,12 @@ int main(int argc, char **argv) {
         int64_t now = monotonic_ns();
         for (int i = 0; i < 4; i++) {
             if (procs[i].pid < 0 && procs[i].respawn_at_ns > 0 && now >= procs[i].respawn_at_ns) {
-                spawn_role(bin_dir, &procs[i]);
+                if (spawn_role(bin_dir, session_arg, &procs[i]) <= 0) {
+                    fprintf(stderr, "[supervisor_d FATAL] respawn of %s failed closed; aborting supervisor\n", procs[i].name);
+                    fflush(stderr);
+                    g_running = 0;
+                    break;
+                }
             }
         }
         usleep(50000);

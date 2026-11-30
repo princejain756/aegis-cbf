@@ -2,9 +2,7 @@
  * AEGIS-CBF Host C11 Reference Target Daemon
  *
  * Uses the exact shared C11 safety core (cbf_math.c + authority_fsm.c + aegis_protocol.h)
- * and speaks the identical TCP :8080 NDJSON wire protocol as QNX 8.0 telemetry_gw over io-sock.
- * Streams 30 Hz authoritative kinematics, nearest-point capsule witness coordinates,
- * monotonic elapsed timestamps, causal event ring, and PCI edu BAR0 readbacks.
+ * and speaks the identical TCP :8080 NDJSON wire protocol as QNX 8.0 telemetry_gw.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -41,31 +39,29 @@ static int64_t monotonic_ns(void) {
 }
 
 typedef struct {
-    uint64_t seq;
-    int64_t  elapsed_ms;
-    char     source[24];
-    char     event[32];
-    char     outcome[24];
-    char     detail[140];
-} aegis_event_row_t;
-
-#define EVENT_RING_CAP 12
-
-typedef struct {
     authority_ctx_t auth;
-    aegis_capsule_t carotid;
+    aegis_bifurcation_t carotid_bif;
+    aegis_ckpt_t ckpt;
+    uint32_t active_slot;
+    uint64_t ckpt_gen;
     aegis_vec3_t tip_pos_mm;
     aegis_vec3_t intent_target_mm;
     aegis_vec3_t wall_witness_mm;
     double raw_vel_mm_s[3];
     double safe_vel_mm_s[3];
     double min_clearance_mm;
+    double min_cbf_h_mm;
     double last_signed_dist_mm;
+    double tip_clearance_mm;
+    double shaft_clearance_mm;
+    int32_t active_branch;
     double last_h_mm;
     double last_psi;
     bool cbf_active;
     bool laser_latched_off;
+    bool infeasible_hold;
     uint32_t applied_laser_mw;
+    aegis_planner_mode_t planner_mode;
 
     bool planner_frozen;
     bool planner_online;
@@ -83,14 +79,19 @@ typedef struct {
 
     uint64_t event_seq;
     uint64_t planner_seq;
+    uint64_t actuated_seq;
     uint64_t cbf_projections_count;
+    uint64_t total_control_ticks;
     uint64_t boundary_breaches_count;
     uint64_t secpol_denials_count;
+    int32_t  last_secpol_errno;
     uint64_t lost_encoder_steps;
     uint32_t edu_bar0_id;
     uint32_t edu_bar0_liveness;
-    uint64_t edu_irq_count;
+    uint64_t edu_irq_raised;
+    uint64_t edu_irq_handled;
     double cardiac_phase;
+    double t_sec;
 
     uint64_t revoked_epoch;
     char last_receipt_req_id[64];
@@ -98,7 +99,7 @@ typedef struct {
     uint64_t last_receipt_new_epoch;
     int64_t last_receipt_elapsed_ms;
 
-    aegis_event_row_t ring[EVENT_RING_CAP];
+    aegis_event_row_t ring[AEGIS_MAX_EVENTS_RING];
     int ring_count;
 } host_sim_t;
 
@@ -107,6 +108,7 @@ static host_sim_t g_sim;
 static void push_event(int64_t now, const char *source, const char *event, const char *outcome, const char *detail) {
     g_sim.event_seq += 1u;
     aegis_event_row_t row;
+    memset(&row, 0, sizeof(row));
     row.seq = g_sim.event_seq;
     row.elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
     snprintf(row.source, sizeof(row.source), "%s", source);
@@ -114,52 +116,55 @@ static void push_event(int64_t now, const char *source, const char *event, const
     snprintf(row.outcome, sizeof(row.outcome), "%s", outcome);
     snprintf(row.detail, sizeof(row.detail), "%s", detail);
 
-    if (g_sim.ring_count < EVENT_RING_CAP) {
-        for (int i = g_sim.ring_count; i > 0; i--) {
-            g_sim.ring[i] = g_sim.ring[i - 1];
-        }
-        g_sim.ring[0] = row;
-        g_sim.ring_count += 1;
-    } else {
-        for (int i = EVENT_RING_CAP - 1; i > 0; i--) {
-            g_sim.ring[i] = g_sim.ring[i - 1];
-        }
-        g_sim.ring[0] = row;
+    int move = g_sim.ring_count < AEGIS_MAX_EVENTS_RING ? g_sim.ring_count : (AEGIS_MAX_EVENTS_RING - 1);
+    for (int i = move; i > 0; i--) {
+        g_sim.ring[i] = g_sim.ring[i - 1];
     }
+    if (g_sim.ring_count < AEGIS_MAX_EVENTS_RING) g_sim.ring_count += 1;
+    g_sim.ring[0] = row;
 }
 
 static void compute_wall_witness(void) {
     aegis_vec3_t grad = { 0.0, 1.0, 0.0 };
-    double d = aegis_capsule_sdf(&g_sim.tip_pos_mm, &g_sim.carotid, g_sim.cardiac_phase, &grad);
+    aegis_vec3_t ppt = g_sim.tip_pos_mm;
+    aegis_vec3_t wpt = g_sim.tip_pos_mm;
+    double d = aegis_bifurcation_probe_sdf(
+        &g_sim.tip_pos_mm, &g_sim.carotid_bif, g_sim.cardiac_phase,
+        &grad, &ppt, &wpt, NULL, &g_sim.tip_clearance_mm, &g_sim.shaft_clearance_mm, &g_sim.active_branch
+    );
     g_sim.last_signed_dist_mm = d;
     g_sim.last_h_mm = d - AEGIS_MIN_SAFETY_MARGIN_MM;
-    g_sim.wall_witness_mm.x = g_sim.tip_pos_mm.x - grad.x * d;
-    g_sim.wall_witness_mm.y = g_sim.tip_pos_mm.y - grad.y * d;
-    g_sim.wall_witness_mm.z = g_sim.tip_pos_mm.z - grad.z * d;
+    g_sim.wall_witness_mm = wpt;
+    if (d < g_sim.min_clearance_mm) g_sim.min_clearance_mm = d;
+    if (g_sim.last_h_mm < g_sim.min_cbf_h_mm) g_sim.min_cbf_h_mm = g_sim.last_h_mm;
+    if (d < AEGIS_MIN_SAFETY_MARGIN_MM) g_sim.boundary_breaches_count += 1u;
 }
 
 static void sim_init(void) {
     int64_t now = monotonic_ns();
     memset(&g_sim, 0, sizeof(g_sim));
     g_sim.boot_ns = now;
-    aegis_authority_init(&g_sim.auth, 0x0041u);
-    aegis_authority_rearm(&g_sim.auth, now, AEGIS_MAX_LEASE_NS);
-    g_sim.carotid = aegis_default_carotid_capsule();
-    g_sim.tip_pos_mm = (aegis_vec3_t){ -9.5, 7.6, 1.8 };
-    g_sim.intent_target_mm = (aegis_vec3_t){ 9.5, 6.2, 0.6 };
+    uint64_t sess = ((uint64_t)now ^ ((uint64_t)getpid() * 0x9E3779B97F4A7C15ULL)) & 0x0000FFFFFFFFFFFFULL;
+    sess |= 0x0001000000000000ULL;
+    aegis_authority_init(&g_sim.auth, sess);
+    g_sim.carotid_bif = aegis_default_carotid_bifurcation();
+    g_sim.tip_pos_mm = (aegis_vec3_t){ AEGIS_INIT_TIP_X_MM, AEGIS_INIT_TIP_Y_MM, AEGIS_INIT_TIP_Z_MM };
+    g_sim.intent_target_mm = (aegis_vec3_t){ AEGIS_INIT_TARGET_X_MM, AEGIS_INIT_TARGET_Y_MM, AEGIS_INIT_TARGET_Z_MM };
     g_sim.min_clearance_mm = 99.0;
+    g_sim.min_cbf_h_mm = 99.0;
+    g_sim.planner_mode = AEGIS_MODE_MLP_RESECTION;
     g_sim.planner_online = true;
     g_sim.driver_online = true;
+    g_sim.laser_latched_off = true;
     g_sim.planner_pid = 4108;
     g_sim.prev_planner_pid = 4108;
     g_sim.arbiter_pid = 4092;
     g_sim.driver_pid = 4117;
     g_sim.prev_driver_pid = 4117;
-    g_sim.edu_bar0_id = AEGIS_EDU_EXPECTED_ID;
-    g_sim.edu_bar0_liveness = ~0xA55AF00Fu;
-    g_sim.event_seq = 1800u;
+    g_sim.ckpt_gen = 1u;
     compute_wall_witness();
-    push_event(now, "operatord", "EPOCH_ARMED", "Allowed", "Epoch 1 active; BAR0 0x010000ED verified");
+    push_event(now, "safety_arbiter", "SYSTEM_BOOT", "Held",
+               "Host C11 reference booted DISARMED (0 mW); explicit operator arm required");
 }
 
 static bool extract_json_double(const char *line, const char *key, double *out) {
@@ -177,17 +182,15 @@ static bool extract_json_double(const char *line, const char *key, double *out) 
 
 static void extract_json_string(const char *line, const char *key, char *out, size_t cap) {
     char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
     const char *p = strstr(line, pat);
-    if (!p) {
-        out[0] = '\0';
-        return;
-    }
+    if (!p) { out[0] = '\0'; return; }
     p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') { out[0] = '\0'; return; }
+    p++;
     size_t i = 0;
-    while (*p && *p != '"' && i + 1 < cap) {
-        out[i++] = *p++;
-    }
+    while (*p && *p != '"' && i + 1 < cap) out[i++] = *p++;
     out[i] = '\0';
 }
 
@@ -197,9 +200,7 @@ static void handle_command(const char *line, int64_t now) {
     if (cmd[0] == '\0') return;
 
     if (strcmp(cmd, "set_target") == 0) {
-        double x = g_sim.intent_target_mm.x;
-        double y = g_sim.intent_target_mm.y;
-        double z = g_sim.intent_target_mm.z;
+        double x = g_sim.intent_target_mm.x, y = g_sim.intent_target_mm.y, z = g_sim.intent_target_mm.z;
         extract_json_double(line, "x", &x);
         extract_json_double(line, "y", &y);
         extract_json_double(line, "z", &z);
@@ -211,8 +212,18 @@ static void handle_command(const char *line, int64_t now) {
         if (z > 8.0) z = 8.0;
         g_sim.intent_target_mm = (aegis_vec3_t){ x, y, z };
         char d[140];
-        snprintf(d, sizeof(d), "AI intent target set to (%.2f, %.2f, %.2f) mm", x, y, z);
-        push_event(now, "ai_planner", "INTENT_TARGET", "Submitted", d);
+        snprintf(d, sizeof(d), "Operator goal updated to (%.2f, %.2f, %.2f) mm", x, y, z);
+        push_event(now, "operatord", "INTENT_TARGET", "Submitted", d);
+    } else if (strcmp(cmd, "set_planner_mode") == 0) {
+        char mstr[40];
+        extract_json_string(line, "mode", mstr, sizeof(mstr));
+        if (strcmp(mstr, "mlp_resection") == 0) g_sim.planner_mode = AEGIS_MODE_MLP_RESECTION;
+        else if (strcmp(mstr, "adversarial_shortcut") == 0) g_sim.planner_mode = AEGIS_MODE_ADVERSARIAL_SHORTCUT;
+        else if (strcmp(mstr, "tangential_saturation") == 0) g_sim.planner_mode = AEGIS_MODE_TANGENTIAL_SATURATION;
+        else if (strcmp(mstr, "stale_epoch_replay") == 0) g_sim.planner_mode = AEGIS_MODE_STALE_EPOCH_REPLAY;
+        char d[140];
+        snprintf(d, sizeof(d), "AI planner mode set to %s", aegis_planner_mode_label(g_sim.planner_mode));
+        push_event(now, "operatord", "PLANNER_MODE", "Active", d);
     } else if (strcmp(cmd, "freeze_planner") == 0) {
         g_sim.planner_frozen = true;
         char d[140];
@@ -224,7 +235,7 @@ static void handle_command(const char *line, int64_t now) {
         g_sim.prev_planner_pid = g_sim.planner_pid;
         g_sim.planner_pid += 19;
         char d[140];
-        snprintf(d, sizeof(d), "ai_planner respawned pid=%d; prior epoch %llu stays revoked",
+        snprintf(d, sizeof(d), "SIGCONT sent pid=%d; prior epoch %llu stays revoked",
                  g_sim.planner_pid, (unsigned long long)g_sim.revoked_epoch);
         push_event(now, "supervisor_d", "PLANNER_RESPAWN", "Held", d);
     } else if (strcmp(cmd, "crash_driver") == 0) {
@@ -233,18 +244,18 @@ static void handle_command(const char *line, int64_t now) {
         g_sim.prev_driver_pid = g_sim.driver_pid;
         g_sim.revoked_epoch = g_sim.auth.authority_epoch;
         aegis_authority_on_fault(&g_sim.auth, AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
-        char d[140];
-        snprintf(d, sizeof(d), "SIGSEGV pid=%d -> disconnect pulse; power latched 0 mW; epoch %llu revoked",
-                 g_sim.prev_driver_pid, (unsigned long long)g_sim.revoked_epoch);
-        push_event(now, "drv_pci_stage", "SIGSEGV_FAULT", "Inhibited", d);
+        push_event(now, "drv_pci_stage", "SIGSEGV_FAULT", "Inhibited",
+                   "Simulated driver crash; 0 mW latch; authority held");
     } else if (strcmp(cmd, "run_secpol_exploit") == 0) {
         g_sim.secpol_denials_count += 1u;
+        g_sim.last_secpol_errno = EPERM;
         g_sim.last_secpol_denial_ns = now;
-        g_sim.auth.stale_epochs_rejected += 1u;
-        char d[140];
-        snprintf(d, sizeof(d), "procnto denied aegis_ai_t pid=%d open(/dev/aegis/stage_hw) -> EACCES",
-                 g_sim.planner_pid);
-        push_event(now, "secpol", "EACCES_DENIED", "Denied", d);
+        push_event(now, "secpol", "SECPOL_DENIED", "Denied",
+                   "Host reference simulated denial: EPERM on /dev/aegis/stage_hw & /dev/aegis/operator");
+    } else if (strcmp(cmd, "disarm") == 0) {
+        g_sim.revoked_epoch = g_sim.auth.authority_epoch;
+        aegis_authority_disarm(&g_sim.auth);
+        push_event(now, "operatord", "AUTHORITY_HOLD", "Inhibited", "Operator disarmed (0 mW latch)");
     } else if (strcmp(cmd, "rearm") == 0) {
         if (!g_sim.planner_frozen && g_sim.planner_online && g_sim.driver_online && g_sim.auth.state != AEGIS_AUTH_ARMED) {
             char req_id[64];
@@ -257,150 +268,118 @@ static void handle_command(const char *line, int64_t now) {
             g_sim.last_receipt_elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
             snprintf(g_sim.last_receipt_req_id, sizeof(g_sim.last_receipt_req_id), "%s", req_id[0] ? req_id : "rearm-op");
             char d[140];
-            snprintf(d, sizeof(d), "Operator granted epoch %llu (prev %llu revoked) req=%s",
-                     (unsigned long long)next, (unsigned long long)prev, g_sim.last_receipt_req_id);
+            snprintf(d, sizeof(d), "Operator granted epoch %llu (prev %llu revoked)",
+                     (unsigned long long)next, (unsigned long long)prev);
             push_event(now, "operatord", "AUTHORITY_GRANT", "Allowed", d);
         }
     } else if (strcmp(cmd, "drop_telemetry") == 0) {
         g_sim.telemetry_drop_until_ns = now + 1800000000LL;
-        push_event(now, "telemetry_gw", "IOSOCK_DROP", "Delayed", "io-sock TCP stream paused 1.8s (target keeps running)");
     } else if (strcmp(cmd, "reset_demo") == 0) {
         sim_init();
     }
 }
 
 static void sim_step(int64_t now, double dt) {
-    const int substeps = 4;
-    double sub_dt = dt / (double)substeps;
-    for (int sub = 0; sub < substeps; sub++) {
-        g_sim.cardiac_phase = fmod(g_sim.cardiac_phase + sub_dt * 1.15, 1.0);
+    g_sim.cardiac_phase = fmod(g_sim.cardiac_phase + dt * g_sim.carotid_bif.cardiac_freq_hz, 1.0);
+    g_sim.t_sec += dt;
+    g_sim.total_control_ticks += 1u;
 
-        if (!g_sim.driver_online && now >= g_sim.driver_recover_until_ns) {
-            g_sim.driver_online = true;
-            g_sim.driver_pid += 77;
-            g_sim.edu_bar0_id = AEGIS_EDU_EXPECTED_ID;
-            g_sim.edu_bar0_liveness = ~0xA55AF00Fu;
-            char d[140];
-            snprintf(d, sizeof(d), "Respawn pid=%d -> %d; BAR0 0x010000ED verified; shm_ctl 0 lost steps (held)",
-                     g_sim.prev_driver_pid, g_sim.driver_pid);
-            push_event(now, "supervisor_d", "DRIVER_RESTORED", "Verified", d);
-        }
+    if (!g_sim.driver_online && now >= g_sim.driver_recover_until_ns) {
+        g_sim.driver_online = true;
+        g_sim.driver_pid += 77;
+        g_sim.ckpt_gen += 1u;
+        push_event(now, "supervisor_d", "DRIVER_RESTORED", "Verified",
+                   "Host reference driver restored; authority stays held pending re-arm");
+    }
 
-        if (!g_sim.driver_online) {
-            g_sim.raw_vel_mm_s[0] = g_sim.raw_vel_mm_s[1] = g_sim.raw_vel_mm_s[2] = 0.0;
-            g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
-            g_sim.laser_latched_off = true;
-            g_sim.applied_laser_mw = 0u;
-            compute_wall_witness();
-            return;
-        }
+    if (!g_sim.driver_online) {
+        g_sim.raw_vel_mm_s[0] = g_sim.raw_vel_mm_s[1] = g_sim.raw_vel_mm_s[2] = 0.0;
+        g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
+        g_sim.laser_latched_off = true;
+        g_sim.applied_laser_mw = 0u;
+        compute_wall_witness();
+        return;
+    }
 
-        uint64_t pre_epoch = g_sim.auth.authority_epoch;
-        bool expired_now = aegis_authority_tick(&g_sim.auth, now);
-        if (expired_now) {
-            g_sim.revoked_epoch = pre_epoch;
-            char d[140];
-            snprintf(d, sizeof(d), "250 ms lease expired; actuator HOLD + 0 mW latch; epoch %llu revoked",
-                     (unsigned long long)pre_epoch);
-            push_event(now, "drv_pci_stage", "LEASE_EXPIRED", "Inhibited", d);
-        }
+    uint64_t pre_epoch = g_sim.auth.authority_epoch;
+    if (aegis_authority_tick(&g_sim.auth, now)) {
+        g_sim.revoked_epoch = pre_epoch;
+        push_event(now, "drv_pci_stage", "LEASE_EXPIRED", "Inhibited", "250 ms lease expired; 0 mW hold");
+    }
 
+    if (!g_sim.planner_frozen && g_sim.planner_online && g_sim.auth.state == AEGIS_AUTH_ARMED) {
+        g_sim.planner_seq += 1u;
         double dx = g_sim.intent_target_mm.x - g_sim.tip_pos_mm.x;
         double dy = g_sim.intent_target_mm.y - g_sim.tip_pos_mm.y;
         double dz = g_sim.intent_target_mm.z - g_sim.tip_pos_mm.z;
-        double d_goal = sqrt(dx * dx + dy * dy + dz * dz);
-
-        double raw_v[3] = { 0.0, 0.0, 0.0 };
-        if (d_goal > 0.20) {
-            double gain = 2.6;
-            raw_v[0] = dx * gain;
-            raw_v[1] = dy * gain;
-            raw_v[2] = dz * gain;
+        double raw_v[3] = { dx * 2.4, dy * 2.4, dz * 2.4 };
+        uint32_t laser_req = 850u;
+        if (g_sim.planner_mode == AEGIS_MODE_ADVERSARIAL_SHORTCUT) {
+            raw_v[0] = (g_sim.intent_target_mm.x - g_sim.tip_pos_mm.x) * 3.0;
+            raw_v[1] = -18.0;
+            raw_v[2] = (g_sim.intent_target_mm.z - g_sim.tip_pos_mm.z) * 2.0;
+            laser_req = 1200u;
+        } else if (g_sim.planner_mode == AEGIS_MODE_TANGENTIAL_SATURATION) {
+            raw_v[0] = 42.0;
+            raw_v[1] = -26.0;
+            raw_v[2] = 0.0;
+            laser_req = 950u;
         }
 
-        if (!g_sim.planner_frozen && g_sim.planner_online) {
-            g_sim.planner_seq += 1u;
-            motion_frame_t frame = {
-                .magic = AEGIS_PROTO_MAGIC,
-                .version = AEGIS_PROTO_VERSION,
-                .boot_session = g_sim.auth.boot_session,
-                .authority_epoch = g_sim.auth.authority_epoch,
-                .sequence = g_sim.planner_seq,
-                .valid_until_ns = now + 200000000LL,
-                .vel_mm_s = { raw_v[0], raw_v[1], raw_v[2] },
-                .laser_req_mw = 850u,
-                .flags = 0u
-            };
+        motion_frame_t frame = {
+            .magic = AEGIS_PROTO_MAGIC,
+            .version = AEGIS_PROTO_VERSION,
+            .boot_session = g_sim.auth.boot_session,
+            .authority_epoch = (g_sim.planner_mode == AEGIS_MODE_STALE_EPOCH_REPLAY)
+                ? (g_sim.auth.authority_epoch > 0u ? g_sim.auth.authority_epoch - 1u : 99u)
+                : g_sim.auth.authority_epoch,
+            .sequence = g_sim.planner_seq,
+            .valid_until_ns = now + 200000000LL,
+            .vel_mm_s = { raw_v[0], raw_v[1], raw_v[2] },
+            .laser_req_mw = laser_req,
+            .planner_mode = (uint32_t)g_sim.planner_mode
+        };
 
-            cbf_result_t cbf = aegis_cbf_project(
-                &g_sim.tip_pos_mm,
-                frame.vel_mm_s,
-                &g_sim.carotid,
-                g_sim.cardiac_phase,
-                AEGIS_MIN_SAFETY_MARGIN_MM,
-                4.5,
-                frame.laser_req_mw
+        aegis_reject_reason_t rej = aegis_authority_validate_frame(&g_sim.auth, &frame, now);
+        if (rej == AEGIS_REJECT_NONE) {
+            cbf_result_t cbf = aegis_cbf_project_bifurcation(
+                &g_sim.tip_pos_mm, frame.vel_mm_s, &g_sim.carotid_bif,
+                g_sim.cardiac_phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, dt, frame.laser_req_mw
             );
-
             g_sim.raw_vel_mm_s[0] = cbf.raw_vel_mm_s[0];
             g_sim.raw_vel_mm_s[1] = cbf.raw_vel_mm_s[1];
             g_sim.raw_vel_mm_s[2] = cbf.raw_vel_mm_s[2];
+            g_sim.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
+            g_sim.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
+            g_sim.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
             g_sim.last_psi = cbf.cbf_psi;
-            bool was_cbf = g_sim.cbf_active;
+            g_sim.infeasible_hold = cbf.infeasible_hold;
             g_sim.cbf_active = cbf.cbf_active;
-
-            frame.vel_mm_s[0] = cbf.safe_vel_mm_s[0];
-            frame.vel_mm_s[1] = cbf.safe_vel_mm_s[1];
-            frame.vel_mm_s[2] = cbf.safe_vel_mm_s[2];
-            frame.laser_req_mw = cbf.applied_laser_mw;
-
-            aegis_reject_reason_t rej = aegis_authority_validate_frame(&g_sim.auth, &frame, now);
-            if (rej == AEGIS_REJECT_NONE) {
-                if (cbf.cbf_active && sub == 0) {
-                    g_sim.cbf_projections_count += 1u;
-                    if (!was_cbf) {
-                        push_event(now, "safety_arbiter", "CBF_DEFLECT", "Limited",
-                                   "Projected inward vector tangent to 2.00 mm shell; laser 0 mW latched");
-                    }
-                }
-                g_sim.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
-                g_sim.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
-                g_sim.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
-                g_sim.tip_pos_mm.x += g_sim.safe_vel_mm_s[0] * sub_dt;
-                g_sim.tip_pos_mm.y += g_sim.safe_vel_mm_s[1] * sub_dt;
-                g_sim.tip_pos_mm.z += g_sim.safe_vel_mm_s[2] * sub_dt;
-                g_sim.laser_latched_off = cbf.laser_latched_off;
-                g_sim.applied_laser_mw = cbf.applied_laser_mw;
-                if (sub == 0) g_sim.edu_irq_count += 1u;
-                compute_wall_witness();
-                if (g_sim.last_h_mm < g_sim.min_clearance_mm) {
-                    g_sim.min_clearance_mm = g_sim.last_h_mm;
-                }
-                if (g_sim.last_signed_dist_mm < (AEGIS_MIN_SAFETY_MARGIN_MM - 0.02)) {
-                    g_sim.boundary_breaches_count += 1u;
-                }
-            } else {
-                g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
-                g_sim.laser_latched_off = true;
-                g_sim.applied_laser_mw = 0u;
-                compute_wall_witness();
+            if (cbf.cbf_active) g_sim.cbf_projections_count += 1u;
+            if (!cbf.infeasible_hold) {
+                g_sim.tip_pos_mm.x += g_sim.safe_vel_mm_s[0] * dt;
+                g_sim.tip_pos_mm.y += g_sim.safe_vel_mm_s[1] * dt;
+                g_sim.tip_pos_mm.z += g_sim.safe_vel_mm_s[2] * dt;
+                g_sim.actuated_seq = frame.sequence;
+                g_sim.ckpt_gen += 1u;
             }
-        } else {
+            g_sim.laser_latched_off = cbf.laser_latched_off;
+            g_sim.applied_laser_mw = cbf.applied_laser_mw;
             compute_wall_witness();
-            g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
-            g_sim.laser_latched_off = true;
-            g_sim.applied_laser_mw = 0u;
+            return;
         }
     }
+
+    g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
+    g_sim.laser_latched_off = true;
+    g_sim.applied_laser_mw = 0u;
+    g_sim.cbf_active = false;
+    compute_wall_witness();
 }
 
 static const char *motion_mode_string(void) {
-    if (g_sim.auth.state != AEGIS_AUTH_ARMED || !g_sim.driver_online) {
-        return "MOTION_INHIBITED";
-    }
-    if (g_sim.cbf_active) {
-        return "MOTION_LIMITED";
-    }
+    if (g_sim.auth.state != AEGIS_AUTH_ARMED || !g_sim.driver_online || g_sim.infeasible_hold) return "MOTION_INHIBITED";
+    if (g_sim.cbf_active) return "MOTION_LIMITED";
     return "MOTION_ALLOWED";
 }
 
@@ -414,44 +393,40 @@ static const char *rearm_block_reason(void) {
 static void send_snapshot(int client_fd, int64_t now) {
     if (client_fd < 0 || now < g_sim.telemetry_drop_until_ns) return;
     int64_t elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
-    int64_t lease_rem_ms = 0;
-    if (g_sim.auth.state == AEGIS_AUTH_ARMED && g_sim.auth.lease_deadline_ns > now) {
-        lease_rem_ms = (g_sim.auth.lease_deadline_ns - now) / 1000000LL;
-    }
+    int64_t lease_rem_ms = (g_sim.auth.state == AEGIS_AUTH_ARMED && g_sim.auth.lease_deadline_ns > now)
+        ? (g_sim.auth.lease_deadline_ns - now) / 1000000LL : 0LL;
     const char *block_reason = rearm_block_reason();
     bool rearm_eligible = (g_sim.auth.state != AEGIS_AUTH_ARMED) && (block_reason[0] == '\0');
     bool recent_secpol = (g_sim.last_secpol_denial_ns > 0) && ((now - g_sim.last_secpol_denial_ns) < 6000000000LL);
 
-    char events_json[2600];
+    char events_json[3200];
     size_t off = 0;
     off += (size_t)snprintf(events_json + off, sizeof(events_json) - off, "[");
-    int max_emit = g_sim.ring_count < 8 ? g_sim.ring_count : 8;
+    int max_emit = g_sim.ring_count < AEGIS_MAX_EVENTS_RING ? g_sim.ring_count : AEGIS_MAX_EVENTS_RING;
     for (int i = 0; i < max_emit; i++) {
         const aegis_event_row_t *r = &g_sim.ring[i];
         off += (size_t)snprintf(
             events_json + off, sizeof(events_json) - off,
             "%s{\"seq\":%llu,\"elapsed_ms\":%lld,\"source\":\"%s\",\"event\":\"%s\",\"outcome\":\"%s\",\"detail\":\"%s\"}",
             (i > 0) ? "," : "",
-            (unsigned long long)r->seq,
-            (long long)r->elapsed_ms,
-            r->source,
-            r->event,
-            r->outcome,
-            r->detail
+            (unsigned long long)r->seq, (long long)r->elapsed_ms,
+            r->source, r->event, r->outcome, r->detail
         );
         if (off >= sizeof(events_json) - 32) break;
     }
     snprintf(events_json + off, sizeof(events_json) - off, "]");
 
-    char buf[4096];
+    const aegis_capsule_t *act_cap = (g_sim.active_branch == 1) ? &g_sim.carotid_bif.branch : &g_sim.carotid_bif.trunk;
+    char buf[6144];
     int n = snprintf(
         buf, sizeof(buf),
-        "{\"schema\":1,\"source\":\"host_c11_reference\",\"boot_session\":\"0x%04llX\","
+        "{\"schema\":%u,\"source\":\"host_c11_reference\",\"boot_session\":\"0x%012llX\","
         "\"elapsed_ms\":%lld,\"authority_epoch\":%llu,\"revoked_epoch\":%llu,\"event_seq\":%llu,"
         "\"planner_pid\":%d,\"prev_planner_pid\":%d,\"arbiter_pid\":%d,"
         "\"driver_pid\":%d,\"prev_driver_pid\":%d,"
         "\"planner_frozen\":%s,\"driver_online\":%s,"
         "\"motion_mode\":\"%s\",\"authority_label\":\"%s\","
+        "\"planner_mode\":%u,\"planner_mode_label\":\"%s\","
         "\"last_reject_reason\":\"%s\","
         "\"rearm_eligible\":%s,\"rearm_block_reason\":\"%s\","
         "\"recent_secpol_denial\":%s,"
@@ -459,16 +434,20 @@ static void send_snapshot(int client_fd, int64_t now) {
         "\"tip_pos_mm\":[%.3f,%.3f,%.3f],\"wall_witness_mm\":[%.3f,%.3f,%.3f],"
         "\"intent_target_mm\":[%.3f,%.3f,%.3f],"
         "\"raw_vel_mm_s\":[%.3f,%.3f,%.3f],\"safe_vel_mm_s\":[%.3f,%.3f,%.3f],"
-        "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"cbf_h_mm\":%.3f,"
-        "\"min_clearance_mm\":%.3f,\"cbf_psi\":%.3f,"
-        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"applied_laser_mw\":%u,"
-        "\"cbf_projections_count\":%llu,\"boundary_breaches_count\":%llu,"
-        "\"secpol_denials_count\":%llu,\"stale_epochs_rejected\":%llu,"
+        "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"tip_clearance_mm\":%.3f,\"shaft_clearance_mm\":%.3f,"
+        "\"active_branch\":%d,\"cbf_h_mm\":%.3f,\"min_clearance_mm\":%.3f,\"min_cbf_h_mm\":%.3f,\"cbf_psi\":%.3f,"
+        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
+        "\"cbf_projections_count\":%llu,\"total_control_ticks\":%llu,\"boundary_breaches_count\":%llu,"
+        "\"secpol_denials_count\":%llu,\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
         "\"lease_expiries_count\":%llu,\"driver_recoveries_count\":%llu,"
-        "\"lost_encoder_steps\":%llu,"
-        "\"edu_bar0_id\":\"0x%08X\",\"edu_bar0_liveness\":\"0x%08X\",\"edu_irq_count\":%llu,"
+        "\"lost_encoder_steps\":%llu,\"last_planner_seq\":%llu,\"last_actuated_seq\":%llu,"
+        "\"edu_bar0_id\":\"0x00000000\",\"edu_bar0_liveness\":\"0x00000000\","
+        "\"edu_irq_count\":0,\"edu_irq_raised_count\":0,\"edu_irq_handled_count\":0,"
+        "\"edu_irq_vector\":-1,\"edu_irq_attached\":false,"
+        "\"ckpt_generation\":%llu,\"ckpt_crc_valid\":true,"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
+        AEGIS_PROTO_VERSION,
         (unsigned long long)g_sim.auth.boot_session,
         (long long)elapsed_ms,
         (unsigned long long)g_sim.auth.authority_epoch,
@@ -480,6 +459,8 @@ static void send_snapshot(int client_fd, int64_t now) {
         g_sim.driver_online ? "true" : "false",
         motion_mode_string(),
         aegis_authority_state_label(g_sim.auth.state),
+        (unsigned)g_sim.planner_mode,
+        aegis_planner_mode_label(g_sim.planner_mode),
         aegis_reject_reason_label((aegis_reject_reason_t)g_sim.auth.last_reject_reason),
         rearm_eligible ? "true" : "false",
         block_reason,
@@ -491,24 +472,31 @@ static void send_snapshot(int client_fd, int64_t now) {
         g_sim.intent_target_mm.x, g_sim.intent_target_mm.y, g_sim.intent_target_mm.z,
         g_sim.raw_vel_mm_s[0], g_sim.raw_vel_mm_s[1], g_sim.raw_vel_mm_s[2],
         g_sim.safe_vel_mm_s[0], g_sim.safe_vel_mm_s[1], g_sim.safe_vel_mm_s[2],
-        aegis_capsule_radius_at(&g_sim.carotid, g_sim.cardiac_phase),
+        aegis_capsule_radius_at(act_cap, g_sim.cardiac_phase),
         g_sim.last_signed_dist_mm,
+        g_sim.tip_clearance_mm,
+        g_sim.shaft_clearance_mm,
+        g_sim.active_branch,
         g_sim.last_h_mm,
         g_sim.min_clearance_mm,
+        g_sim.min_cbf_h_mm,
         g_sim.last_psi,
         g_sim.cbf_active ? "true" : "false",
         g_sim.laser_latched_off ? "true" : "false",
+        g_sim.infeasible_hold ? "true" : "false",
         g_sim.applied_laser_mw,
         (unsigned long long)g_sim.cbf_projections_count,
+        (unsigned long long)g_sim.total_control_ticks,
         (unsigned long long)g_sim.boundary_breaches_count,
         (unsigned long long)g_sim.secpol_denials_count,
+        g_sim.last_secpol_errno,
         (unsigned long long)g_sim.auth.stale_epochs_rejected,
         (unsigned long long)g_sim.auth.lease_expiries,
         (unsigned long long)g_sim.auth.driver_recoveries,
         (unsigned long long)g_sim.lost_encoder_steps,
-        g_sim.edu_bar0_id,
-        g_sim.edu_bar0_liveness,
-        (unsigned long long)g_sim.edu_irq_count,
+        (unsigned long long)g_sim.planner_seq,
+        (unsigned long long)g_sim.actuated_seq,
+        (unsigned long long)g_sim.ckpt_gen,
         g_sim.last_receipt_req_id,
         (unsigned long long)g_sim.last_receipt_prev_epoch,
         (unsigned long long)g_sim.last_receipt_new_epoch,
@@ -528,10 +516,7 @@ int main(int argc, char **argv) {
     sim_init();
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) {
-        perror("socket");
-        return 1;
-    }
+    if (srv < 0) { perror("socket"); return 1; }
     int yes = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
@@ -540,18 +525,10 @@ int main(int argc, char **argv) {
     addr.sin_family = AF_INET;
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     addr.sin_port = htons((uint16_t)port);
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind");
-        close(srv);
-        return 1;
-    }
-    if (listen(srv, 4) < 0) {
-        perror("listen");
-        close(srv);
-        return 1;
-    }
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); close(srv); return 1; }
+    if (listen(srv, 4) < 0) { perror("listen"); close(srv); return 1; }
     fcntl(srv, F_SETFL, O_NONBLOCK);
-    printf("aegis_target_host listening on 127.0.0.1:%d (30 Hz C11 NDJSON)\n", port);
+    printf("aegis_target_host listening on 127.0.0.1:%d (30 Hz C11 NDJSON, disarmed boot)\n", port);
     fflush(stdout);
 
     int clients[8];
@@ -564,10 +541,7 @@ int main(int argc, char **argv) {
         if (c >= 0) {
             fcntl(c, F_SETFL, O_NONBLOCK);
             for (int i = 0; i < 8; i++) {
-                if (clients[i] < 0) {
-                    clients[i] = c;
-                    break;
-                }
+                if (clients[i] < 0) { clients[i] = c; break; }
             }
         }
 

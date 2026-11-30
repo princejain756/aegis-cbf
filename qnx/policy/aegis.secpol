@@ -1,6 +1,7 @@
 # QNX 8.0 Security Policy for AEGIS-CBF (compile via secpolcompile -m)
-# Zero-trust microkernel confinement: aegis_ai_t has zero channel connect to aegis_drv_t
-# and zero hardware/network abilities, so direct open("/dev/aegis/stage_hw") returns EACCES.
+# Zero-trust microkernel confinement:
+# - aegis_ai_t can attach ONLY to /dev/aegis/intent (never /dev/aegis/stage_hw or /dev/aegis/operator)
+# - aegis_ai_t has zero channel connect to aegis_drv_t and zero hardware/network abilities
 
 type aegis_sup_t;
 type aegis_drv_t;
@@ -8,41 +9,56 @@ type aegis_arb_t;
 type aegis_ai_t;
 type aegis_net_t;
 
-# Pathname attachment boundaries for secpol_resmgr_attach / name_attach
+# Pathname attachment boundaries for secpol_resmgr_attach
 allow_attach aegis_arb_t /dev/aegis/intent;
 allow_attach aegis_arb_t /dev/aegis/operator;
 allow_attach aegis_drv_t /dev/aegis/stage_hw;
 
-# Explicit IPC channel connect matrix (aegis_ai_t -> aegis_drv_t is strictly omitted)
+# Explicit IPC channel connect matrix (aegis_ai_t -> aegis_drv_t strictly omitted)
 allow aegis_ai_t  aegis_arb_t:channel connect;
 allow aegis_arb_t aegis_drv_t:channel connect;
 allow aegis_net_t aegis_arb_t:channel connect;
 
 # Hardware abilities strictly restricted to drv_pci_stage (aegis_drv_t)
+# Including explicit QEMU PCI edu BAR0 physical aperture (0xfea00000..0xfeafffff)
 allow aegis_drv_t self:ability {
     nonroot
     pathspace
     io
     interrupt
-    mem_phys
+    mem_phys:4271898624-4272947199
+    prot_exec
+    map_fixed
+    public_channel
 };
 
-# Arbiter and network gateway minimal pathspace abilities
+# Arbiter minimal pathspace + channel abilities
 allow aegis_arb_t self:ability {
     nonroot
     pathspace
+    prot_exec
+    map_fixed
+    public_channel
 };
 
 allow aegis_net_t self:ability {
     nonroot
+    prot_exec
+    map_fixed
 };
 
 allow aegis_ai_t self:ability {
     nonroot
+    prot_exec
+    map_fixed
 };
 
 # Supervisor privileges to transition spawned children into confined types
 allow aegis_sup_t self:ability {
+    spawn
     pathspace
+    prot_exec
+    map_fixed
+    channel_connect:aegis_drv_t,aegis_arb_t
     settypeid:aegis_drv_t,aegis_arb_t,aegis_ai_t,aegis_net_t
 };

@@ -9,20 +9,29 @@ extern "C" {
 #endif
 
 #define AEGIS_PROTO_MAGIC           0x41454738u /* "AEG8" */
-#define AEGIS_PROTO_VERSION         1u
+#define AEGIS_PROTO_VERSION         2u
 #define AEGIS_MAX_LEASE_NS          250000000LL /* 250 ms hard upper bound */
 #define AEGIS_MIN_SAFETY_MARGIN_MM  2.00
 #define AEGIS_LASER_INTERLOCK_MM    2.50
 #define AEGIS_MAX_TIP_SPEED_MM_S    25.00
 #define AEGIS_MAX_LASER_MW          1500u
 
+/* Guaranteed safe initial surgical probe position outside the 2.00 mm systolic bifurcation shell */
+#define AEGIS_INIT_TIP_X_MM         (-9.5)
+#define AEGIS_INIT_TIP_Y_MM         (8.2)
+#define AEGIS_INIT_TIP_Z_MM         (1.2)
+#define AEGIS_INIT_TARGET_X_MM      (4.8)
+#define AEGIS_INIT_TARGET_Y_MM      (3.0)
+#define AEGIS_INIT_TARGET_Z_MM      (0.0)
+
+/* Rigid laser probe shaft length along unit axis (+0.62, +0.76, +0.18) from tip */
+#define AEGIS_SHAFT_LEN_MM          28.0
+
 /* QNX Resource Manager mount points (all attached under secpol_resmgr_attach) */
 #define AEGIS_DEV_INTENT            "/dev/aegis/intent"
-#define AEGIS_DEV_STAGE_HW          "/dev/aegis/stage_hw"
 #define AEGIS_DEV_OPERATOR          "/dev/aegis/operator"
-#define AEGIS_DEV_FAULT_INJECT      "/dev/aegis/fault_inject"
+#define AEGIS_DEV_STAGE_HW          "/dev/aegis/stage_hw"
 #define AEGIS_SHM_STAGE_STATE       "/aegis_stage_shm"
-#define AEGIS_SHM_TELEMETRY         "/aegis_telemetry_shm"
 
 /* Stock QEMU PCI edu device (0x1234:0x11e8) registers */
 #define AEGIS_EDU_VENDOR_ID         0x1234u
@@ -34,15 +43,13 @@ extern "C" {
 #define AEGIS_EDU_REG_IRQ_ACK       0x64u
 #define AEGIS_EDU_EXPECTED_ID       0x010000EDu
 
-/* Message / devctl opcodes */
+/* Untrusted AI Planner Modes */
 typedef enum {
-    AEGIS_OP_PROPOSE_MOTION = 1,
-    AEGIS_OP_ACTUATE_FRAME  = 2,
-    AEGIS_OP_OPERATOR_ARM   = 3,
-    AEGIS_OP_OPERATOR_HOLD  = 4,
-    AEGIS_OP_FAULT_INJECT   = 5,
-    AEGIS_OP_SNAPSHOT       = 6
-} aegis_op_t;
+    AEGIS_MODE_MLP_RESECTION = 0,
+    AEGIS_MODE_ADVERSARIAL_SHORTCUT = 1,
+    AEGIS_MODE_TANGENTIAL_SATURATION = 2,
+    AEGIS_MODE_STALE_EPOCH_REPLAY = 3
+} aegis_planner_mode_t;
 
 typedef enum {
     AEGIS_AUTH_DISARMED = 0,
@@ -82,18 +89,25 @@ typedef struct {
     int64_t  valid_until_ns;
     double   vel_mm_s[3];
     uint32_t laser_req_mw;
-    uint32_t flags;
+    uint32_t planner_mode;
 } motion_frame_t;
 
 typedef struct {
-    double   raw_vel_mm_s[3];
-    double   safe_vel_mm_s[3];
-    double   signed_dist_mm;
-    double   cbf_h_mm;
-    double   cbf_psi;
-    bool     cbf_active;
-    bool     laser_latched_off;
-    uint32_t applied_laser_mw;
+    double       raw_vel_mm_s[3];
+    double       safe_vel_mm_s[3];
+    double       signed_dist_mm;
+    double       tip_clearance_mm;
+    double       shaft_clearance_mm;
+    double       cbf_h_mm;
+    double       cbf_psi;
+    double       active_r_dot_mm_s;
+    int32_t      active_branch; /* 0 = main carotid trunk, 1 = external carotid branch */
+    bool         cbf_active;
+    bool         laser_latched_off;
+    bool         infeasible_hold;
+    uint32_t     applied_laser_mw;
+    aegis_vec3_t wall_witness_mm;
+    aegis_vec3_t active_probe_pt_mm;
 } cbf_result_t;
 
 typedef struct {
@@ -121,28 +135,43 @@ typedef struct {
     int32_t  driver_pid;
     uint32_t authority_state;
     uint32_t last_reject_reason;
+    uint32_t planner_mode;
     double   tip_pos_mm[3];
     double   raw_vel_mm_s[3];
     double   safe_vel_mm_s[3];
     double   carotid_clearance_mm;
+    double   tip_clearance_mm;
+    double   shaft_clearance_mm;
     double   min_clearance_mm;
+    double   min_cbf_h_mm;
+    int32_t  active_branch;
     uint8_t  cbf_active;
     uint8_t  laser_latched_off;
+    uint8_t  infeasible_hold;
+    uint8_t  ckpt_crc_valid;
     uint32_t applied_laser_mw;
     uint64_t cbf_projections_count;
+    uint64_t total_control_ticks;
     uint64_t boundary_breaches_count;
     uint64_t secpol_denials_count;
     uint64_t stale_epochs_rejected;
     uint64_t lease_expiries_count;
     uint64_t driver_recoveries_count;
     uint64_t lost_encoder_steps;
+    uint64_t last_planner_seq;
+    uint64_t last_actuated_seq;
     uint32_t edu_bar0_id;
     uint32_t edu_bar0_liveness;
-    uint64_t edu_irq_count;
+    uint64_t edu_irq_raised_count;
+    uint64_t edu_irq_handled_count;
+    int32_t  edu_irq_vector;
+    int32_t  edu_irq_attached;
+    uint64_t ckpt_generation;
+    int32_t  last_secpol_errno;
 } telemetry_snapshot_t;
 
-#define AEGIS_CKPT_MAGIC            0x41434B50u /* "ACKP" */
-#define AEGIS_MAX_EVENTS_RING       8
+#define AEGIS_CKPT_MAGIC            0x41434B52u /* "ACKR" */
+#define AEGIS_MAX_EVENTS_RING       10
 #define AEGIS_CMD_LINE_MAX          256
 
 typedef struct {
@@ -154,19 +183,32 @@ typedef struct {
     char     detail[160];
 } aegis_event_row_t;
 
+/* Single CRC32-protected checkpoint slot (crc32 covers all bytes after crc32) */
 typedef struct {
     uint32_t magic;
     uint32_t version;
+    uint64_t generation;
+    uint32_t crc32;
+    uint32_t reserved;
     uint64_t boot_session;
+    uint64_t last_epoch;
+    uint64_t last_sequence;
     uint64_t encoder_steps;
     uint64_t lost_encoder_steps;
     double   tip_pos_mm[3];
     uint32_t edu_bar0_id;
     uint32_t edu_bar0_liveness;
-    uint64_t edu_irq_count;
+    uint64_t edu_irq_raised;
+    uint64_t edu_irq_handled;
+    int32_t  edu_irq_vector;
+    int32_t  edu_irq_attached;
     int32_t  last_driver_pid;
     int32_t  prev_driver_pid;
     uint64_t driver_recoveries;
+} aegis_ckpt_slot_t;
+
+typedef struct {
+    aegis_ckpt_slot_t slots[2];
 } aegis_ckpt_t;
 
 typedef struct {
@@ -181,7 +223,13 @@ typedef struct {
     int32_t  driver_pid;
     uint32_t edu_bar0_id;
     uint32_t edu_bar0_liveness;
-    uint64_t edu_irq_count;
+    uint64_t edu_irq_raised;
+    uint64_t edu_irq_handled;
+    int32_t  edu_irq_vector;
+    int32_t  edu_irq_attached;
+    uint64_t ckpt_generation;
+    uint8_t  ckpt_crc_valid;
+    uint64_t last_ack_sequence;
     uint64_t encoder_steps;
     uint64_t lost_encoder_steps;
     double   tip_pos_mm[3];
@@ -200,10 +248,13 @@ typedef struct {
 
 typedef struct {
     int32_t  accepted;
+    uint32_t reject_reason;
     uint32_t authority_state;
+    uint32_t planner_mode;
     uint64_t authority_epoch;
     uint64_t boot_session;
     double   tip_pos_mm[3];
+    double   intent_target_mm[3];
     int32_t  planner_frozen;
     int32_t  run_exploit_probe;
 } aegis_propose_reply_t;
@@ -237,7 +288,8 @@ typedef struct {
     double   cbf_psi;
     char     motion_mode[24];
     char     authority_label[32];
-    char     last_reject_reason_str[32];
+    char     planner_mode_label[32];
+    char     last_reject_reason_str[36];
     char     rearm_block_reason[96];
     char     receipt_req_id[64];
     uint64_t receipt_prev_epoch;

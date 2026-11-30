@@ -37,7 +37,7 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
     if (client_fd < 0) return;
     if (monotonic_ns() < g_drop_until_ns) return;
 
-    char events_json[2600];
+    char events_json[3200];
     size_t off = 0;
     off += (size_t)snprintf(events_json + off, sizeof(events_json) - off, "[");
     int max_emit = s->ring_count < AEGIS_MAX_EVENTS_RING ? s->ring_count : AEGIS_MAX_EVENTS_RING;
@@ -58,15 +58,16 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
     }
     snprintf(events_json + off, sizeof(events_json) - off, "]");
 
-    char buf[4096];
+    char buf[6144];
     int n = snprintf(
         buf, sizeof(buf),
-        "{\"schema\":1,\"source\":\"qnx_8_0_qemu_target\",\"boot_session\":\"0x%04llX\","
+        "{\"schema\":%u,\"source\":\"qnx_8_0_qemu_target\",\"boot_session\":\"0x%012llX\","
         "\"elapsed_ms\":%lld,\"authority_epoch\":%llu,\"revoked_epoch\":%llu,\"event_seq\":%llu,"
         "\"planner_pid\":%d,\"prev_planner_pid\":%d,\"arbiter_pid\":%d,"
         "\"driver_pid\":%d,\"prev_driver_pid\":%d,"
         "\"planner_frozen\":%s,\"driver_online\":%s,"
         "\"motion_mode\":\"%s\",\"authority_label\":\"%s\","
+        "\"planner_mode\":%u,\"planner_mode_label\":\"%s\","
         "\"last_reject_reason\":\"%s\","
         "\"rearm_eligible\":%s,\"rearm_block_reason\":\"%s\","
         "\"recent_secpol_denial\":%s,"
@@ -74,16 +75,20 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         "\"tip_pos_mm\":[%.3f,%.3f,%.3f],\"wall_witness_mm\":[%.3f,%.3f,%.3f],"
         "\"intent_target_mm\":[%.3f,%.3f,%.3f],"
         "\"raw_vel_mm_s\":[%.3f,%.3f,%.3f],\"safe_vel_mm_s\":[%.3f,%.3f,%.3f],"
-        "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"cbf_h_mm\":%.3f,"
-        "\"min_clearance_mm\":%.3f,\"cbf_psi\":%.3f,"
-        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"applied_laser_mw\":%u,"
-        "\"cbf_projections_count\":%llu,\"boundary_breaches_count\":%llu,"
-        "\"secpol_denials_count\":%llu,\"stale_epochs_rejected\":%llu,"
+        "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"tip_clearance_mm\":%.3f,\"shaft_clearance_mm\":%.3f,"
+        "\"active_branch\":%d,\"cbf_h_mm\":%.3f,\"min_clearance_mm\":%.3f,\"min_cbf_h_mm\":%.3f,\"cbf_psi\":%.3f,"
+        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
+        "\"cbf_projections_count\":%llu,\"total_control_ticks\":%llu,\"boundary_breaches_count\":%llu,"
+        "\"secpol_denials_count\":%llu,\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
         "\"lease_expiries_count\":%llu,\"driver_recoveries_count\":%llu,"
-        "\"lost_encoder_steps\":%llu,"
-        "\"edu_bar0_id\":\"0x%08X\",\"edu_bar0_liveness\":\"0x%08X\",\"edu_irq_count\":%llu,"
+        "\"lost_encoder_steps\":%llu,\"last_planner_seq\":%llu,\"last_actuated_seq\":%llu,"
+        "\"edu_bar0_id\":\"0x%08X\",\"edu_bar0_liveness\":\"0x%08X\","
+        "\"edu_irq_count\":%llu,\"edu_irq_raised_count\":%llu,\"edu_irq_handled_count\":%llu,"
+        "\"edu_irq_vector\":%d,\"edu_irq_attached\":%s,"
+        "\"ckpt_generation\":%llu,\"ckpt_crc_valid\":%s,"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
+        s->base.schema_version,
         (unsigned long long)s->base.boot_session,
         (long long)s->elapsed_ms,
         (unsigned long long)s->base.authority_epoch,
@@ -95,6 +100,8 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         s->driver_online ? "true" : "false",
         s->motion_mode,
         s->authority_label,
+        s->base.planner_mode,
+        s->planner_mode_label,
         s->last_reject_reason_str,
         s->rearm_eligible ? "true" : "false",
         s->rearm_block_reason,
@@ -108,22 +115,37 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         s->base.safe_vel_mm_s[0], s->base.safe_vel_mm_s[1], s->base.safe_vel_mm_s[2],
         s->carotid_radius_mm,
         s->signed_dist_mm,
+        s->base.tip_clearance_mm,
+        s->base.shaft_clearance_mm,
+        s->base.active_branch,
         s->cbf_h_mm,
         s->base.min_clearance_mm,
+        s->base.min_cbf_h_mm,
         s->cbf_psi,
         s->base.cbf_active ? "true" : "false",
         s->base.laser_latched_off ? "true" : "false",
+        s->base.infeasible_hold ? "true" : "false",
         s->base.applied_laser_mw,
         (unsigned long long)s->base.cbf_projections_count,
+        (unsigned long long)s->base.total_control_ticks,
         (unsigned long long)s->base.boundary_breaches_count,
         (unsigned long long)s->base.secpol_denials_count,
+        s->base.last_secpol_errno,
         (unsigned long long)s->base.stale_epochs_rejected,
         (unsigned long long)s->base.lease_expiries_count,
         (unsigned long long)s->base.driver_recoveries_count,
         (unsigned long long)s->base.lost_encoder_steps,
+        (unsigned long long)s->base.last_planner_seq,
+        (unsigned long long)s->base.last_actuated_seq,
         s->base.edu_bar0_id,
         s->base.edu_bar0_liveness,
-        (unsigned long long)s->base.edu_irq_count,
+        (unsigned long long)s->base.edu_irq_handled_count,
+        (unsigned long long)s->base.edu_irq_raised_count,
+        (unsigned long long)s->base.edu_irq_handled_count,
+        s->base.edu_irq_vector,
+        s->base.edu_irq_attached ? "true" : "false",
+        (unsigned long long)s->base.ckpt_generation,
+        s->base.ckpt_crc_valid ? "true" : "false",
         s->receipt_req_id,
         (unsigned long long)s->receipt_prev_epoch,
         (unsigned long long)s->receipt_new_epoch,
@@ -137,7 +159,15 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
 }
 
 int main(int argc, char **argv) {
-    int port = (argc > 1) ? atoi(argv[1]) : 8080;
+    int port = 8080;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--boot-session") == 0 && i + 1 < argc) {
+            i++;
+        } else if (argv[i][0] >= '0' && argv[i][0] <= '9') {
+            port = atoi(argv[i]);
+        }
+    }
+
     signal(SIGTERM, on_sigterm);
     signal(SIGINT, on_sigterm);
     signal(SIGPIPE, SIG_IGN);
@@ -168,18 +198,18 @@ int main(int argc, char **argv) {
     }
     fcntl(srv, F_SETFL, O_NONBLOCK);
 
-    fprintf(stdout, "[telemetry_gw pid=%d] listening on 0.0.0.0:%d (QNX 8.0 io-sock)\n",
-            (int)getpid(), port);
+    fprintf(stdout, "[telemetry_gw pid=%d] listening on 0.0.0.0:%d -> %s (QNX 8.0 io-sock)\n",
+            (int)getpid(), port, AEGIS_DEV_OPERATOR);
     fflush(stdout);
 
-    int intent_fd = -1;
+    int op_fd = -1;
     int client_fd = -1;
     char rx_buf[1024];
     size_t rx_len = 0;
 
     while (g_running) {
-        if (intent_fd < 0) {
-            intent_fd = open(AEGIS_DEV_INTENT, O_RDWR);
+        if (op_fd < 0) {
+            op_fd = open(AEGIS_DEV_OPERATOR, O_RDWR);
         }
 
         struct pollfd pfds[2];
@@ -219,14 +249,14 @@ int main(int argc, char **argv) {
                         *nl = '\0';
                         if (strstr(rx_buf, "\"drop_telemetry\"") != NULL) {
                             g_drop_until_ns = monotonic_ns() + 1800000000LL;
-                        } else if (intent_fd >= 0) {
+                        } else if (op_fd >= 0) {
                             aegis_cmd_req_t cmd;
                             memset(&cmd, 0, sizeof(cmd));
                             snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
                                      (int)(sizeof(cmd.json_line) - 1), rx_buf);
-                            if (devctl(intent_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
-                                close(intent_fd);
-                                intent_fd = -1;
+                            if (devctl(op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
+                                close(op_fd);
+                                op_fd = -1;
                             }
                         }
                         size_t rem = rx_len - (size_t)(nl - rx_buf + 1);
@@ -241,20 +271,20 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (client_fd >= 0 && intent_fd >= 0) {
+        if (client_fd >= 0 && op_fd >= 0) {
             aegis_full_snapshot_t snap;
             memset(&snap, 0, sizeof(snap));
-            if (devctl(intent_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
+            if (devctl(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
                 send_snapshot_json(client_fd, &snap);
             } else {
-                close(intent_fd);
-                intent_fd = -1;
+                close(op_fd);
+                op_fd = -1;
             }
         }
     }
 
     if (client_fd >= 0) close(client_fd);
-    if (intent_fd >= 0) close(intent_fd);
+    if (op_fd >= 0) close(op_fd);
     close(srv);
     return 0;
 }

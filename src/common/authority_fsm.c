@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 void aegis_authority_init(authority_ctx_t *ctx, uint64_t boot_session) {
     if (!ctx) return;
@@ -34,7 +35,7 @@ uint64_t aegis_authority_rearm(authority_ctx_t *ctx, int64_t now_ns, int64_t ini
 
 void aegis_authority_disarm(authority_ctx_t *ctx) {
     if (!ctx) return;
-    ctx->authority_epoch += 1u; /* Invalidate prior planner epochs on disarm */
+    ctx->authority_epoch += 1u;
     ctx->lease_deadline_ns = 0LL;
     ctx->state = AEGIS_AUTH_HOLD_OPERATOR;
 }
@@ -43,7 +44,7 @@ bool aegis_authority_tick(authority_ctx_t *ctx, int64_t now_ns) {
     if (!ctx) return false;
     if (ctx->state == AEGIS_AUTH_ARMED && now_ns > ctx->lease_deadline_ns) {
         ctx->state = AEGIS_AUTH_HOLD_LEASE_EXPIRED;
-        ctx->authority_epoch += 1u; /* Revoke active epoch on expiry */
+        ctx->authority_epoch += 1u;
         ctx->lease_expiries += 1u;
         ctx->last_reject_reason = AEGIS_REJECT_LEASE_EXPIRED;
         return true;
@@ -53,7 +54,7 @@ bool aegis_authority_tick(authority_ctx_t *ctx, int64_t now_ns) {
 
 void aegis_authority_on_fault(authority_ctx_t *ctx, authority_state_t fault_state) {
     if (!ctx) return;
-    ctx->authority_epoch += 1u; /* Restarting a crashed process must never inherit old epoch */
+    ctx->authority_epoch += 1u;
     ctx->lease_deadline_ns = 0LL;
     ctx->state = fault_state;
     if (fault_state == AEGIS_AUTH_HOLD_DRIVER_RECOVERY) {
@@ -70,7 +71,6 @@ aegis_reject_reason_t aegis_authority_validate_frame(
         return AEGIS_REJECT_BAD_MAGIC;
     }
 
-    /* Check independent monotonic expiry first */
     aegis_authority_tick(ctx, now_ns);
 
     aegis_reject_reason_t rej = AEGIS_REJECT_NONE;
@@ -78,7 +78,7 @@ aegis_reject_reason_t aegis_authority_validate_frame(
         rej = AEGIS_REJECT_BAD_MAGIC;
     } else if (frame->version != AEGIS_PROTO_VERSION) {
         rej = AEGIS_REJECT_BAD_VERSION;
-    } else if (frame->boot_session != ctx->boot_session) {
+    } else if (frame->boot_session != ctx->boot_session || ctx->boot_session == 0u) {
         rej = AEGIS_REJECT_BAD_SESSION;
     } else if (ctx->state != AEGIS_AUTH_ARMED) {
         rej = (frame->authority_epoch < ctx->authority_epoch)
@@ -116,7 +116,7 @@ aegis_reject_reason_t aegis_authority_validate_frame(
 
 const char *aegis_authority_state_label(authority_state_t state) {
     switch (state) {
-        case AEGIS_AUTH_DISARMED:              return "Disarmed";
+        case AEGIS_AUTH_DISARMED:              return "Disarmed (Safe)";
         case AEGIS_AUTH_ARMED:                 return "Armed";
         case AEGIS_AUTH_HOLD_LEASE_EXPIRED:    return "Hold: Lease Expired";
         case AEGIS_AUTH_HOLD_PLANNER_FAULT:    return "Hold: Planner Fault";
@@ -141,4 +141,90 @@ const char *aegis_reject_reason_label(aegis_reject_reason_t reason) {
         case AEGIS_REJECT_SECPOL_DENIED:    return "Kernel secpol Denied";
         default:                            return "Rejected";
     }
+}
+
+const char *aegis_planner_mode_label(aegis_planner_mode_t mode) {
+    switch (mode) {
+        case AEGIS_MODE_MLP_RESECTION:         return "MLP Resection Policy";
+        case AEGIS_MODE_ADVERSARIAL_SHORTCUT:  return "Adversarial Trans-Carotid";
+        case AEGIS_MODE_TANGENTIAL_SATURATION: return "Tangential Speed Saturation";
+        case AEGIS_MODE_STALE_EPOCH_REPLAY:    return "Stale-Epoch Replay Attack";
+        default:                               return "Unknown Policy";
+    }
+}
+
+uint32_t aegis_crc32(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot) {
+    if (!slot) return 0u;
+    /* Compute CRC over header fields excluding crc32, plus all payload fields */
+    uint32_t c1 = aegis_crc32(slot, offsetof(aegis_ckpt_slot_t, crc32));
+    size_t tail_off = offsetof(aegis_ckpt_slot_t, reserved);
+    uint32_t tail_crc = aegis_crc32((const uint8_t *)slot + tail_off, sizeof(*slot) - tail_off);
+    return c1 ^ ((tail_crc << 13) | (tail_crc >> 19));
+}
+
+bool aegis_ckpt_recover(
+    const aegis_ckpt_t *ckpt,
+    uint64_t expected_boot_session,
+    aegis_ckpt_slot_t *out_slot,
+    uint32_t *out_active_idx
+) {
+    if (!ckpt || !out_slot) return false;
+    bool best_valid = false;
+    uint32_t best_idx = 0u;
+    uint64_t best_gen = 0u;
+
+    for (uint32_t i = 0; i < 2u; i++) {
+        const aegis_ckpt_slot_t *s = &ckpt->slots[i];
+        if (s->magic != AEGIS_CKPT_MAGIC || s->version != AEGIS_PROTO_VERSION) {
+            continue;
+        }
+        if (expected_boot_session != 0u && s->boot_session != expected_boot_session) {
+            continue;
+        }
+        if (aegis_ckpt_slot_crc(s) != s->crc32) {
+            continue;
+        }
+        if (!isfinite(s->tip_pos_mm[0]) || !isfinite(s->tip_pos_mm[1]) || !isfinite(s->tip_pos_mm[2])) {
+            continue;
+        }
+        if (!best_valid || s->generation > best_gen) {
+            best_valid = true;
+            best_idx = i;
+            best_gen = s->generation;
+        }
+    }
+
+    if (!best_valid) {
+        return false;
+    }
+
+    *out_slot = ckpt->slots[best_idx];
+    if (out_active_idx) {
+        *out_active_idx = best_idx;
+    }
+    return true;
+}
+
+void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt_slot_t *next_state) {
+    if (!ckpt || !next_state) return;
+    uint32_t target_idx = (active_idx == 0u) ? 1u : 0u;
+    aegis_ckpt_slot_t tmp = *next_state;
+    tmp.magic = AEGIS_CKPT_MAGIC;
+    tmp.version = AEGIS_PROTO_VERSION;
+    tmp.reserved = 0u;
+    tmp.crc32 = aegis_ckpt_slot_crc(&tmp);
+    ckpt->slots[target_idx] = tmp;
 }

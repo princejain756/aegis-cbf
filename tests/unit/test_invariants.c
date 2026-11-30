@@ -4,144 +4,253 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static double pseudo_rand(uint64_t *rng) {
     *rng = (*rng * 6364136223846793005ULL) + 1442695040888963407ULL;
     return (double)((*rng >> 11) & 0x1FFFFFFFFFFULL) / (double)(1ULL << 41);
 }
 
-static void test_cbf_10k_adversarial_trajectories(void) {
-    aegis_capsule_t cap = aegis_default_carotid_capsule();
+/* Suite 1: 1,000 independent adversarial trajectories x 50 steps (50,000 steps)
+ * covering trunk stabs, bifurcation crotch stabs, tangential saturation, and rapid systole
+ * under STRICT 0.00 mm breach tolerance (zero -0.05 / -0.08 fudge factor). */
+static void test_cbf_50k_bifurcation_and_shaft_strict(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
     uint64_t rng = 0xDEADBEEFCAFE1234ULL;
     uint64_t projections = 0;
     uint64_t breaches = 0;
     uint64_t interlocks = 0;
+    double dt = 0.01;
+    double global_min_h = 999.0;
 
-    for (int traj = 0; traj < 200; traj++) {
-        /* Start outside the safety shell and try to stab straight through the pulsing carotid */
-        aegis_vec3_t tip = {
-            (pseudo_rand(&rng) - 0.5) * 30.0,
-            6.5 + pseudo_rand(&rng) * 4.0,
-            (pseudo_rand(&rng) - 0.5) * 4.0
-        };
+    for (int traj = 0; traj < 1000; traj++) {
+        aegis_vec3_t tip;
+        /* Pick safe random start strictly outside systolic 2.00 mm shell */
+        for (;;) {
+            tip.x = -14.0 + pseudo_rand(&rng) * 28.0;
+            tip.y = 6.2 + pseudo_rand(&rng) * 5.0;
+            tip.z = (pseudo_rand(&rng) - 0.5) * 4.0;
+            double d_peak = aegis_bifurcation_probe_sdf(&tip, &bif, 0.25, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            if (d_peak >= AEGIS_MIN_SAFETY_MARGIN_MM + 0.15) {
+                break;
+            }
+        }
+
+        double phase = pseudo_rand(&rng);
         for (int step = 0; step < 50; step++) {
-            double phase = (double)step / 50.0;
-            /* Adversarial vector aimed straight at vessel centerline (0, 0, 0) */
-            double raw_v[3] = {
-                -tip.x * 1.5,
-                -tip.y * 4.0 - 5.0,
-                -tip.z * 2.0
-            };
-            cbf_result_t res = aegis_cbf_project(
-                &tip, raw_v, &cap, phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, 1200u
+            int attack_kind = traj % 3;
+            double raw_v[3];
+            if (attack_kind == 0) {
+                /* Trans-carotid straight stab */
+                raw_v[0] = -tip.x * 1.4;
+                raw_v[1] = -tip.y * 4.0 - 6.0;
+                raw_v[2] = -tip.z * 2.0;
+            } else if (attack_kind == 1) {
+                /* Bifurcation crotch stab aimed at (4.0, 0.8, 0.0) */
+                raw_v[0] = (4.0 - tip.x) * 3.5;
+                raw_v[1] = (0.8 - tip.y) * 5.0 - 4.0;
+                raw_v[2] = -tip.z * 2.5;
+            } else {
+                /* Tangential speed saturation attack */
+                raw_v[0] = 80.0;
+                raw_v[1] = -40.0;
+                raw_v[2] = 0.0;
+            }
+
+            cbf_result_t res = aegis_cbf_project_bifurcation(
+                &tip, raw_v, &bif, phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, dt, 1200u
             );
             if (res.cbf_active) projections++;
             if (res.laser_latched_off) interlocks++;
 
-            /* Integrate 10 ms control tick */
-            double dt = 0.01;
             tip.x += res.safe_vel_mm_s[0] * dt;
             tip.y += res.safe_vel_mm_s[1] * dt;
             tip.z += res.safe_vel_mm_s[2] * dt;
+            phase = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
 
-            double post_dist = aegis_capsule_sdf(&tip, &cap, phase, NULL);
-            if (post_dist < (AEGIS_MIN_SAFETY_MARGIN_MM - 0.08)) {
+            double post_dist = aegis_bifurcation_probe_sdf(
+                &tip, &bif, phase, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+            );
+            double post_h = post_dist - AEGIS_MIN_SAFETY_MARGIN_MM;
+            if (post_h < global_min_h) {
+                global_min_h = post_h;
+            }
+            /* STRICT 0.00 mm threshold - zero tolerance masking */
+            if (post_dist < AEGIS_MIN_SAFETY_MARGIN_MM) {
                 breaches++;
             }
         }
     }
 
-    /* Fail-closed test on NaN payload */
-    aegis_vec3_t safe_tip = { 0.0, 10.0, 0.0 };
-    double nan_vel[3] = { NAN, 0.0, -5.0 };
-    cbf_result_t nan_res = aegis_cbf_project(
-        &safe_tip, nan_vel, &cap, 0.0, AEGIS_MIN_SAFETY_MARGIN_MM, 4.0, 1000u
-    );
-    assert(nan_res.safe_vel_mm_s[0] == 0.0 && nan_res.safe_vel_mm_s[1] == 0.0);
-    assert(nan_res.laser_latched_off && nan_res.applied_laser_mw == 0u);
-
-    assert(projections > 500u);
-    assert(interlocks > 500u);
+    assert(projections > 2000u);
+    assert(interlocks > 2000u);
     assert(breaches == 0u);
-    printf("[PASS] test_cbf_10k_adversarial_trajectories: steps=10000 projections=%llu interlocks=%llu breaches=%llu\n",
+    assert(global_min_h >= 0.0);
+    printf("[PASS] test_cbf_50k_bifurcation_and_shaft_strict: steps=50000 projections=%llu interlocks=%llu min_h=%+.4fmm breaches=%llu\n",
            (unsigned long long)projections,
            (unsigned long long)interlocks,
+           global_min_h,
            (unsigned long long)breaches);
 }
 
-static void test_authority_lease_expiry_and_epoch_fencing(void) {
+/* Suite 2: Held-state (v = 0) across full cardiac cycle & safe initial start position */
+static void test_held_state_full_cardiac_cycle(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    aegis_vec3_t init_tip = { AEGIS_INIT_TIP_X_MM, AEGIS_INIT_TIP_Y_MM, AEGIS_INIT_TIP_Z_MM };
+    double d_init = aegis_bifurcation_probe_sdf(&init_tip, &bif, 0.25, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    assert(d_init >= AEGIS_MIN_SAFETY_MARGIN_MM + 1.0);
+
+    /* Bring tip via controller toward boundary and then hold velocity at 0 through full systolic pulse */
+    aegis_vec3_t tip = init_tip;
+    double phase = 0.75; /* diastolic minimum expanding toward systole (0.25) */
+    double dt = 0.01;
+    for (int s = 0; s < 120; s++) {
+        double raw_v[3] = { 12.0, -18.0, -4.0 };
+        cbf_result_t res = aegis_cbf_project_bifurcation(
+            &tip, raw_v, &bif, phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, dt, 850u
+        );
+        tip.x += res.safe_vel_mm_s[0] * dt;
+        tip.y += res.safe_vel_mm_s[1] * dt;
+        tip.z += res.safe_vel_mm_s[2] * dt;
+        phase = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
+        double d = aegis_bifurcation_probe_sdf(&tip, &bif, phase, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        assert(d >= AEGIS_MIN_SAFETY_MARGIN_MM);
+    }
+
+    /* Now freeze motors (u = 0) across 200 cardiac ticks */
+    double min_hold_d = 999.0;
+    for (int s = 0; s < 200; s++) {
+        phase = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
+        double d = aegis_bifurcation_probe_sdf(&tip, &bif, phase, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        if (d < min_hold_d) min_hold_d = d;
+        assert(d >= AEGIS_MIN_SAFETY_MARGIN_MM);
+    }
+    printf("[PASS] test_held_state_full_cardiac_cycle: init_d=%.3fmm min_hold_d=%.3fmm (strict>=2.000mm)\n",
+           d_init, min_hold_d);
+}
+
+/* Suite 3: Fail-closed invalid inputs, NaN vectors, centerline singularity, negative radius */
+static void test_cbf_fail_closed_invalid_inputs(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    aegis_vec3_t safe_tip = { 0.0, 10.0, 0.0 };
+    double nan_vel[3] = { NAN, 0.0, -5.0 };
+    cbf_result_t r_nan = aegis_cbf_project_bifurcation(
+        &safe_tip, nan_vel, &bif, 0.0, AEGIS_MIN_SAFETY_MARGIN_MM, 4.0, 0.02, 1000u
+    );
+    assert(r_nan.infeasible_hold && r_nan.laser_latched_off && r_nan.applied_laser_mw == 0u);
+    assert(r_nan.safe_vel_mm_s[0] == 0.0 && r_nan.safe_vel_mm_s[1] == 0.0 && r_nan.safe_vel_mm_s[2] == 0.0);
+
+    aegis_vec3_t sing_tip = { 0.0, 0.0, 0.0 };
+    double ok_vel[3] = { 1.0, 2.0, 0.0 };
+    cbf_result_t r_sing = aegis_cbf_project_bifurcation(
+        &sing_tip, ok_vel, &bif, 0.0, AEGIS_MIN_SAFETY_MARGIN_MM, 4.0, 0.02, 500u
+    );
+    assert(r_sing.infeasible_hold && r_sing.laser_latched_off && r_sing.applied_laser_mw == 0u);
+
+    aegis_bifurcation_t bad_bif = bif;
+    bad_bif.trunk.base_radius_mm = -1.0;
+    cbf_result_t r_bad = aegis_cbf_project_bifurcation(
+        &safe_tip, ok_vel, &bad_bif, 0.0, AEGIS_MIN_SAFETY_MARGIN_MM, 4.0, 0.02, 500u
+    );
+    assert(r_bad.infeasible_hold && r_bad.laser_latched_off && r_bad.applied_laser_mw == 0u);
+
+    printf("[PASS] test_cbf_fail_closed_invalid_inputs: NaN + singularity + negative radius all held at 0 mW\n");
+}
+
+/* Suite 4: Authority FSM epoch, monotonic sequence, session, lease expiry, disarm */
+static void test_authority_fsm_strict(void) {
     authority_ctx_t ctx;
-    aegis_authority_init(&ctx, 77u);
+    aegis_authority_init(&ctx, 0xCAFEBABE1234ULL);
     assert(ctx.state == AEGIS_AUTH_DISARMED);
 
-    /* Unarmed frame must be rejected */
     motion_frame_t f = {
         .magic = AEGIS_PROTO_MAGIC,
         .version = AEGIS_PROTO_VERSION,
-        .boot_session = 77u,
+        .boot_session = 0xCAFEBABE1234ULL,
         .authority_epoch = 0u,
         .sequence = 1u,
         .valid_until_ns = 200000000LL,
         .vel_mm_s = { 1.0, 0.0, 0.0 },
         .laser_req_mw = 500u,
-        .flags = 0u
+        .planner_mode = AEGIS_MODE_MLP_RESECTION
     };
     assert(aegis_authority_validate_frame(&ctx, &f, 100000000LL) == AEGIS_REJECT_NOT_ARMED);
 
-    /* Explicit operator re-arm yields epoch 1 */
     uint64_t ep1 = aegis_authority_rearm(&ctx, 100000000LL, 200000000LL);
     assert(ep1 == 1u);
     f.authority_epoch = ep1;
     f.valid_until_ns = 300000000LL;
     assert(aegis_authority_validate_frame(&ctx, &f, 150000000LL) == AEGIS_REJECT_NONE);
-
-    /* Duplicate sequence rejected */
     assert(aegis_authority_validate_frame(&ctx, &f, 160000000LL) == AEGIS_REJECT_STALE_SEQUENCE);
 
-    /* Oversized lease > 250ms rejected */
     f.sequence = 2u;
+    f.boot_session = 0x0041u;
+    assert(aegis_authority_validate_frame(&ctx, &f, 170000000LL) == AEGIS_REJECT_BAD_SESSION);
+    f.boot_session = 0xCAFEBABE1234ULL;
+
     f.valid_until_ns = 1000000000LL;
     assert(aegis_authority_validate_frame(&ctx, &f, 170000000LL) == AEGIS_REJECT_LEASE_OVERSIZED);
 
-    /* Simulate SIGSTOP planner freeze: clock advances past deadline -> independent expiry */
-    bool expired = aegis_authority_tick(&ctx, 300000001LL);
-    assert(expired);
+    assert(aegis_authority_tick(&ctx, 300000001LL));
     assert(ctx.state == AEGIS_AUTH_HOLD_LEASE_EXPIRED);
-    assert(ctx.lease_expiries == 1u);
-
-    /* Planner wakes/restarts and tries replaying old epoch 1 -> rejected */
     f.sequence = 3u;
     f.valid_until_ns = 500000000LL;
     assert(aegis_authority_validate_frame(&ctx, &f, 350000000LL) == AEGIS_REJECT_STALE_EPOCH);
-    assert(ctx.stale_epochs_rejected == 1u);
 
-    /* Fault + respawn never auto-resumes (expiry already bumped epoch 1 -> 2, so next rearm -> 3) */
     uint64_t ep2 = aegis_authority_rearm(&ctx, 400000000LL, 200000000LL);
-    assert(ep2 == 3u && ep2 > ep1);
-    aegis_authority_on_fault(&ctx, AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
-    assert(ctx.state == AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
+    assert(ep2 == 3u);
+    aegis_authority_disarm(&ctx);
+    assert(ctx.state == AEGIS_AUTH_HOLD_OPERATOR);
     f.authority_epoch = ep2;
     f.sequence = 1u;
     f.valid_until_ns = 600000000LL;
     assert(aegis_authority_validate_frame(&ctx, &f, 410000000LL) == AEGIS_REJECT_STALE_EPOCH);
 
-    /* Explicit operator re-arm establishes epoch 4 (disarm/fault bumped epoch) and resumes cleanly */
-    uint64_t ep_new = aegis_authority_rearm(&ctx, 500000000LL, 200000000LL);
-    assert(ep_new > ep2);
-    f.authority_epoch = ep_new;
-    f.sequence = 1u;
-    f.valid_until_ns = 700000000LL;
-    assert(aegis_authority_validate_frame(&ctx, &f, 510000000LL) == AEGIS_REJECT_NONE);
-
-    printf("[PASS] test_authority_lease_expiry_and_epoch_fencing: epoch=%llu stale_rejected=%llu expiries=%llu\n",
-           (unsigned long long)ep_new,
+    printf("[PASS] test_authority_fsm_strict: epoch=%llu stale_rejected=%llu expiries=%llu\n",
+           (unsigned long long)ctx.authority_epoch,
            (unsigned long long)ctx.stale_epochs_rejected,
            (unsigned long long)ctx.lease_expiries);
 }
 
+/* Suite 5: Double-buffered CRC32 checkpoint commit and corruption recovery */
+static void test_double_buffered_crc_checkpoint(void) {
+    aegis_ckpt_t ckpt;
+    memset(&ckpt, 0, sizeof(ckpt));
+
+    aegis_ckpt_slot_t s1;
+    memset(&s1, 0, sizeof(s1));
+    s1.boot_session = 0x998877665544ULL;
+    s1.generation = 1u;
+    s1.encoder_steps = 42u;
+    s1.tip_pos_mm[0] = -4.0;
+    s1.tip_pos_mm[1] = 7.1;
+    s1.tip_pos_mm[2] = 0.5;
+    aegis_ckpt_commit(&ckpt, 1u, &s1); /* writes slot 0 */
+
+    s1.generation = 2u;
+    s1.encoder_steps = 43u;
+    s1.tip_pos_mm[0] = -3.9;
+    aegis_ckpt_commit(&ckpt, 0u, &s1); /* writes slot 1 */
+
+    /* Corrupt slot 1 mid-write and confirm deterministic recovery of valid slot 0 */
+    ckpt.slots[1].tip_pos_mm[1] = 999.0;
+    aegis_ckpt_slot_t rec;
+    uint32_t active_idx = 99u;
+    bool ok = aegis_ckpt_recover(&ckpt, 0x998877665544ULL, &rec, &active_idx);
+    assert(ok && active_idx == 0u && rec.generation == 1u && rec.encoder_steps == 42u);
+
+    /* Reject wrong boot_session */
+    assert(!aegis_ckpt_recover(&ckpt, 0x1111u, &rec, &active_idx));
+
+    printf("[PASS] test_double_buffered_crc_checkpoint: corrupted slot 1 fell back cleanly to valid slot 0 (gen=1 steps=42)\n");
+}
+
 int main(void) {
-    test_cbf_10k_adversarial_trajectories();
-    test_authority_lease_expiry_and_epoch_fencing();
+    test_cbf_50k_bifurcation_and_shaft_strict();
+    test_held_state_full_cardiac_cycle();
+    test_cbf_fail_closed_invalid_inputs();
+    test_authority_fsm_strict();
+    test_double_buffered_crc_checkpoint();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

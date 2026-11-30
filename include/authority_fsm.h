@@ -2,6 +2,7 @@
 #define AEGIS_AUTHORITY_FSM_H
 
 #include "aegis_protocol.h"
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,13 @@ aegis_reject_reason_t aegis_authority_validate_frame(
 
 const char *aegis_authority_state_label(authority_state_t state);
 const char *aegis_reject_reason_label(aegis_reject_reason_t reason);
+const char *aegis_planner_mode_label(aegis_planner_mode_t mode);
+
+/* Standard IEEE 802.3 CRC32 for SHM double-buffered checkpoint integrity */
+uint32_t aegis_crc32(const void *data, size_t len);
+uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot);
+bool aegis_ckpt_recover(const aegis_ckpt_t *ckpt, uint64_t expected_boot_session, aegis_ckpt_slot_t *out_slot, uint32_t *out_active_idx);
+void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt_slot_t *next_state);
 
 #ifdef __cplusplus
 }
