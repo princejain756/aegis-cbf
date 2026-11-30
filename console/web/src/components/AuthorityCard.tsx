@@ -19,11 +19,12 @@ interface AuthorityCardProps {
   sampleAgeMs: number;
   pendingRearmId: string | null;
   rearmNotice: string | null;
+  onRearmBegin: (requestId: string) => void;
   onRearm: (requestId: string) => void;
   onDisarm: () => void;
 }
 
-const HOLD_MS = 800;
+const HOLD_MS = 860;
 
 export function AuthorityCard({
   snapshot,
@@ -31,11 +32,13 @@ export function AuthorityCard({
   sampleAgeMs,
   pendingRearmId,
   rearmNotice,
+  onRearmBegin,
   onRearm,
   onDisarm,
 }: AuthorityCardProps) {
   const [holdPct, setHoldPct] = useState(0);
   const holdStartRef = useRef<number | null>(null);
+  const pendingReqIdRef = useRef<string | null>(null);
   const lastArmedAtRef = useRef<number>(0);
   const prevInhibitedRef = useRef<boolean>(true);
   const rafRef = useRef<number | null>(null);
@@ -44,6 +47,7 @@ export function AuthorityCard({
 
   const cancelHold = useCallback(() => {
     holdStartRef.current = null;
+    pendingReqIdRef.current = null;
     firedRef.current = false;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
@@ -76,10 +80,16 @@ export function AuthorityCard({
   }, [isInhibited]);
 
   useEffect(() => {
-    if (!canRearm) {
+    const hardInvalid =
+      freshness === "unavailable" ||
+      !snapshot ||
+      !isInhibited ||
+      !snapshot.rearm_eligible ||
+      !!pendingRearmId;
+    if (hardInvalid) {
       cancelHold();
     }
-  }, [canRearm, cancelHold]);
+  }, [freshness, snapshot, isInhibited, pendingRearmId, cancelHold]);
 
   useEffect(() => {
     const onVis = () => {
@@ -98,11 +108,16 @@ export function AuthorityCard({
     if (!canRearm || holdStartRef.current !== null) return;
     holdStartRef.current = performance.now();
     firedRef.current = false;
+    const reqId = `rearm-${Date.now().toString(36)}`;
+    pendingReqIdRef.current = reqId;
+    onRearmBegin(reqId);
 
     const completeHold = () => {
       if (firedRef.current) return;
       firedRef.current = true;
       holdStartRef.current = null;
+      const issuedReqId = pendingReqIdRef.current || reqId;
+      pendingReqIdRef.current = null;
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -113,8 +128,7 @@ export function AuthorityCard({
       }
       setHoldPct(0);
       lastArmedAtRef.current = performance.now();
-      const reqId = `rearm-${Date.now().toString(36)}`;
-      onRearm(reqId);
+      onRearm(issuedReqId);
     };
 
     timerRef.current = window.setTimeout(completeHold, HOLD_MS + 15);
@@ -131,7 +145,7 @@ export function AuthorityCard({
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
-  }, [canRearm, onRearm]);
+  }, [canRearm, onRearmBegin, onRearm]);
 
   const motionHeadline =
     freshness === "unavailable" || !snapshot

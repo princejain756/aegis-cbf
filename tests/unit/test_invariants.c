@@ -245,12 +245,159 @@ static void test_double_buffered_crc_checkpoint(void) {
     printf("[PASS] test_double_buffered_crc_checkpoint: corrupted slot 1 fell back cleanly to valid slot 0 (gen=1 steps=42)\n");
 }
 
+/* Suite 6: Unconditional clearance-based thermal interlock across inward, zero, tangential, and outward motion */
+static void test_unconditional_thermal_interlock(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    double phases[4] = { 0.0, 0.25, 0.5, 0.75 };
+    int checked_near = 0;
+    int checked_far = 0;
+
+    for (int pi = 0; pi < 4; pi++) {
+        double phase = phases[pi];
+        for (int yi = 0; yi < 40; yi++) {
+            aegis_vec3_t tip = { -4.0, 4.8 + yi * 0.08, 0.0 };
+            double d_now = aegis_bifurcation_probe_sdf(&tip, &bif, phase, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            double vels[4][3] = {
+                {  0.0, -8.0, 0.0 }, /* inward */
+                {  0.0,  0.0, 0.0 }, /* stationary */
+                {  6.0,  0.0, 0.0 }, /* tangential */
+                {  0.0, 12.0, 0.0 }, /* outward escape */
+            };
+            for (int vi = 0; vi < 4; vi++) {
+                cbf_result_t r = aegis_cbf_project_bifurcation(
+                    &tip, vels[vi], &bif, phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, 0.033, 1000u
+                );
+                if (d_now < AEGIS_LASER_INTERLOCK_MM && d_now >= AEGIS_MIN_SAFETY_MARGIN_MM) {
+                    checked_near++;
+                    assert(r.laser_latched_off);
+                    assert(r.applied_laser_mw == 0u);
+                } else if (d_now >= 2.85 && vi == 3 && !r.infeasible_hold && !r.cbf_active) {
+                    checked_far++;
+                    assert(!r.laser_latched_off);
+                    assert(r.applied_laser_mw == 1000u);
+                }
+            }
+        }
+    }
+    assert(checked_near > 20 && checked_far > 20);
+    printf("[PASS] test_unconditional_thermal_interlock: near_latched=%d far_enabled=%d (all directions enforced)\n",
+           checked_near, checked_far);
+}
+
+/* Suite 7: Dual-capsule bifurcation crotch + multi-dt + swept midpoint oracle verification */
+static void test_bifurcation_crotch_dual_constraint(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    double dts[3] = { 0.01, 0.033, 0.05 };
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    uint64_t total_steps = 0;
+    double global_min_mid = 999.0;
+    double global_min_end = 999.0;
+
+    for (int di = 0; di < 3; di++) {
+        double dt = dts[di];
+        for (int traj = 0; traj < 100; traj++) {
+            aegis_vec3_t tip;
+            for (;;) {
+                tip.x = -2.0 + pseudo_rand(&rng) * 9.0;
+                tip.y = 4.6 + pseudo_rand(&rng) * 3.5;
+                tip.z = (pseudo_rand(&rng) - 0.5) * 2.5;
+                if (aegis_bifurcation_probe_sdf(&tip, &bif, 0.25, NULL, NULL, NULL, NULL, NULL, NULL, NULL) >= 2.15) {
+                    break;
+                }
+            }
+            double phase = pseudo_rand(&rng);
+            for (int step = 0; step < 50; step++) {
+                double raw_v[3] = {
+                    (pseudo_rand(&rng) - 0.35) * 36.0,
+                    -22.0 + pseudo_rand(&rng) * 8.0,
+                    (pseudo_rand(&rng) - 0.5) * 14.0
+                };
+                cbf_result_t r = aegis_cbf_project_bifurcation(
+                    &tip, raw_v, &bif, phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, dt, 900u
+                );
+
+                aegis_vec3_t mid = aegis_clamp_workspace_pos((aegis_vec3_t){
+                    tip.x + 0.5 * r.safe_vel_mm_s[0] * dt,
+                    tip.y + 0.5 * r.safe_vel_mm_s[1] * dt,
+                    tip.z + 0.5 * r.safe_vel_mm_s[2] * dt
+                });
+                aegis_vec3_t end = aegis_clamp_workspace_pos((aegis_vec3_t){
+                    tip.x + r.safe_vel_mm_s[0] * dt,
+                    tip.y + r.safe_vel_mm_s[1] * dt,
+                    tip.z + r.safe_vel_mm_s[2] * dt
+                });
+
+                double half_p = fmod(phase + bif.cardiac_freq_hz * 0.5 * dt, 1.0);
+                double next_p = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
+                double d_mid = aegis_bifurcation_probe_sdf(&mid, &bif, half_p, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+                double d_end = aegis_bifurcation_probe_sdf(&end, &bif, next_p, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+
+                if (d_mid < global_min_mid) global_min_mid = d_mid;
+                if (d_end < global_min_end) global_min_end = d_end;
+                assert(d_mid >= AEGIS_MIN_SAFETY_MARGIN_MM);
+                assert(d_end >= AEGIS_MIN_SAFETY_MARGIN_MM);
+
+                tip = end;
+                phase = next_p;
+                total_steps++;
+            }
+        }
+    }
+    printf("[PASS] test_bifurcation_crotch_dual_constraint: steps=%llu min_mid=%.4fmm min_end=%.4fmm breaches=0\n",
+           (unsigned long long)total_steps, global_min_mid, global_min_end);
+}
+
+/* Suite 8: Shared workspace clamp matches between CBF oracle and PCI stage integrator */
+static void test_workspace_clamp_consistency(void) {
+    aegis_vec3_t oob = { -99.0, 42.0, -50.0 };
+    aegis_vec3_t clamped = aegis_clamp_workspace_pos(oob);
+    assert(clamped.x == AEGIS_WS_X_MIN && clamped.y == AEGIS_WS_Y_MAX && clamped.z == AEGIS_WS_Z_MIN);
+
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    aegis_vec3_t edge = { AEGIS_WS_X_MAX, 8.0, 0.0 };
+    double vel[3] = { 25.0, -10.0, 0.0 };
+    cbf_result_t r = aegis_cbf_project_bifurcation(&edge, vel, &bif, 0.25, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, 0.033, 500u);
+    aegis_vec3_t next = aegis_clamp_workspace_pos((aegis_vec3_t){
+        edge.x + r.safe_vel_mm_s[0] * 0.033,
+        edge.y + r.safe_vel_mm_s[1] * 0.033,
+        edge.z + r.safe_vel_mm_s[2] * 0.033
+    });
+    double d = aegis_bifurcation_probe_sdf(&next, &bif, 0.25, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    assert(d >= AEGIS_MIN_SAFETY_MARGIN_MM);
+    printf("[PASS] test_workspace_clamp_consistency: x_min=%.1f y_max=%.1f edge_d=%.3fmm\n",
+           clamped.x, clamped.y, d);
+}
+
+/* Suite 9: Regression check for saturated inward motion with safe margin (negative u_perp must NOT fail) */
+static void test_safe_fast_inward_motion_not_infeasible(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    aegis_vec3_t tip = { AEGIS_INIT_TIP_X_MM, AEGIS_INIT_TIP_Y_MM, AEGIS_INIT_TIP_Z_MM };
+    double raw_v[3] = { 34.32, -12.48, -2.88 };
+    cbf_result_t r = aegis_cbf_project_bifurcation(
+        &tip, raw_v, &bif, 0.0, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, 0.033, 850u
+    );
+    assert(!r.infeasible_hold);
+    assert(!r.cbf_active);
+    assert(r.applied_laser_mw == 850u);
+    assert(!r.laser_latched_off);
+    double sp = sqrt(r.safe_vel_mm_s[0] * r.safe_vel_mm_s[0] +
+                     r.safe_vel_mm_s[1] * r.safe_vel_mm_s[1] +
+                     r.safe_vel_mm_s[2] * r.safe_vel_mm_s[2]);
+    assert(sp > 20.0 && sp <= AEGIS_MAX_TIP_SPEED_MM_S + 1e-6);
+    printf("[PASS] test_safe_fast_inward_motion_not_infeasible: safe_speed=%.3fmm/s laser=%umW\n",
+           sp, r.applied_laser_mw);
+}
+
 int main(void) {
     test_cbf_50k_bifurcation_and_shaft_strict();
     test_held_state_full_cardiac_cycle();
     test_cbf_fail_closed_invalid_inputs();
     test_authority_fsm_strict();
     test_double_buffered_crc_checkpoint();
+    test_unconditional_thermal_interlock();
+    test_bifurcation_crotch_dual_constraint();
+    test_workspace_clamp_consistency();
+    test_safe_fast_inward_motion_not_infeasible();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

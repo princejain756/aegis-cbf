@@ -63,6 +63,21 @@ aegis_vec3_t aegis_probe_shaft_end(const aegis_vec3_t *tip_pos_mm) {
     };
 }
 
+static double clamp_range(double v, double lo, double hi) {
+    if (!isfinite(v)) return lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+aegis_vec3_t aegis_clamp_workspace_pos(aegis_vec3_t p) {
+    aegis_vec3_t out;
+    out.x = clamp_range(p.x, AEGIS_WS_X_MIN, AEGIS_WS_X_MAX);
+    out.y = clamp_range(p.y, AEGIS_WS_Y_MIN, AEGIS_WS_Y_MAX);
+    out.z = clamp_range(p.z, AEGIS_WS_Z_MIN, AEGIS_WS_Z_MAX);
+    return out;
+}
+
 double aegis_capsule_radius_at(const aegis_capsule_t *cap, double cardiac_phase) {
     if (!capsule_is_valid(cap) || !isfinite(cardiac_phase)) {
         return 3.50;
@@ -288,6 +303,34 @@ double aegis_bifurcation_probe_sdf(
     return min_shaft;
 }
 
+static bool clamp_tan_preserving_normal(
+    double u[3],
+    aegis_vec3_t n,
+    double max_speed
+) {
+    double u_perp = n.x * u[0] + n.y * u[1] + n.z * u[2];
+    if (!isfinite(u_perp) || fabs(u_perp) > max_speed + 1e-9) {
+        return false;
+    }
+    double u_tan[3] = {
+        u[0] - u_perp * n.x,
+        u[1] - u_perp * n.y,
+        u[2] - u_perp * n.z
+    };
+    double tan_mag = sqrt(u_tan[0] * u_tan[0] + u_tan[1] * u_tan[1] + u_tan[2] * u_tan[2]);
+    double max_tan = sqrt(fmax(0.0, max_speed * max_speed - u_perp * u_perp));
+    if (tan_mag > max_tan && tan_mag > 1e-12) {
+        double ts = max_tan / tan_mag;
+        u_tan[0] *= ts;
+        u_tan[1] *= ts;
+        u_tan[2] *= ts;
+    }
+    u[0] = u_perp * n.x + u_tan[0];
+    u[1] = u_perp * n.y + u_tan[1];
+    u[2] = u_perp * n.z + u_tan[2];
+    return true;
+}
+
 cbf_result_t aegis_cbf_project_bifurcation(
     const aegis_vec3_t *tip_pos_mm,
     const double raw_vel_mm_s[3],
@@ -346,12 +389,10 @@ cbf_result_t aegis_cbf_project_bifurcation(
     out.wall_witness_mm = wall_pt;
     out.active_probe_pt_mm = probe_pt;
 
-    /* Fail-closed if singular geometry (centerline overlap) or negative radius */
+    /* Fail closed on centerline singularity / deep interior */
     if (dist <= -bif->branch.base_radius_mm) {
         return out;
     }
-
-    out.infeasible_hold = false;
 
     double u_ai[3] = { raw_vel_mm_s[0], raw_vel_mm_s[1], raw_vel_mm_s[2] };
     double speed = sqrt(u_ai[0] * u_ai[0] + u_ai[1] * u_ai[1] + u_ai[2] * u_ai[2]);
@@ -362,113 +403,152 @@ cbf_result_t aegis_cbf_project_bifurcation(
         u_ai[2] *= scale;
     }
 
-    /* Smooth Lipschitz TV-CBF with ZOH + systolic peak margin so v=0 hold also survives systole */
-    const aegis_capsule_t *act_cap = (active_branch == 0) ? &bif->trunk : &bif->branch;
-    double r_now = aegis_capsule_radius_at(act_cap, cardiac_phase);
-    double r_max = act_cap->base_radius_mm + act_cap->pulse_amp_mm;
-    double pulse_headroom = (r_max > r_now) ? (r_max - r_now) : 0.0;
-    double max_r_dot = act_cap->pulse_amp_mm * (0.5 * TWO_PI * bif->cardiac_freq_hz);
-    double zoh_margin = max_r_dot * dt_sec + 0.020;
-
-    /* Guard against curvature drop over multi-capsule bifurcation using h_ctrl */
-    double h_ctrl = out.cbf_h_mm - pulse_headroom - zoh_margin;
-    double grad_dot_u = grad.x * u_ai[0] + grad.y * u_ai[1] + grad.z * u_ai[2];
-
-    /* True Time-Varying CBF Lie derivative: dh/dt = grad(h).u - r_dot + alpha * h_ctrl >= 0 */
-    double psi = grad_dot_u - r_dot + alpha * h_ctrl;
-    out.cbf_psi = psi;
-
-    double u_safe[3] = { u_ai[0], u_ai[1], u_ai[2] };
-    if (psi < 0.0) {
-        out.cbf_active = true;
-        u_safe[0] = u_ai[0] - psi * grad.x;
-        u_safe[1] = u_ai[1] - psi * grad.y;
-        u_safe[2] = u_ai[2] - psi * grad.z;
-    } else {
-        out.cbf_active = false;
-    }
-
-    /* Normal-preserving speed saturation clamp:
-     * NEVER scale down normal escape velocity u_perp when tangential speed is large. */
-    double u_perp = grad.x * u_safe[0] + grad.y * u_safe[1] + grad.z * u_safe[2];
-    double u_tan[3] = {
-        u_safe[0] - u_perp * grad.x,
-        u_safe[1] - u_perp * grad.y,
-        u_safe[2] - u_perp * grad.z
-    };
-    double tan_mag = sqrt(u_tan[0] * u_tan[0] + u_tan[1] * u_tan[1] + u_tan[2] * u_tan[2]);
-    double req_perp = r_dot - alpha * h_ctrl;
-
-    if (fabs(u_perp) > AEGIS_MAX_TIP_SPEED_MM_S || (psi < 0.0 && req_perp > AEGIS_MAX_TIP_SPEED_MM_S)) {
-        /* Required escape velocity exceeds physical actuator limit -> fail-closed HOLD */
-        out.infeasible_hold = true;
-        out.cbf_active = true;
-        out.safe_vel_mm_s[0] = out.safe_vel_mm_s[1] = out.safe_vel_mm_s[2] = 0.0;
-        out.laser_latched_off = true;
-        out.applied_laser_mw = 0u;
+    /* Evaluate BOTH trunk (0) and external branch (1) constraints for simultaneous dual-capsule CBF */
+    aegis_vec3_t shaft_end = aegis_probe_shaft_end(tip_pos_mm);
+    aegis_vec3_t g0 = grad, p0, w0, g1 = grad, p1, w1;
+    bool s0 = false, s1 = false;
+    double d0 = capsule_shaft_eval(tip_pos_mm, &shaft_end, &bif->trunk, cardiac_phase, &g0, &p0, &w0, &s0);
+    double d1 = capsule_shaft_eval(tip_pos_mm, &shaft_end, &bif->branch, cardiac_phase, &g1, &p1, &w1, &s1);
+    if (s0 || s1) {
         return out;
     }
 
-    double max_tan = sqrt(fmax(0.0, AEGIS_MAX_TIP_SPEED_MM_S * AEGIS_MAX_TIP_SPEED_MM_S - u_perp * u_perp));
-    if (tan_mag > max_tan && tan_mag > 1e-12) {
-        double ts = max_tan / tan_mag;
-        u_tan[0] *= ts;
-        u_tan[1] *= ts;
-        u_tan[2] *= ts;
+    const aegis_capsule_t *caps[2] = { &bif->trunk, &bif->branch };
+    double ds[2] = { d0, d1 };
+    aegis_vec3_t gs[2] = { g0, g1 };
+    double r_dots[2];
+    double h_ctrls[2];
+    double req_perps[2];
+
+    for (int i = 0; i < 2; i++) {
+        double r_now = aegis_capsule_radius_at(caps[i], cardiac_phase);
+        double r_max = caps[i]->base_radius_mm + caps[i]->pulse_amp_mm;
+        double pulse_headroom = (r_max > r_now) ? (r_max - r_now) : 0.0;
+        r_dots[i] = aegis_capsule_radius_dot(caps[i], cardiac_phase, bif->cardiac_freq_hz);
+        double max_r_dot = caps[i]->pulse_amp_mm * (0.5 * TWO_PI * bif->cardiac_freq_hz);
+        double zoh_margin = max_r_dot * dt_sec + 0.020;
+        h_ctrls[i] = (ds[i] - d_min_mm) - pulse_headroom - zoh_margin;
+        req_perps[i] = r_dots[i] - alpha * h_ctrls[i];
+        if (req_perps[i] > AEGIS_MAX_TIP_SPEED_MM_S) {
+            return out;
+        }
     }
 
-    u_safe[0] = u_perp * grad.x + u_tan[0];
-    u_safe[1] = u_perp * grad.y + u_tan[1];
-    u_safe[2] = u_perp * grad.z + u_tan[2];
+    double act_dot_u = grad.x * u_ai[0] + grad.y * u_ai[1] + grad.z * u_ai[2];
+    out.cbf_psi = act_dot_u - r_dot + alpha * h_ctrls[active_branch];
 
-    /* Exact discrete-time forward verification across both current and next cardiac phase:
-     * guards curved bifurcation crotch switchover during finite dt_sec ZOH step. */
-    aegis_vec3_t next_tip = {
-        tip_pos_mm->x + u_safe[0] * dt_sec,
-        tip_pos_mm->y + u_safe[1] * dt_sec,
-        tip_pos_mm->z + u_safe[2] * dt_sec
-    };
+    double u_safe[3] = { u_ai[0], u_ai[1], u_ai[2] };
+    out.cbf_active = false;
+
+    /* Simultaneous dual-capsule alternating projection + normal-preserving tangential clamp */
+    for (int iter = 0; iter < 6; iter++) {
+        bool any_adj = false;
+        for (int c = 0; c < 2; c++) {
+            double psi_c = (gs[c].x * u_safe[0] + gs[c].y * u_safe[1] + gs[c].z * u_safe[2])
+                           - r_dots[c] + alpha * h_ctrls[c];
+            if (psi_c < 0.0) {
+                out.cbf_active = true;
+                any_adj = true;
+                u_safe[0] -= psi_c * gs[c].x;
+                u_safe[1] -= psi_c * gs[c].y;
+                u_safe[2] -= psi_c * gs[c].z;
+            }
+        }
+        double cur_sp = sqrt(u_safe[0] * u_safe[0] + u_safe[1] * u_safe[1] + u_safe[2] * u_safe[2]);
+        if (cur_sp > AEGIS_MAX_TIP_SPEED_MM_S + 1e-9) {
+            if (!clamp_tan_preserving_normal(u_safe, grad, AEGIS_MAX_TIP_SPEED_MM_S)) {
+                return out;
+            }
+            out.cbf_active = true;
+        }
+        if (!any_adj) {
+            break;
+        }
+    }
+
+    /* Discrete-time ZOH swept midpoint + endpoint refinement across workspace-clamped transition */
+    double half_phase = fmod(cardiac_phase + bif->cardiac_freq_hz * (0.5 * dt_sec), 1.0);
+    if (half_phase < 0.0) half_phase += 1.0;
     double next_phase = fmod(cardiac_phase + bif->cardiac_freq_hz * dt_sec, 1.0);
     if (next_phase < 0.0) next_phase += 1.0;
 
-    aegis_vec3_t ng = grad;
-    double post_d_next = aegis_bifurcation_probe_sdf(&next_tip, bif, next_phase, &ng, NULL, NULL, NULL, NULL, NULL, NULL);
-    double post_d_peak = aegis_bifurcation_probe_sdf(&next_tip, bif, 0.25, &ng, NULL, NULL, NULL, NULL, NULL, NULL);
-    double min_post_d = (post_d_next < post_d_peak) ? post_d_next : post_d_peak;
+    double min_final_d = dist;
+    for (int pass = 0; pass < 4; pass++) {
+        aegis_vec3_t mid_tip = aegis_clamp_workspace_pos((aegis_vec3_t){
+            tip_pos_mm->x + 0.5 * u_safe[0] * dt_sec,
+            tip_pos_mm->y + 0.5 * u_safe[1] * dt_sec,
+            tip_pos_mm->z + 0.5 * u_safe[2] * dt_sec
+        });
+        aegis_vec3_t next_tip = aegis_clamp_workspace_pos((aegis_vec3_t){
+            tip_pos_mm->x + u_safe[0] * dt_sec,
+            tip_pos_mm->y + u_safe[1] * dt_sec,
+            tip_pos_mm->z + u_safe[2] * dt_sec
+        });
 
-    if (min_post_d < d_min_mm + 0.005) {
+        aegis_vec3_t ng_m0, ng_m1, ng_e0, ng_e1;
+        double d_m0 = aegis_bifurcation_probe_sdf(&mid_tip, bif, half_phase, &ng_m0, NULL, NULL, NULL, NULL, NULL, NULL);
+        double d_m1 = aegis_bifurcation_probe_sdf(&mid_tip, bif, 0.25,       &ng_m1, NULL, NULL, NULL, NULL, NULL, NULL);
+        double d_e0 = aegis_bifurcation_probe_sdf(&next_tip, bif, next_phase,&ng_e0, NULL, NULL, NULL, NULL, NULL, NULL);
+        double d_e1 = aegis_bifurcation_probe_sdf(&next_tip, bif, 0.25,      &ng_e1, NULL, NULL, NULL, NULL, NULL, NULL);
+
+        double worst_d = d_e0;
+        aegis_vec3_t worst_n = ng_e0;
+        if (d_e1 < worst_d) { worst_d = d_e1; worst_n = ng_e1; }
+        if (d_m0 < worst_d) { worst_d = d_m0; worst_n = ng_m0; }
+        if (d_m1 < worst_d) { worst_d = d_m1; worst_n = ng_m1; }
+        min_final_d = worst_d;
+
+        if (worst_d >= d_min_mm + 0.005) {
+            break;
+        }
         out.cbf_active = true;
-        /* Step along worst-case outward normal enough to guarantee d >= d_min_mm + 0.008 */
-        double deficit = (d_min_mm + 0.008) - min_post_d;
+        double deficit = (d_min_mm + 0.010) - worst_d;
         double dv_n = deficit / dt_sec;
-        double corr_perp = u_perp + dv_n;
-        if (corr_perp > AEGIS_MAX_TIP_SPEED_MM_S) {
-            out.infeasible_hold = true;
-            out.safe_vel_mm_s[0] = out.safe_vel_mm_s[1] = out.safe_vel_mm_s[2] = 0.0;
-            out.laser_latched_off = true;
-            out.applied_laser_mw = 0u;
+        u_safe[0] += dv_n * worst_n.x;
+        u_safe[1] += dv_n * worst_n.y;
+        u_safe[2] += dv_n * worst_n.z;
+        if (!clamp_tan_preserving_normal(u_safe, worst_n, AEGIS_MAX_TIP_SPEED_MM_S)) {
             return out;
         }
-        double rem_tan = sqrt(fmax(0.0, AEGIS_MAX_TIP_SPEED_MM_S * AEGIS_MAX_TIP_SPEED_MM_S - corr_perp * corr_perp));
-        double cur_tan = sqrt(u_tan[0] * u_tan[0] + u_tan[1] * u_tan[1] + u_tan[2] * u_tan[2]);
-        if (cur_tan > rem_tan && cur_tan > 1e-12) {
-            double ts = rem_tan / cur_tan;
-            u_tan[0] *= ts;
-            u_tan[1] *= ts;
-            u_tan[2] *= ts;
-        }
-        u_safe[0] = corr_perp * ng.x + u_tan[0];
-        u_safe[1] = corr_perp * ng.y + u_tan[1];
-        u_safe[2] = corr_perp * ng.z + u_tan[2];
     }
 
+    /* Mandatory final independent oracle verification of the returned velocity vector */
+    aegis_vec3_t chk_mid = aegis_clamp_workspace_pos((aegis_vec3_t){
+        tip_pos_mm->x + 0.5 * u_safe[0] * dt_sec,
+        tip_pos_mm->y + 0.5 * u_safe[1] * dt_sec,
+        tip_pos_mm->z + 0.5 * u_safe[2] * dt_sec
+    });
+    aegis_vec3_t chk_end = aegis_clamp_workspace_pos((aegis_vec3_t){
+        tip_pos_mm->x + u_safe[0] * dt_sec,
+        tip_pos_mm->y + u_safe[1] * dt_sec,
+        tip_pos_mm->z + u_safe[2] * dt_sec
+    });
+    double f_m0 = aegis_bifurcation_probe_sdf(&chk_mid, bif, half_phase, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    double f_m1 = aegis_bifurcation_probe_sdf(&chk_mid, bif, 0.25,       NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    double f_e0 = aegis_bifurcation_probe_sdf(&chk_end, bif, next_phase, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    double f_e1 = aegis_bifurcation_probe_sdf(&chk_end, bif, 0.25,       NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    double f_min = f_m0;
+    if (f_m1 < f_min) f_min = f_m1;
+    if (f_e0 < f_min) f_min = f_e0;
+    if (f_e1 < f_min) f_min = f_e1;
+    min_final_d = f_min;
+
+    double final_speed = sqrt(u_safe[0] * u_safe[0] + u_safe[1] * u_safe[1] + u_safe[2] * u_safe[2]);
+    if (!isfinite(final_speed) || final_speed > AEGIS_MAX_TIP_SPEED_MM_S + 1e-6 || f_min < d_min_mm) {
+        return out; /* infeasible_hold = true, safe_vel = 0, applied_laser_mw = 0 */
+    }
+
+    out.infeasible_hold = false;
     out.safe_vel_mm_s[0] = u_safe[0];
     out.safe_vel_mm_s[1] = u_safe[1];
     out.safe_vel_mm_s[2] = u_safe[2];
 
-    bool inward_req = grad_dot_u < -0.05;
-    bool near_interlock = (dist <= AEGIS_LASER_INTERLOCK_MM) && (inward_req || out.cbf_active);
-    if (out.cbf_active || near_interlock || out.cbf_h_mm <= 0.0) {
+    /* Unconditional clearance thermal interlock across current and predicted swept clearance */
+    if (dist < AEGIS_LASER_INTERLOCK_MM ||
+        min_final_d < AEGIS_LASER_INTERLOCK_MM ||
+        out.cbf_active ||
+        out.cbf_h_mm <= 0.0 ||
+        out.infeasible_hold) {
         out.laser_latched_off = true;
         out.applied_laser_mw = 0u;
     } else {

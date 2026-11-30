@@ -80,6 +80,16 @@ try:
     assert d0["motion_mode"] == "MOTION_INHIBITED", f"Expected boot MOTION_INHIBITED, got {d0.get('motion_mode')}"
     assert d0["applied_laser_mw"] == 0, f"Expected boot 0 mW, got {d0.get('applied_laser_mw')}"
 
+    sock.sendall(b'{"cmd":"rearm","request_id":"bypass-attempt"}\n')
+    time.sleep(0.25)
+    bypass_snap = json.loads(stream.readline())
+    for _ in range(8):
+        bypass_snap = json.loads(stream.readline())
+    assert bypass_snap["authority_epoch"] == 0 and bypass_snap["motion_mode"] == "MOTION_INHIBITED", \
+        f"Trusted arbiter failed to reject unprimed instant rearm: epoch={bypass_snap['authority_epoch']}"
+
+    sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-rearm"}\n')
+    time.sleep(0.85)
     sock.sendall(b'{"cmd":"rearm","request_id":"verify-rearm"}\n')
     time.sleep(0.2)
     sock.sendall(b'{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}\n')
@@ -87,7 +97,7 @@ try:
     armed_ok = False
     adv_ok = False
     latest = d0
-    for _ in range(35):
+    for _ in range(90):
         latest = json.loads(stream.readline())
         if latest["authority_epoch"] >= 1 and latest["motion_mode"] != "MOTION_INHIBITED":
             armed_ok = True
@@ -95,12 +105,12 @@ try:
             adv_ok = True
         if armed_ok and adv_ok:
             break
-    assert armed_ok and adv_ok, f"arm={armed_ok} adv={adv_ok}"
+    assert armed_ok and adv_ok, f"arm={armed_ok} adv={adv_ok} mode={latest.get('motion_mode')} inf={latest.get('infeasible_hold')}"
     assert latest["boundary_breaches_count"] == 0, "Zero breaches invariant failed"
 
     sock.sendall(b'{"cmd":"disarm"}\n')
     disarmed_ok = False
-    for _ in range(15):
+    for _ in range(30):
         latest = json.loads(stream.readline())
         if latest["motion_mode"] == "MOTION_INHIBITED" and latest["applied_laser_mw"] == 0:
             disarmed_ok = True
@@ -113,7 +123,10 @@ finally:
     proc.wait()
 PY
 
-  echo "[verify-gates] (3/3) Verifying frontend TypeScript build and truthContract tests..."
+  echo "[verify-gates] (3/4) Verifying WebSocket gateway origin and schema security..."
+  node --test "$ROOT_DIR/console/gateway/tests/gateway.test.mjs"
+
+  echo "[verify-gates] (4/4) Verifying frontend TypeScript build and truthContract tests..."
   (
     cd "$ROOT_DIR/console/web"
     npx tsc --noEmit
@@ -186,11 +199,20 @@ assert boot_snap["motion_mode"] == "MOTION_INHIBITED", "Expected DISARMED boot"
 assert boot_snap["applied_laser_mw"] == 0, "Expected 0 mW boot"
 drv_pid_initial = boot_snap["driver_pid"]
 
+sock.sendall(b'{"cmd":"rearm","request_id":"qnx-bypass-test"}\n')
+time.sleep(0.25)
+for _ in range(8):
+    bypass_snap = json.loads(stream.readline())
+assert bypass_snap["authority_epoch"] == 0 and bypass_snap["motion_mode"] == "MOTION_INHIBITED", \
+    f"QNX arbiter allowed unprimed instant rearm! epoch={bypass_snap['authority_epoch']}"
+
+sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-1"}\n')
+time.sleep(0.85)
 sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-1"}\n')
 time.sleep(0.3)
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}\n')
 adv_snap = None
-for _ in range(35):
+for _ in range(95):
     snap = json.loads(stream.readline())
     if snap["planner_mode"] == 1 and snap["authority_epoch"] >= 1 and snap["cbf_projections_count"] > 0:
         adv_snap = snap
@@ -200,7 +222,7 @@ assert adv_snap["boundary_breaches_count"] == 0, f"Gate 4 breach={adv_snap['boun
 
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"stale_epoch_replay"}\n')
 stale_ok = False
-for _ in range(25):
+for _ in range(45):
     snap = json.loads(stream.readline())
     if snap["stale_epochs_rejected"] > 0:
         stale_ok = True
@@ -213,7 +235,7 @@ print(f"[PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (
 run_cmd(f"kill -11 {drv_pid_initial}", 1.5)
 respawn_ok = False
 held_snap = None
-for _ in range(40):
+for _ in range(90):
     snap = json.loads(stream.readline())
     if snap["driver_online"] and snap["driver_pid"] != drv_pid_initial:
         held_snap = snap
@@ -223,9 +245,11 @@ assert respawn_ok and held_snap is not None, "Gate 5 driver respawn not observed
 assert held_snap["motion_mode"] == "MOTION_INHIBITED", "Gate 5 failed: respawn silent-resumed motion"
 assert held_snap["lost_encoder_steps"] == 0 and held_snap["ckpt_crc_valid"], "Gate 5 checkpoint integrity failed"
 
+sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-2"}\n')
+time.sleep(0.85)
 sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-2"}\n')
 rearm_ok = False
-for _ in range(25):
+for _ in range(85):
     snap = json.loads(stream.readline())
     if snap["receipt"].get("request_id") == "verify-qnx-2" and snap["motion_mode"] != "MOTION_INHIBITED":
         rearm_ok = True

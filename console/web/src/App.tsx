@@ -117,6 +117,7 @@ export function App() {
           sampleAgeMs={sampleAgeMs}
           pendingRearmId={pendingRearmId}
           rearmNotice={rearmNotice}
+          onRearmBegin={(requestId) => sendCommand({ cmd: "rearm_begin", request_id: requestId })}
           onRearm={(requestId) => sendCommand({ cmd: "rearm", request_id: requestId })}
           onDisarm={() => sendCommand({ cmd: "disarm" })}
         />

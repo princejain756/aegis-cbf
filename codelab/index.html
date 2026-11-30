@@ -318,7 +318,7 @@
       <span class="pill">QNX 8.0 x86_64 · 7 Modules</span>
     </div>
     <div class="topbar-actions">
-      <a href="https://youtu.be/T3Ai1_ZT7-I" target="_blank" rel="noreferrer">Demo Video</a>
+      <a href="https://youtu.be/2YUwGOpZJxM" target="_blank" rel="noreferrer">Demo Video</a>
       <a href="https://github.com/princejain756/aegis-cbf" target="_blank" rel="noreferrer">GitHub Repo</a>
       <a href="https://github.com/princejain756/aegis-cbf/blob/main/docs/qnx-evidence.md" target="_blank" rel="noreferrer">QNX Evidence</a>
       <button id="themeBtn" class="btn" type="button">Dark room</button>
@@ -355,10 +355,10 @@
           <span>Scope: Microkernel Isolation + Runtime Assurance</span>
         </div>
         <p style="margin:0;color:var(--text-muted);font-size:14.5px;">
-          Learn how to decouple an untrusted neural/MLP trajectory planner from physical hardware actuators so no planner panic, replay attack, freeze, or PCI driver segfault can bypass your safety invariant. Every snippet and verification log in this tutorial comes directly from running QNX 8.0 QEMU (`-device edu`) targets.
+          Learn how to decouple an untrusted deterministic neural-policy surrogate (fixed-weight 2-layer tanh MLP + APF) from simulated surgical actuator hardware so no planner panic, replay attack, freeze, unprimed instant rearm, or PCI driver segfault can bypass your safety invariant. Every snippet and verification log in this tutorial comes directly from running QNX 8.0 QEMU (`-device edu`) targets.
         </p>
         <div class="notice">
-          <strong>EULA Section 4.6(i) Compliance:</strong> In accordance with QNX license terms, this codelab evaluates functional safety invariants and microkernel capability boundaries only, with zero OS or middleware timing comparisons. Simulated surgical anatomy only; not a medical device.
+          <strong>EULA Section 4.6(i) Compliance:</strong> In accordance with QNX license terms, this codelab evaluates functional safety invariants and microkernel capability boundaries only, with zero OS or middleware timing comparisons. Simulated surgical anatomy and simulated actuator power telemetry only; not a medical device.
         </div>
       </section>
 
@@ -508,27 +508,31 @@ if (rc != EOK || hw.reply.ok == 0) {
 
       <section id="m6" class="module-card">
         <div class="module-header">
-          <h2>Module 6: Lipschitz Time-Varying 3D CBF Filter</h2>
+          <h2>Module 6: Lipschitz-Continuous Nonsmooth Multi-Capsule TV-CBF</h2>
           <span class="module-time">~7 min · src/common/cbf_math.c</span>
         </div>
-        <p>Model the full <code>28.0 mm</code> rigid laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Account for systolic wall velocity <code>-r_dot(t)</code> and zero-order-hold systole headroom, then clamp tangential speed only so normal escape velocity <code>u_perp</code> is preserved:</p>
+        <p>Model the full <code>28.0 mm</code> rigid laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Run simultaneous dual-capsule alternating projection, normal-preserving tangential clamping, 4-pass ZOH swept midpoint/endpoint refinement, a mandatory final independent oracle check, and an unconditional <code>2.50 mm</code> simulated actuator power interlock (<code>0 mW</code>):</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
-<pre><code>double pulse_headroom = (r_max &gt; r_now) ? (r_max - r_now) : 0.0;
-double max_r_dot = act_cap-&gt;pulse_amp_mm * (0.5 * TWO_PI * bif-&gt;cardiac_freq_hz);
-double zoh_margin = max_r_dot * dt_sec + 0.020;
-
-double h_ctrl = out.cbf_h_mm - pulse_headroom - zoh_margin;
-double grad_dot_u = grad.x * u_ai[0] + grad.y * u_ai[1] + grad.z * u_ai[2];
-double psi = grad_dot_u - r_dot + alpha * h_ctrl;
-if (psi &lt; 0.0) {
-    u_safe[0] = u_ai[0] - psi * grad.x;
-    u_safe[1] = u_ai[1] - psi * grad.y;
-    u_safe[2] = u_ai[2] - psi * grad.z;
+<pre><code>for (int iter = 0; iter &lt; 6; iter++) {
+    for (int c = 0; c &lt; 2; c++) {
+        double psi_c = (gs[c].x * u_safe[0] + gs[c].y * u_safe[1] + gs[c].z * u_safe[2])
+                       - r_dots[c] + alpha * h_ctrls[c];
+        if (psi_c &lt; 0.0) {
+            out.cbf_active = true;
+            u_safe[0] -= psi_c * gs[c].x;
+            u_safe[1] -= psi_c * gs[c].y;
+            u_safe[2] -= psi_c * gs[c].z;
+        }
+    }
+}
+if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK_MM || out.cbf_active) {
+    out.laser_latched_off = true;
+    out.applied_laser_mw = 0u;
 }</code></pre>
         </div>
         <div class="callout-teal">
-          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates <code>50,000</code> randomized adversarial trajectories against <code>0.00 mm</code> strict threshold (`h(x, t) &gt;= 0.0`): <code>steps=50000 projections=46387 interlocks=46400 min_h=+0.1150mm breaches=0</code>.
+          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 9 strict C11 suites against <code>0.00 mm</code> (`h(x, t) &gt;= 0.0`): <code>50,000</code> bifurcation steps (<code>min_h=+0.1498 mm</code>, <code>breaches=0</code>) plus <code>15,000</code> crotch multi-dt steps (<code>breaches=0</code>).
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m6" /> Completed Module 6 verification</label>
       </section>

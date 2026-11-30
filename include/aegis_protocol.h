@@ -11,10 +11,19 @@ extern "C" {
 #define AEGIS_PROTO_MAGIC           0x41454738u /* "AEG8" */
 #define AEGIS_PROTO_VERSION         2u
 #define AEGIS_MAX_LEASE_NS          250000000LL /* 250 ms hard upper bound */
+#define AEGIS_REARM_MIN_HOLD_NS     750000000LL /* 750 ms trusted server-side hold minimum */
 #define AEGIS_MIN_SAFETY_MARGIN_MM  2.00
 #define AEGIS_LASER_INTERLOCK_MM    2.50
 #define AEGIS_MAX_TIP_SPEED_MM_S    25.00
 #define AEGIS_MAX_LASER_MW          1500u
+
+/* Shared stage workspace bounds (enforced consistently in CBF prediction & actuator stage) */
+#define AEGIS_WS_X_MIN              (-18.0)
+#define AEGIS_WS_X_MAX              (18.0)
+#define AEGIS_WS_Y_MIN              (-12.0)
+#define AEGIS_WS_Y_MAX              (15.0)
+#define AEGIS_WS_Z_MIN              (-12.0)
+#define AEGIS_WS_Z_MAX              (12.0)
 
 /* Guaranteed safe initial surgical probe position outside the 2.00 mm systolic bifurcation shell */
 #define AEGIS_INIT_TIP_X_MM         (-9.5)

@@ -87,6 +87,8 @@ typedef struct {
     int64_t           last_secpol_denial_ns;
 
     char              receipt_req_id[64];
+    char              pending_rearm_id[64];
+    int64_t           pending_rearm_start_ns;
     uint64_t          receipt_prev_epoch;
     uint64_t          receipt_new_epoch;
     int64_t           receipt_elapsed_ms;
@@ -532,10 +534,36 @@ static void handle_operator_cmd(const char *line, int64_t now) {
         char d[156];
         snprintf(d, sizeof(d), "Operator disarmed; epoch %llu revoked (0 mW hold)", (unsigned long long)prev);
         push_event(now, "operatord", "AUTHORITY_HOLD", "Inhibited", d);
+    } else if (strcmp(cmd, "rearm_begin") == 0) {
+        char req_id[64];
+        extract_json_string(line, "request_id", req_id, sizeof(req_id));
+        if (req_id[0] != '\0') {
+            snprintf(g_arb.pending_rearm_id, sizeof(g_arb.pending_rearm_id), "%s", req_id);
+            g_arb.pending_rearm_start_ns = now;
+        }
     } else if (strcmp(cmd, "rearm") == 0) {
         if (!g_arb.planner_frozen && g_arb.driver_online && g_arb.auth.state != AEGIS_AUTH_ARMED) {
             char req_id[64];
             extract_json_string(line, "request_id", req_id, sizeof(req_id));
+            int64_t held_ns = now - g_arb.pending_rearm_start_ns;
+            bool req_match = (req_id[0] != '\0') &&
+                             (g_arb.pending_rearm_id[0] != '\0') &&
+                             (strcmp(req_id, g_arb.pending_rearm_id) == 0);
+            bool hold_ok = req_match &&
+                           (held_ns >= AEGIS_REARM_MIN_HOLD_NS) &&
+                           (held_ns <= 5000000000LL);
+            if (!hold_ok) {
+                memset(g_arb.pending_rearm_id, 0, sizeof(g_arb.pending_rearm_id));
+                g_arb.pending_rearm_start_ns = 0;
+                g_arb.secpol_denials_count += 1u;
+                g_arb.last_secpol_errno = EPERM;
+                g_arb.last_secpol_denial_ns = now;
+                push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
+                           "Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin");
+                return;
+            }
+            memset(g_arb.pending_rearm_id, 0, sizeof(g_arb.pending_rearm_id));
+            g_arb.pending_rearm_start_ns = 0;
             uint64_t prev = g_arb.auth.authority_epoch;
             uint64_t next = aegis_authority_rearm(&g_arb.auth, now, AEGIS_MAX_LEASE_NS);
             g_arb.has_valid_planner_frame = false;
@@ -545,10 +573,11 @@ static void handle_operator_cmd(const char *line, int64_t now) {
             g_arb.receipt_prev_epoch = prev;
             g_arb.receipt_new_epoch = next;
             g_arb.receipt_elapsed_ms = (now - g_arb.boot_ns) / 1000000LL;
-            snprintf(g_arb.receipt_req_id, sizeof(g_arb.receipt_req_id), "%s", req_id[0] ? req_id : "rearm-op");
+            snprintf(g_arb.receipt_req_id, sizeof(g_arb.receipt_req_id), "%s", req_id);
             char d[156];
-            snprintf(d, sizeof(d), "Operator granted epoch %llu (prev %llu revoked) req=%s",
-                     (unsigned long long)next, (unsigned long long)prev, g_arb.receipt_req_id);
+            snprintf(d, sizeof(d), "Operator granted epoch %llu (prev %llu revoked, held %lld ms) req=%s",
+                     (unsigned long long)next, (unsigned long long)prev,
+                     (long long)(held_ns / 1000000LL), g_arb.receipt_req_id);
             push_event(now, "operatord", "AUTHORITY_GRANT", "Allowed", d);
         }
     } else if (strcmp(cmd, "reset_demo") == 0) {

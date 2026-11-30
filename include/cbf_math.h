@@ -29,6 +29,9 @@ aegis_bifurcation_t aegis_default_carotid_bifurcation(void);
 /* Rigid surgical laser probe shaft endpoint given tip position */
 aegis_vec3_t aegis_probe_shaft_end(const aegis_vec3_t *tip_pos_mm);
 
+/* Clamp tip position to shared physical workspace bounds */
+aegis_vec3_t aegis_clamp_workspace_pos(aegis_vec3_t p);
+
 /* Effective vessel radius r(phi) and analytical time derivative r_dot(phi) at cardiac frequency */
 double aegis_capsule_radius_at(const aegis_capsule_t *cap, double cardiac_phase);
 double aegis_capsule_radius_dot(const aegis_capsule_t *cap, double cardiac_phase, double freq_hz);

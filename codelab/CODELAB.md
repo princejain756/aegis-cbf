@@ -2,9 +2,9 @@
 
 **Estimated Lab Time:** 45 minutes | **Target:** QNX SDP 8.0 (`x86_64` QEMU / hardware) | **Repository:** [princejain756/aegis-cbf](https://github.com/princejain756/aegis-cbf)
 
-This standalone tutorial teaches you how to isolate an untrusted AI motion planner from safety-critical hardware actuation on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, split resource managers, kernel-attested caller identity checks, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and a Lipschitz Time-Varying Control Barrier Function (CBF) filter.
+This standalone tutorial teaches you how to isolate an untrusted AI motion planner (deterministic neural-policy surrogate: fixed-weight 2-layer tanh MLP + APF) from simulated surgical actuator hardware on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, split resource managers, kernel-attested caller identity checks, trusted server-side 750 ms operator hold verification, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and a Lipschitz-continuous nonsmooth multi-capsule Time-Varying Control Barrier Function (TV-CBF) filter.
 
-> **Research & Compliance Notice:** This guide uses simulated surgical carotid geometry and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. It is not a medical device. Per QNX Software Systems EULA Section 4.6(i), all benchmarks or timing discussions reflect functional correctness invariants and capability boundaries only, with zero OS or middleware latency comparisons.
+> **Research & Compliance Notice:** This guide uses synthetic surgical carotid geometry, simulated actuator power telemetry, and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. It is not a medical device. Per QNX Software Systems EULA Section 4.6(i), all benchmarks or timing discussions reflect functional correctness invariants and capability boundaries only, with zero OS or middleware latency comparisons.
 
 ---
 
@@ -167,22 +167,27 @@ int rc = devctl(g_arb.drv_fd, DCMD_AEGIS_HW_ACTUATE, &hw, sizeof(hw), NULL);
 
 ---
 
-## Module 6: Lipschitz Time-Varying 3D CBF (`cbf_math.c`)
+## Module 6: Lipschitz-Continuous Nonsmooth Multi-Capsule TV-CBF (`cbf_math.c`)
 
 Real end-effectors have rigid geometry, and vessels pulsate over time (`r(t)`). AEGIS-CBF avoids point-mass simplifications:
 
 - **Carotid Bifurcation + 28 mm Laser Shaft SDF**: `aegis_bifurcation_probe_sdf()` computes exact 3D segment-to-segment distance between the `[tip, tip + 28 mm * u_axis]` laser probe and both pulsing capsules (`trunk R_0=3.20 mm`, `branch R_0=2.35 mm`, `1.15 Hz`).
-- **Analytical Time-Varying Derivative + ZOH Systole Margin**:
+- **Simultaneous Dual-Capsule Alternating Projection + ZOH Swept Refinement**:
 ```c
-double pulse_headroom = (r_max > r_now) ? (r_max - r_now) : 0.0;
-double max_r_dot = act_cap->pulse_amp_mm * (0.5 * TWO_PI * bif->cardiac_freq_hz);
-double zoh_margin = max_r_dot * dt_sec + 0.020;
-
-double h_ctrl = out.cbf_h_mm - pulse_headroom - zoh_margin;
-double grad_dot_u = grad.x * u_ai[0] + grad.y * u_ai[1] + grad.z * u_ai[2];
-double psi = grad_dot_u - r_dot + alpha * h_ctrl;
+for (int iter = 0; iter < 6; iter++) {
+    for (int c = 0; c < 2; c++) {
+        double psi_c = (gs[c].x * u_safe[0] + gs[c].y * u_safe[1] + gs[c].z * u_safe[2])
+                       - r_dots[c] + alpha * h_ctrls[c];
+        if (psi_c < 0.0) {
+            out.cbf_active = true;
+            u_safe[0] -= psi_c * gs[c].x;
+            u_safe[1] -= psi_c * gs[c].y;
+            u_safe[2] -= psi_c * gs[c].z;
+        }
+    }
+}
 ```
-- **Normal-Preserving Speed Saturation**: When `psi < 0`, project inward motion out (`u_safe = u_ai - psi * grad`). Then clamp **only** the tangential component `u_tan` to `sqrt(v_max^2 - u_perp^2)` so outward wall escape velocity `u_perp` is never attenuated. If required escape speed exceeds `v_max`, fail closed with `infeasible_hold = true` (`0 mm/s`, `0 mW`).
+- **Mandatory Final Oracle Check & Unconditional Thermal Latch**: Normal-preserving clamping limits only tangential speed to `sqrt(v_max^2 - u_perp^2)`, 4-pass ZOH swept midpoint and endpoint refinement guards discrete transitions under the shared workspace clamp, and a final independent oracle check fails closed (`infeasible_hold = true`, `0 mW`) on any residual risk. Simulated actuator power telemetry latches to `0 mW` unconditionally whenever clearance drops below `2.50 mm`, CBF is active, or a hold occurs.
 
 ---
 

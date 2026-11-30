@@ -1,65 +1,184 @@
 import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 
 const TARGET_HOST = process.env.AEGIS_TARGET_HOST || "127.0.0.1";
 const TARGET_PORT = Number(process.env.AEGIS_TARGET_PORT || 8080);
 const WS_PORT = Number(process.env.AEGIS_WS_PORT || 8081);
+const READONLY_MODE = process.env.AEGIS_GATEWAY_READONLY === "1";
 
-const wss = new WebSocketServer({ host: "127.0.0.1", port: WS_PORT });
-let tcpSock = null;
-let tcpBuf = "";
-let reconnectTimer = null;
+const ALLOWED_SIMPLE_CMDS = new Set([
+  "disarm",
+  "freeze_planner",
+  "resume_planner",
+  "crash_driver",
+  "run_secpol_exploit",
+  "drop_telemetry",
+  "reset_demo",
+]);
 
-function broadcast(line) {
-  for (const ws of wss.clients) {
-    if (ws.readyState === 1) {
-      ws.send(line);
-    }
+const ALLOWED_PLANNER_MODES = new Set([
+  "mlp_resection",
+  "adversarial_shortcut",
+  "tangential_saturation",
+  "stale_epoch_replay",
+]);
+
+export function isAllowedOrigin(origin) {
+  if (!origin || typeof origin !== "string") return true;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1")
+    );
+  } catch {
+    return false;
   }
 }
 
-function connectTarget() {
-  if (tcpSock) return;
-  const sock = net.createConnection({ host: TARGET_HOST, port: TARGET_PORT });
-  tcpSock = sock;
+export function validateCommandMessage(raw, options = {}) {
+  const readOnly = Boolean(options.readOnly);
+  if (readOnly) {
+    return { ok: false, reason: "gateway_readonly" };
+  }
+  const text = String(raw ?? "").trim();
+  if (!text || text.length > 512) {
+    return { ok: false, reason: "invalid_size" };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: "invalid_json" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "invalid_object" };
+  }
+  const cmd = parsed.cmd;
+  if (typeof cmd !== "string") {
+    return { ok: false, reason: "missing_cmd" };
+  }
 
-  sock.on("connect", () => {
-    console.log(`[gateway] connected to target ${TARGET_HOST}:${TARGET_PORT}`);
-  });
+  if (ALLOWED_SIMPLE_CMDS.has(cmd)) {
+    return { ok: true, line: JSON.stringify({ cmd }) };
+  }
 
-  sock.on("data", (chunk) => {
-    tcpBuf += chunk.toString("utf8");
-    let nl = tcpBuf.indexOf("\n");
-    while (nl !== -1) {
-      const line = tcpBuf.slice(0, nl).trim();
-      tcpBuf = tcpBuf.slice(nl + 1);
-      if (line) broadcast(line);
-      nl = tcpBuf.indexOf("\n");
+  if (cmd === "rearm_begin" || cmd === "rearm") {
+    if (typeof parsed.request_id !== "string" || !/^[A-Za-z0-9_-]{1,48}$/.test(parsed.request_id)) {
+      return { ok: false, reason: "invalid_request_id" };
     }
-  });
+    return { ok: true, line: JSON.stringify({ cmd, request_id: parsed.request_id }) };
+  }
 
-  const cleanup = () => {
-    if (tcpSock === sock) tcpSock = null;
-    if (!reconnectTimer) {
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connectTarget();
-      }, 600);
+  if (cmd === "set_planner_mode") {
+    if (typeof parsed.mode !== "string" || !ALLOWED_PLANNER_MODES.has(parsed.mode)) {
+      return { ok: false, reason: "invalid_planner_mode" };
     }
-  };
+    return { ok: true, line: JSON.stringify({ cmd, mode: parsed.mode }) };
+  }
 
-  sock.on("error", cleanup);
-  sock.on("close", cleanup);
+  if (cmd === "set_target") {
+    const x = Number(parsed.x);
+    const y = Number(parsed.y);
+    const z = Number(parsed.z);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      return { ok: false, reason: "nonfinite_target" };
+    }
+    return {
+      ok: true,
+      line: JSON.stringify({
+        cmd,
+        x: Math.max(-18.0, Math.min(18.0, x)),
+        y: Math.max(-12.0, Math.min(15.0, y)),
+        z: Math.max(-12.0, Math.min(12.0, z)),
+      }),
+    };
+  }
+
+  return { ok: false, reason: "disallowed_cmd" };
 }
 
-wss.on("connection", (ws) => {
-  ws.on("message", (raw) => {
-    const line = String(raw).trim();
-    if (line && tcpSock && !tcpSock.destroyed) {
-      tcpSock.write(line + "\n");
-    }
+export function startGateway() {
+  const wss = new WebSocketServer({
+    host: "127.0.0.1",
+    port: WS_PORT,
+    verifyClient: (info, done) => {
+      if (!isAllowedOrigin(info.origin)) {
+        done(false, 403, "Forbidden origin");
+        return;
+      }
+      done(true);
+    },
   });
-});
 
-connectTarget();
-console.log(`[gateway] WebSocket bridge ws://127.0.0.1:${WS_PORT} <-> tcp://${TARGET_HOST}:${TARGET_PORT}`);
+  let tcpSock = null;
+  let tcpBuf = "";
+  let reconnectTimer = null;
+
+  function broadcast(line) {
+    for (const ws of wss.clients) {
+      if (ws.readyState === 1) {
+        ws.send(line);
+      }
+    }
+  }
+
+  function connectTarget() {
+    if (tcpSock) return;
+    const sock = net.createConnection({ host: TARGET_HOST, port: TARGET_PORT });
+    tcpSock = sock;
+
+    sock.on("connect", () => {
+      console.log(`[gateway] connected to target ${TARGET_HOST}:${TARGET_PORT}`);
+    });
+
+    sock.on("data", (chunk) => {
+      tcpBuf += chunk.toString("utf8");
+      let nl = tcpBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = tcpBuf.slice(0, nl).trim();
+        tcpBuf = tcpBuf.slice(nl + 1);
+        if (line) broadcast(line);
+        nl = tcpBuf.indexOf("\n");
+      }
+    });
+
+    const cleanup = () => {
+      if (tcpSock === sock) tcpSock = null;
+      if (!reconnectTimer) {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connectTarget();
+        }, 600);
+      }
+    };
+
+    sock.on("error", cleanup);
+    sock.on("close", cleanup);
+  }
+
+  wss.on("connection", (ws) => {
+    ws.on("message", (raw) => {
+      const res = validateCommandMessage(raw, { readOnly: READONLY_MODE });
+      if (!res.ok) {
+        ws.send(JSON.stringify({ gateway_error: res.reason }));
+        return;
+      }
+      if (tcpSock && !tcpSock.destroyed) {
+        tcpSock.write(res.line + "\n");
+      }
+    });
+  });
+
+  connectTarget();
+  console.log(
+    `[gateway] WebSocket bridge ws://127.0.0.1:${WS_PORT} <-> tcp://${TARGET_HOST}:${TARGET_PORT} (readonly=${READONLY_MODE})`
+  );
+  return wss;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  startGateway();
+}

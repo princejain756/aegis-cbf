@@ -4,7 +4,7 @@ import type {
   BarrierSample,
   FeedFreshness,
 } from "../types/telemetry";
-import { classifyFreshness, REARM_TIMEOUT_MS } from "../lib/truthContract";
+import { classifyFreshness, classifySource, REARM_TIMEOUT_MS } from "../lib/truthContract";
 
 const WS_URL = import.meta.env.VITE_AEGIS_WS_URL || "ws://127.0.0.1:8081";
 const MAX_HISTORY_SAMPLES = 300; // 10s @ 30Hz
@@ -157,7 +157,11 @@ export function useAegisTelemetry() {
   );
 
   const exportTraceJson = useCallback(() => {
+    const sourceInfo = classifySource(snapshot);
     const payload = {
+      schema_version: 2,
+      truth_contract: "aegis-cbf-v2",
+      source_verified: sourceInfo.isLiveQnx,
       exported_at: new Date().toISOString(),
       freshness: classifyFreshness(wsConnected, Boolean(snapshot), sampleAgeMs),
       sample_age_ms: sampleAgeMs,

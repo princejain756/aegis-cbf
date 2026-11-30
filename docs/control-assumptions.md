@@ -33,38 +33,31 @@ Exact 3D segment-to-segment distance (`seg_seg_closest`) evaluates clearance bet
 - `d(x, t) = min(d_trunk, d_branch)` (`active_branch` = `0` for trunk, `1` for branch)
 - Independent diagnostics `tip_clearance_mm` (pure tip distance) and `shaft_clearance_mm` (full `28.0 mm` segment distance).
 
-## 2. Smooth Lipschitz Time-Varying CBF
+## 2. Lipschitz-Continuous Nonsmooth Multi-Capsule TV-CBF
 
 ### Safe Set Definition
 
 - Required keep-out shell: `d_min = 2.00 mm` (`AEGIS_MIN_SAFETY_MARGIN_MM`).
-- Thermal laser interlock threshold: `2.50 mm` (`AEGIS_LASER_INTERLOCK_MM`), forcing `applied_laser_mw = 0` whenever `d(x, t) < 2.50 mm` or motion is inhibited.
+- Unconditional simulated actuator power interlock: `2.50 mm` (`AEGIS_LASER_INTERLOCK_MM`), forcing `applied_laser_mw = 0` unconditionally whenever current or swept `d(x, t) < 2.50 mm`, CBF projection is active, `h <= 0`, `infeasible_hold` triggers, or motion is inhibited (regardless of command velocity direction).
 - Signed barrier value: `h(x, t) = d(x, t) - d_min`.
 - Safe initial condition: boot park position `(-9.5, 8.2, 1.2) mm` guarantees `d(x_0, 0) > 4.5 mm` and `h(x_0, 0) >= +2.0 mm` even at peak systole.
 
-### Time-Varying ZOH Headroom and Lie Derivative Filter
+### Dual-Capsule Alternating Projection, ZOH Headroom & Swept Oracle Check
 
-Because controller ticks run at `30 Hz` (`dt = 1/30 s`) over a moving systolic vessel wall and bifurcated geometry, `aegis_cbf_project_bifurcation()` forms a smooth control barrier margin:
-
-```text
-pulse_headroom = max(0, R_max - R(phi))
-zoh_margin     = max_r_dot * dt + 0.020
-h_ctrl         = h(x, t) - pulse_headroom - zoh_margin
-```
-
-With Lipschitz constant `alpha = 4.5 s^-1` (smooth, zero discontinuous gain switch in `src/safety_arbiter/main.c`), the Time-Varying CBF condition is:
+Because controller ticks run at `30 Hz` (`dt = 1/30 s`) over a moving systolic bifurcated vessel geometry (`min(d_trunk, d_branch)` is Lipschitz-continuous and piecewise nonsmooth along the bifurcation crotch), `aegis_cbf_project_bifurcation()` evaluates both capsules (`trunk` and `branch`) simultaneously:
 
 ```text
-psi(x, t, u_ai) = grad(h) . u_ai - r_dot(t) + alpha * h_ctrl >= 0
+pulse_headroom_i = max(0, R_max,i - R_i(phi))
+zoh_margin_i     = max_r_dot_i * dt + 0.020
+h_ctrl,i         = (d_i(x, t) - d_min) - pulse_headroom_i - zoh_margin_i
+psi_i(x, t, u)   = grad_i(d) . u - r_dot_i(t) + alpha * h_ctrl,i >= 0
 ```
 
-When `psi < 0`, the closed-form QP minimum-norm projection projects only the inward wall component tangent to the safe manifold:
+With Lipschitz constant `alpha = 4.5 s^-1`:
 
-```text
-u_safe = u_ai - psi * grad(h)
-```
-
-When `psi >= 0`, `u_safe = u_ai` (`cbf_active = false`).
+1. **Simultaneous dual-capsule alternating projection (6 passes)**: Iteratively projects out inward components against both trunk and branch constraints, followed by normal-preserving tangential clamping to `v_max = 25.00 mm/s`.
+2. **Discrete-time ZOH swept midpoint & endpoint refinement (4 passes)**: Integrates `mid = clamp_ws(x + 0.5 * u_safe * dt)` and `end = clamp_ws(x + u_safe * dt)` using the shared workspace clamp `aegis_clamp_workspace_pos()`, checks both `half_phase`/`next_phase` and peak systole (`phase = 0.25`), and adds normal outward bias if swept clearance drops below `d_min + 0.005 mm`.
+3. **Mandatory final independent oracle verification**: Re-evaluates `chk_mid` and `chk_end` after all saturation; any violation returns fail-closed `infeasible_hold = true`, `u_safe = 0`, `applied_laser_mw = 0`.
 
 ## 3. Normal-Preserving Saturation and Fail-Closed Infeasibility
 
@@ -83,12 +76,17 @@ Non-finite inputs (`NaN`/`Inf`), non-positive step times (`dt <= 0` or `dt > 0.2
 
 ## 5. C11 Invariant Suite Evidence (`make host-test`)
 
-Verified under `-std=c11 -O2 -Wall -Wextra -Werror -pedantic`:
+Verified under `-std=c11 -O2 -Wall -Wextra -Werror -pedantic` (all 9 suites):
 
 ```text
-[PASS] test_cbf_50k_bifurcation_and_shaft_strict: steps=50000 projections=46387 interlocks=46400 min_h=+0.1150mm breaches=0
+[PASS] test_cbf_50k_bifurcation_and_shaft_strict: steps=50000 projections=47152 interlocks=47281 min_h=+0.1498mm breaches=0
 [PASS] test_held_state_full_cardiac_cycle: init_d=4.787mm min_hold_d=2.200mm (strict>=2.000mm)
 [PASS] test_cbf_fail_closed_invalid_inputs: NaN + singularity + negative radius all held at 0 mW
 [PASS] test_authority_fsm_strict: epoch=4 stale_rejected=3 expiries=1
 [PASS] test_double_buffered_crc_checkpoint: corrupted slot 1 fell back cleanly to valid slot 0 (gen=1 steps=42)
+[PASS] test_unconditional_thermal_interlock: near_latched=108 far_enabled=88 (all directions enforced)
+[PASS] test_bifurcation_crotch_dual_constraint: steps=15000 min_mid=2.0115mm min_end=2.0117mm breaches=0
+[PASS] test_workspace_clamp_consistency: x_min=-18.0 y_max=15.0 edge_d=2.357mm
+[PASS] test_safe_fast_inward_motion_not_infeasible: safe_speed=25.000mm/s laser=850mW
+ALL AEGIS-CBF C11 INVARIANTS PASSED
 ```

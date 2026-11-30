@@ -13,6 +13,7 @@
 
 #include "aegis_protocol.h"
 #include "authority_fsm.h"
+#include "cbf_math.h"
 
 #ifdef __QNX__
 #include <pci/cap_msi.h>
@@ -368,12 +369,6 @@ static void fill_hw_reply(aegis_hw_reply_t *rep, int32_t ok, int32_t err_code) {
     rep->tip_pos_mm[2] = g_drv.shadow.tip_pos_mm[2];
 }
 
-static double clamp_axis(double v, double lo, double hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
 static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb) {
     int status = iofunc_devctl_default(ctp, msg, ocb);
     if (status != _RESMGR_DEFAULT) {
@@ -415,9 +410,14 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
         } else {
             g_drv.shadow.last_epoch = req.frame.authority_epoch;
             g_drv.shadow.last_sequence = req.frame.sequence;
-            g_drv.shadow.tip_pos_mm[0] = clamp_axis(g_drv.shadow.tip_pos_mm[0] + req.frame.vel_mm_s[0] * req.dt_sec, -18.0, 18.0);
-            g_drv.shadow.tip_pos_mm[1] = clamp_axis(g_drv.shadow.tip_pos_mm[1] + req.frame.vel_mm_s[1] * req.dt_sec, -12.0, 15.0);
-            g_drv.shadow.tip_pos_mm[2] = clamp_axis(g_drv.shadow.tip_pos_mm[2] + req.frame.vel_mm_s[2] * req.dt_sec, -12.0, 12.0);
+            aegis_vec3_t next_p = aegis_clamp_workspace_pos((aegis_vec3_t){
+                g_drv.shadow.tip_pos_mm[0] + req.frame.vel_mm_s[0] * req.dt_sec,
+                g_drv.shadow.tip_pos_mm[1] + req.frame.vel_mm_s[1] * req.dt_sec,
+                g_drv.shadow.tip_pos_mm[2] + req.frame.vel_mm_s[2] * req.dt_sec
+            });
+            g_drv.shadow.tip_pos_mm[0] = next_p.x;
+            g_drv.shadow.tip_pos_mm[1] = next_p.y;
+            g_drv.shadow.tip_pos_mm[2] = next_p.z;
             g_drv.shadow.encoder_steps += 1u;
 
             if (g_drv.bar0 != NULL) {
