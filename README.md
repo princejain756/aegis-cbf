@@ -1,19 +1,23 @@
-# AEGIS-CBF: Zero-Trust Systolic Safety Filter on QNX 8.0
+# AEGIS-CBF: Zero-Trust Surgical Motion Authority on QNX 8.0
 
-AEGIS-CBF separates an untrusted AI trajectory planner (`aegis_ai_t`) from surgical actuator hardware (`aegis_drv_t`) using QNX Neutrino RTOS 8.0 microkernel isolation, compiled security policies (`secpol`), and an independent 3D Control Barrier Function (CBF) safety arbiter (`aegis_arb_t`).
+AEGIS-CBF isolates an untrusted AI trajectory planner (`aegis_ai_t`) from surgical actuator hardware (`aegis_drv_t`) using QNX Neutrino RTOS 8.0 microkernel separation, compiled `secpol` policies, split capability resource managers, interrupt-driven PCI hardware control, and a Lipschitz Time-Varying Control Barrier Function (CBF) safety arbiter (`aegis_arb_t`).
 
 Research architecture and QEMU hardware reference only. Not a medical device and not cleared for clinical care. See [docs/limitations.md](docs/limitations.md).
+
+- **Live QNX 8.0 Demo Video (2:27)**: [https://youtu.be/T3Ai1_ZT7-I](https://youtu.be/T3Ai1_ZT7-I)
+- **Standalone QNX 8.0 Codelab (7 Interactive Modules)**: [https://aegis-codelab.prince.sh](https://aegis-codelab.prince.sh) ([codelab/CODELAB.md](codelab/CODELAB.md))
+- **Safety & Control Documentation**: [Hazard Analysis](docs/hazard-analysis.md) | [Control Model & Assumptions](docs/control-assumptions.md) | [Verified QNX 8.0 Evidence](docs/qnx-evidence.md)
 
 ![Live QNX 8.0 QEMU Console](mockups/live_qnx8_qemu_verified.png)
 
 ## Why Mixed-Criticality Separation Matters
 
-When an AI planner drives a surgical end-effector near pulsing vasculature, isolating kinematics inside the same OS process as the planner fails if the planner hangs, panics, or attempts direct register writes. AEGIS-CBF runs five confined QNX 8.0 processes so hardware authority, barrier projection, and fault containment never share an address space or capability token with AI inference:
+When an AI policy drives a surgical end-effector near pulsing vasculature, co-locating the safety filter inside the same OS address space as neural planning fails if the planner hangs, replays stale commands, or probes device nodes directly. AEGIS-CBF partitions five confined QNX 8.0 processes so hardware authority, barrier math, and fault recovery remain structurally isolated from AI planning:
 
-1. **Spatial Guard (`safety_arbiter`)**: Enforces a 3D Control Barrier Function around a pulsating synthetic carotid capsule (`base radius = 3.20 mm`, `pulse amplitude = 0.30 mm`, required stand-off `d_min = 2.00 mm`, thermal laser interlock `< 2.50 mm`). Every proposed velocity vector pointing inward toward the vessel wall is projected tangent to the safe manifold.
-2. **Temporal Lease & Authority Epochs**: Every granted motion epoch carries a strict `250 ms` lease (`AEGIS_MAX_LEASE_NS`) and monotonic frame sequence. Freezing or starving `ai_planner` expires the lease, drops simulated actuator power to `0 mW`, revokes the epoch, and holds motion until an explicit operator re-arm (`AUTHORITY_GRANT`).
-3. **Kernel-Enforced Capability Boundary (`secpol`)**: Compiled immutable QNX `secpol` policy (`--secpol=secure`, `policy id:9e69c503`) prevents `aegis_ai_t` from connecting to `/dev/aegis/stage_hw` (`procnto` rejects `ConnectAttach` with `EPERM`, `errno=1`, even at `uid=0`) and locks `aegis_drv_t` to the QEMU PCI `edu` physical aperture (`0xfea00000..0xfeafffff`).
-4. **Crash Recovery Without Silent Resume**: Killing `drv_pci_stage` with `SIGSEGV` triggers channel disconnect detection in `safety_arbiter`, immediately latching `0 mW` and revoking the active epoch. `supervisor_d` respawns `drv_pci_stage` after `800 ms`, recovering encoder steps from `/aegis_stage_shm` with `0` lost steps while keeping motion `INHIBITED` until manual operator re-arm.
+1. **Bifurcation + 28 mm Rigid-Shaft Time-Varying CBF (`safety_arbiter`)**: Evaluates exact 3D segment-to-segment distance across a two-capsule pulsing carotid bifurcation (`trunk R_0=3.20 mm`, `branch R_0=2.35 mm`, `1.15 Hz` cardiac cycle) and the entire `28.0 mm` rigid laser shaft. Inward proposals are projected tangent to the `2.00 mm` keep-out manifold (`h(x, t) = d(x, t) - 2.00 mm >= 0`) with analytical `-r_dot(t)`, ZOH systole headroom, normal-preserving tangential-only speed clamping, and strict `0.00 mm` breach accounting.
+2. **Real Planner-to-Arbiter Closed Loop (`ai_planner -> /dev/aegis/intent`)**: `ai_planner` executes a 2-layer MLP+APF policy at `30 Hz` across 4 selectable modes (`MLP Resection`, `Adversarial Shortcut`, `Tangential Saturation`, `Stale-Epoch Replay`). `safety_arbiter` validates each incoming `motion_frame_t` (`magic`, `version`, `/dev/urandom` `boot_session`, `authority_epoch`, monotonic `sequence`, `valid_until_ns`), filters its velocity and laser request through CBF, and dispatches bounded actuation under `15 ms` `TimerTimeout()`.
+3. **Kernel-Enforced Capability Separation (`secpol` + Split Resource Managers)**: Privileged operator commands live on `/dev/aegis/operator`, physically separated from `/dev/aegis/intent`. `procnto` and kernel-attested `ctp->info.type_id` checks return `EPERM (errno=1)` whenever `aegis_sup_t__aegis_ai_t` probes `/dev/aegis/stage_hw`, `/dev/aegis/operator`, or `DCMD_AEGIS_CMD`. Hardware abilities are restricted strictly to `aegis_drv_t` including the physical `mem_phys` BAR0 range (`0xfea00000..0xfeafffff`) for QEMU `-device edu`.
+4. **Disarmed Power-On & Crash Recovery Without Silent Resume**: Boots strictly `DISARMED` (`0 mW`) until deliberate `0.8s` operator consent. Killing `drv_pci_stage` with `SIGSEGV` triggers `_PULSE_CODE_COIDDEATH` immediate `0 mW` latch, epoch revocation, and `supervisor_d` respawn (`800 ms`) recovering double-buffered IEEE CRC32 state from `/dev/shmem/aegis_stage_shm` with `0` lost steps while keeping authority HELD until manual rearm.
 
 ![Dark-Room Fault Latch](mockups/live_flagship_02_dark_fault.png)
 
@@ -21,45 +25,36 @@ When an AI planner drives a surgical end-effector near pulsing vasculature, isol
 
 | Binary | Security Type | Role & Boundary |
 | :--- | :--- | :--- |
-| `supervisor_d` | `aegis_sup_t` | Spawns children via `posix_spawn` + `secpol_posix_spawnattr_settypeid`; respawns crashed children after `800 ms` without re-arming motion. |
-| `drv_pci_stage` | `aegis_sup_t__aegis_drv_t` | Owns QEMU PCI `edu` (`0x1234:0x11e8`) via `libpci` + `mmap_device_memory()`, attaches `/dev/aegis/stage_hw` via `secpol_resmgr_attach`, and checkpoints steps in `/aegis_stage_shm`. |
-| `safety_arbiter` | `aegis_sup_t__aegis_arb_t` | Attaches `/dev/aegis/intent` on a `_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT` channel, runs 30 Hz `CLOCK_MONOTONIC` CBF checks, and enforces epoch leases. |
-| `ai_planner` | `aegis_sup_t__aegis_ai_t` | Unprivileged trajectory proposer (`DCMD_AEGIS_PROPOSE`); holds zero channel connect permission to `/dev/aegis/stage_hw` and zero hardware/network abilities. |
-| `telemetry_gw` | `aegis_sup_t__aegis_net_t` | Reads snapshots over `/dev/aegis/intent` and streams read-only NDJSON invariants (`"source":"qnx_8_0_qemu_target"`) over QNX `io-sock` TCP `:8080`. |
+| `supervisor_d` | `aegis_sup_t` | Mints random `/dev/urandom` `boot_session`; spawns children fail-closed via `secpol_posix_spawnattr_settypeid`; respawns crashed driver after `800 ms` without re-arming motion. |
+| `drv_pci_stage` | `aegis_sup_t__aegis_drv_t` | Attaches QEMU PCI `edu` (`0x1234:0x11e8`) via `libpci` + `CAPID_MSI` + `mmap_device_memory()`, services hardware IRQs via `InterruptAttachEvent(irq=259)` pulse handler, verifies caller `ctp->info.type_id` and frame epoch/seq, and commits double-buffered CRC32 SHM slots in `/aegis_stage_shm`. |
+| `safety_arbiter` | `aegis_sup_t__aegis_arb_t` | Owns `/dev/aegis/intent` (AI frames) and `/dev/aegis/operator` (`rearm`, `disarm`, `set_planner_mode`, faults) with `msg->i.nbytes` + `ctp->info` enforcement, `250 ms` leases, `15 ms` `TimerTimeout()` IPC, and bifurcation+shaft TV-CBF projection. |
+| `ai_planner` | `aegis_sup_t__aegis_ai_t` | Unprivileged `30 Hz` MLP+APF trajectory proposer (`DCMD_AEGIS_PROPOSE`); holds zero channel connect rights to `aegis_drv_t` or `/dev/aegis/operator` and zero hardware/network abilities. |
+| `telemetry_gw` | `aegis_sup_t__aegis_net_t` | Polls read-only state over `/dev/aegis/operator` and streams schema v2 NDJSON invariants (`"source":"qnx_8_0_qemu_target"`) over QNX `io-sock` TCP `:8080`. |
 
-## Verified QNX 8.0 QEMU Evidence
+## Quick Verification & Build
 
-All five verification gates passed on real `QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64` under `--secpol=secure`. Full verbatim logs live in [docs/qnx-evidence.md](docs/qnx-evidence.md).
-
-- **Gate 1 (Boot & Process Confinement)**: Immutable `policy id:9e69c503`, 5 distinct confined PIDs, `/dev/aegis/{intent,stage_hw}` and `/dev/shmem/aegis_stage_shm` verified.
-- **Gate 2 (PCI MMIO Hardware)**: QEMU `1234/11e8` attached at `0xfea00000`; BAR0 reads `ID=0x010000ED`, liveness invert writes `0xA55AF00F` and reads `0x5AA50FF0`, with IRQ raise/ack (`IRQ=1..136`).
-- **Gate 3 (`secpol` Exploit Probe)**: `on -T aegis_ai_t /system/bin/ai_planner --probe-once` and live `run_secpol_exploit` both blocked by `procnto` with `EPERM (errno=1, Operation not permitted)`.
-- **Gate 4 (`SIGSEGV` Fault Isolation)**: `kill -11 487440` -> `MOTION_INHIBITED` (`0 mW`) -> respawn `pid=880656` -> `/aegis_stage_shm` recovered `1318` steps (`0` lost steps), `68` stale epoch proposals rejected -> manual `gate4-rearm` restored `MOTION_LIMITED` with `0` boundary breaches.
-- **Gate 5 (Operator Console)**: Live WebSocket bridge (`console/gateway/server.mjs`) and React workstation (`console/web`) verified streaming `"source":"qnx_8_0_qemu_target"`.
-
-## Build & Run
-
-### 1. Host Safety Invariants & Web Console
+### 1. Automated Host Gates (C11 50k Invariants + Daemon Roundtrip + Web Truth-Contract Tests)
 ```bash
-# Run 10,000 adversarial trajectory CBF checks + epoch fencing tests
-make host-test
-
-# Optional: run the host C11 reference daemon on TCP :8080
-make host-daemon
-./build/host/aegis_target_host 8080
-
-# Start WebSocket bridge (:8081) and web UI (:5173 or preview :4173)
-cd console/gateway && npm install && npm start
-cd ../web && npm install && npm run build && npm run preview -- --host 127.0.0.1 --port 4173
+./scripts/verify-gates.sh --mode host
 ```
 
-### 2. Native QNX 8.0 (`x86_64`) & QEMU Target
-Requires QNX SDP 8.0 sourced in your build environment (`source ~/qnx800/qnxsdp-env.sh`):
+Run the interactive web console locally against the host C11 reference daemon:
 ```bash
-make secpol
-make qnx
+make host-daemon && ./build/host/aegis_target_host &
+(cd console/gateway && npm install && npm start) &
+cd console/web && npm install && npm run build && npm run preview -- --host 127.0.0.1 --port 4173
 ```
-Outputs `build/qnx/{aegis.secpol.bin,drv_pci_stage,safety_arbiter,ai_planner,supervisor_d,telemetry_gw}` built with `qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror`. Install those 5 binaries into `/system/bin/` inside a `mkqnximage --type=qemu --arch=x86_64 --secpol=secure` image booted with `-device edu` and launch `on -T aegis_sup_t /system/bin/supervisor_d`.
+
+### 2. Cross-Compile & Verify on QNX 8.0 (`x86_64`) QEMU Target
+Requires QNX SDP 8.0 sourced in your shell (`source ~/qnx800/qnxsdp-env.sh`):
+```bash
+./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
+```
+Boot the QEMU target (`scripts/run-qemu.sh`) and execute all 5 live QNX 8.0 verification gates:
+```bash
+AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
+./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
+```
 
 ## Compliance & License
 

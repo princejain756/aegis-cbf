@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE="host"
+SERIAL_PORT=22223
+TELEMETRY_PORT=28080
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/verify-gates.sh [--mode host|qnx] [--serial-port 22223] [--telemetry-port 28080]
+
+Runs AEGIS-CBF functional safety verification gates.
+
+Modes:
+  host   Runs C11 50k invariant tests, host reference daemon roundtrip, and console/web tests
+  qnx    Connects to a booted QNX 8.0 QEMU VM (serial + NDJSON telemetry) and verifies Gates 1 to 5
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode)
+      MODE="${2:-}"
+      shift 2
+      ;;
+    --serial-port)
+      SERIAL_PORT="${2:-}"
+      shift 2
+      ;;
+    --telemetry-port)
+      TELEMETRY_PORT="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+cd "$ROOT_DIR"
+
+if [[ "$MODE" == "host" ]]; then
+  echo "[verify-gates] (1/3) Running C11 safety invariant tests..."
+  make host-test
+
+  echo "[verify-gates] (2/3) Verifying host reference daemon TCP schema and state transitions..."
+  make host-daemon
+  python3 - <<'PY'
+import json
+import socket
+import subprocess
+import time
+
+proc = subprocess.Popen(
+    ["./build/host/aegis_target_host"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+try:
+    sock = None
+    for _ in range(30):
+        try:
+            sock = socket.create_connection(("127.0.0.1", 8080), timeout=2.0)
+            break
+        except OSError:
+            time.sleep(0.1)
+    assert sock is not None, "Could not connect to aegis_target_host on 127.0.0.1:8080"
+    stream = sock.makefile("r")
+    d0 = json.loads(stream.readline())
+    assert d0["schema"] == 2, f"Expected schema=2, got {d0.get('schema')}"
+    assert d0["source"] == "host_c11_reference", f"Unexpected source {d0.get('source')}"
+    assert d0["authority_epoch"] == 0, f"Expected DISARMED boot epoch 0, got {d0.get('authority_epoch')}"
+    assert d0["motion_mode"] == "MOTION_INHIBITED", f"Expected boot MOTION_INHIBITED, got {d0.get('motion_mode')}"
+    assert d0["applied_laser_mw"] == 0, f"Expected boot 0 mW, got {d0.get('applied_laser_mw')}"
+
+    sock.sendall(b'{"cmd":"rearm","request_id":"verify-rearm"}\n')
+    time.sleep(0.2)
+    sock.sendall(b'{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}\n')
+
+    armed_ok = False
+    adv_ok = False
+    latest = d0
+    for _ in range(35):
+        latest = json.loads(stream.readline())
+        if latest["authority_epoch"] >= 1 and latest["motion_mode"] != "MOTION_INHIBITED":
+            armed_ok = True
+        if latest["planner_mode"] == 1 and "Adversarial" in latest["planner_mode_label"]:
+            adv_ok = True
+        if armed_ok and adv_ok:
+            break
+    assert armed_ok and adv_ok, f"arm={armed_ok} adv={adv_ok}"
+    assert latest["boundary_breaches_count"] == 0, "Zero breaches invariant failed"
+
+    sock.sendall(b'{"cmd":"disarm"}\n')
+    disarmed_ok = False
+    for _ in range(15):
+        latest = json.loads(stream.readline())
+        if latest["motion_mode"] == "MOTION_INHIBITED" and latest["applied_laser_mw"] == 0:
+            disarmed_ok = True
+            break
+    assert disarmed_ok, "Disarm command did not inhibit motion"
+    print(f"[PASS] host_daemon: schema={d0['schema']} boot_epoch=0->1 mode={latest['planner_mode']} breaches=0")
+    sock.close()
+finally:
+    proc.terminate()
+    proc.wait()
+PY
+
+  echo "[verify-gates] (3/3) Verifying frontend TypeScript build and truthContract tests..."
+  (
+    cd "$ROOT_DIR/console/web"
+    npx tsc --noEmit
+    npm run build
+    node --experimental-strip-types --test tests/truthContract.test.mjs
+  )
+  echo "[verify-gates] ALL HOST GATES PASSED."
+  exit 0
+fi
+
+if [[ "$MODE" == "qnx" ]]; then
+  echo "[verify-gates] Running live QNX 8.0 QEMU Gates 1 to 5 (serial :$SERIAL_PORT, telemetry :$TELEMETRY_PORT)..."
+  python3 - "$SERIAL_PORT" "$TELEMETRY_PORT" <<'PY'
+import json
+import re
+import socket
+import sys
+import time
+
+serial_port = int(sys.argv[1])
+telem_port = int(sys.argv[2])
+
+ser = socket.create_connection(("127.0.0.1", serial_port), timeout=3.0)
+
+def drain_serial(wait_s=0.35):
+    ser.settimeout(wait_s)
+    buf = b""
+    end = time.time() + wait_s
+    while time.time() < end:
+        try:
+            chunk = ser.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        except socket.timeout:
+            break
+    return buf.decode("utf-8", errors="replace")
+
+def run_cmd(cmd, wait_s=1.2):
+    ser.sendall(cmd.encode("utf-8") + b"\n")
+    return drain_serial(wait_s)
+
+# Prompt check and clean supervisor boot
+run_cmd("", 0.5)
+uname_out = run_cmd("uname -a", 0.8)
+assert "QNX" in uname_out and "8.0" in uname_out, f"Not QNX 8.0 target: {uname_out}"
+
+run_cmd("slay -f supervisor_d telemetry_gw ai_planner safety_arbiter drv_pci_stage 2>/dev/null; rm -f /dev/shmem/aegis_stage_shm", 1.2)
+run_cmd("on -T aegis_sup_t /system/bin/supervisor_d >/tmp/aegis_verify.log 2>&1 &", 2.8)
+log_out = run_cmd("cat /tmp/aegis_verify.log", 1.2)
+pid_out = run_cmd("pidin -F '%a %b %N' | grep -E 'supervisor_d|drv_pci_stage|safety_arbiter|ai_planner|telemetry_gw'", 1.0)
+for proc_name in ["supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner", "telemetry_gw"]:
+    assert proc_name in pid_out, f"Missing QNX process {proc_name}:\n{pid_out}"
+
+assert "ID=0x010000ED" in log_out and "Liveness=0x5AA50FF0" in log_out, f"BAR0 probe missing:\n{log_out}"
+assert "InterruptAttachEvent(" in log_out, f"InterruptAttachEvent missing:\n{log_out}"
+print("[PASS] Gate 1 & Gate 2: QNX 8.0 processes, PCI BAR0, InterruptAttachEvent verified")
+
+probe1 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once; echo EXIT1=$?", 1.2)
+probe2 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-operator; echo EXIT2=$?", 1.2)
+assert "DENIED errno=1" in probe1 and "EXIT1=0" in probe1, f"Gate 3 stage_hw failed:\n{probe1}"
+assert "open(/dev/aegis/operator)->errno=1" in probe2 and "DCMD_AEGIS_CMD(/dev/aegis/intent)->rc=1" in probe2, f"Gate 3 operator probe failed:\n{probe2}"
+print("[PASS] Gate 3: Negative secpol EPERM matrix verified")
+
+sock = socket.create_connection(("127.0.0.1", telem_port), timeout=4.0)
+stream = sock.makefile("r")
+boot_snap = json.loads(stream.readline())
+assert boot_snap["source"] == "qnx_8_0_qemu_target", f"Unexpected source {boot_snap.get('source')}"
+assert boot_snap["motion_mode"] == "MOTION_INHIBITED", "Expected DISARMED boot"
+assert boot_snap["applied_laser_mw"] == 0, "Expected 0 mW boot"
+drv_pid_initial = boot_snap["driver_pid"]
+
+sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-1"}\n')
+time.sleep(0.3)
+sock.sendall(b'{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}\n')
+adv_snap = None
+for _ in range(35):
+    snap = json.loads(stream.readline())
+    if snap["planner_mode"] == 1 and snap["authority_epoch"] >= 1 and snap["cbf_projections_count"] > 0:
+        adv_snap = snap
+        break
+assert adv_snap is not None, "Gate 4 adversarial_shortcut telemetry never arrived"
+assert adv_snap["boundary_breaches_count"] == 0, f"Gate 4 breach={adv_snap['boundary_breaches_count']}"
+
+sock.sendall(b'{"cmd":"set_planner_mode","mode":"stale_epoch_replay"}\n')
+stale_ok = False
+for _ in range(25):
+    snap = json.loads(stream.readline())
+    if snap["stale_epochs_rejected"] > 0:
+        stale_ok = True
+        break
+assert stale_ok, "Gate 4 stale_epoch_replay not rejected"
+sock.sendall(b'{"cmd":"set_planner_mode","mode":"mlp_resection"}\n')
+print(f"[PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (breaches=0)")
+
+# Gate 5: SIGSEGV drv_pci_stage
+run_cmd(f"kill -11 {drv_pid_initial}", 1.5)
+respawn_ok = False
+held_snap = None
+for _ in range(40):
+    snap = json.loads(stream.readline())
+    if snap["driver_online"] and snap["driver_pid"] != drv_pid_initial:
+        held_snap = snap
+        respawn_ok = True
+        break
+assert respawn_ok and held_snap is not None, "Gate 5 driver respawn not observed"
+assert held_snap["motion_mode"] == "MOTION_INHIBITED", "Gate 5 failed: respawn silent-resumed motion"
+assert held_snap["lost_encoder_steps"] == 0 and held_snap["ckpt_crc_valid"], "Gate 5 checkpoint integrity failed"
+
+sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-2"}\n')
+rearm_ok = False
+for _ in range(25):
+    snap = json.loads(stream.readline())
+    if snap["receipt"].get("request_id") == "verify-qnx-2" and snap["motion_mode"] != "MOTION_INHIBITED":
+        rearm_ok = True
+        assert snap["boundary_breaches_count"] == 0
+        break
+assert rearm_ok, "Gate 5 explicit operator rearm did not restore authority"
+print(f"[PASS] Gate 5: SIGSEGV pid {drv_pid_initial} -> {held_snap['driver_pid']}, 0 lost steps, CRC valid, held until rearm")
+
+sock.close()
+ser.close()
+print("[verify-gates] ALL LIVE QNX 8.0 GATES PASSED.")
+PY
+  exit 0
+fi
+
+echo "Error: invalid --mode '$MODE' (expected 'host' or 'qnx')." >&2
+exit 2

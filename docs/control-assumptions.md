@@ -1,0 +1,94 @@
+# Mathematical Control Model and Safety Assumptions (AEGIS-CBF)
+
+Every kinematic constant, geometric definition, and discrete-time CBF inequality below matches `include/aegis_protocol.h`, `include/cbf_math.h`, and `src/common/cbf_math.c`.
+
+## 1. Anatomy and Probe Geometry Model
+
+### Carotid Bifurcation (`aegis_bifurcation_t`)
+
+Two pulsing 3D capsules represent the common carotid trunk and the upper external carotid branch:
+
+- **Common trunk capsule**:
+  - Segment endpoints: `A_trunk = (-18.0, 0.0, 0.0) mm`, `B_trunk = (18.0, 0.0, 0.0) mm`
+  - Mean radius `R_0,trunk = 3.20 mm`, pulsatile amplitude `A_trunk = 0.30 mm` (`R_max,trunk = 3.50 mm`)
+- **External carotid branch capsule**:
+  - Segment endpoints: `A_branch = (-0.5, 0.0, 0.0) mm`, `B_branch = (16.5, 3.0, 0.0) mm`
+  - Mean radius `R_0,branch = 2.35 mm`, pulsatile amplitude `A_branch = 0.22 mm` (`R_max,branch = 2.57 mm`)
+- **Pulsatile radius and analytical rate**:
+  - `R_i(phi) = R_0,i + 0.5 * A_i * (1 + sin(2 * pi * phi))`
+  - `r_dot_i(phi) = A_i * pi * f * cos(2 * pi * phi)`, with `f = 1.15 Hz` (`phi = wrap(f * t)`).
+
+### Rigid 28 mm Laser Probe Shaft (`aegis_probe_shaft_end`)
+
+Rather than treating the surgical effector as an idealized 0D point, `aegis_bifurcation_probe_sdf()` models the probe as a rigid `28.0 mm` 3D line segment from `x_tip` to `x_end`:
+
+```text
+u_axis = (0.621303, 0.761598, 0.180378)   (unit direction from tip toward wrist)
+x_end  = x_tip + 28.0 * u_axis
+```
+
+Exact 3D segment-to-segment distance (`seg_seg_closest`) evaluates clearance between `[x_tip, x_end]` and each capsule centerline `[A_i, B_i]`, yielding:
+
+- `d_i(x, t) = ||p*_probe,i - q*_vessel,i||_2 - R_i(phi)`
+- `d(x, t) = min(d_trunk, d_branch)` (`active_branch` = `0` for trunk, `1` for branch)
+- Independent diagnostics `tip_clearance_mm` (pure tip distance) and `shaft_clearance_mm` (full `28.0 mm` segment distance).
+
+## 2. Smooth Lipschitz Time-Varying CBF
+
+### Safe Set Definition
+
+- Required keep-out shell: `d_min = 2.00 mm` (`AEGIS_MIN_SAFETY_MARGIN_MM`).
+- Thermal laser interlock threshold: `2.50 mm` (`AEGIS_LASER_INTERLOCK_MM`), forcing `applied_laser_mw = 0` whenever `d(x, t) < 2.50 mm` or motion is inhibited.
+- Signed barrier value: `h(x, t) = d(x, t) - d_min`.
+- Safe initial condition: boot park position `(-9.5, 8.2, 1.2) mm` guarantees `d(x_0, 0) > 4.5 mm` and `h(x_0, 0) >= +2.0 mm` even at peak systole.
+
+### Time-Varying ZOH Headroom and Lie Derivative Filter
+
+Because controller ticks run at `30 Hz` (`dt = 1/30 s`) over a moving systolic vessel wall and bifurcated geometry, `aegis_cbf_project_bifurcation()` forms a smooth control barrier margin:
+
+```text
+pulse_headroom = max(0, R_max - R(phi))
+zoh_margin     = max_r_dot * dt + 0.020
+h_ctrl         = h(x, t) - pulse_headroom - zoh_margin
+```
+
+With Lipschitz constant `alpha = 4.5 s^-1` (smooth, zero discontinuous gain switch in `src/safety_arbiter/main.c`), the Time-Varying CBF condition is:
+
+```text
+psi(x, t, u_ai) = grad(h) . u_ai - r_dot(t) + alpha * h_ctrl >= 0
+```
+
+When `psi < 0`, the closed-form QP minimum-norm projection projects only the inward wall component tangent to the safe manifold:
+
+```text
+u_safe = u_ai - psi * grad(h)
+```
+
+When `psi >= 0`, `u_safe = u_ai` (`cbf_active = false`).
+
+## 3. Normal-Preserving Saturation and Fail-Closed Infeasibility
+
+Under `|u| <= v_max` (`v_max = 25.00 mm/s`, `AEGIS_MAX_TIP_SPEED_MM_S`), uniformly scaling `u_safe` by `v_max / ||u_safe||` would shrink the outward normal escape component `u_perp` whenever tangential speed is high. `cbf_math.c` avoids that flaw:
+
+1. Decompose `u_safe` into wall-normal `u_perp = grad(h) . u_safe` and tangential `u_tan = u_safe - u_perp * grad(h)`.
+2. Verify feasibility: if `|u_perp| > v_max` or `(psi < 0 && r_dot - alpha * h_ctrl > v_max)`, enter fail-closed hold (`infeasible_hold = true`, `u_safe = 0`, `applied_laser_mw = 0`).
+3. Otherwise preserve `u_perp` verbatim and clamp only `u_tan` to `sqrt(v_max^2 - u_perp^2)`.
+
+Non-finite inputs (`NaN`/`Inf`), non-positive step times (`dt <= 0` or `dt > 0.25 s`), or centerline overlap singularities (`d <= -base_radius`) fail closed immediately with `u_safe = 0`, `infeasible_hold = true`, and `applied_laser_mw = 0`.
+
+## 4. Plant Modeling Assumptions and Breach Accounting
+
+- **Strict `0.00 mm` Breach Threshold**: Both `safety_arbiter` and `tests/unit/test_invariants.c` increment `boundary_breaches_count` whenever `h(x, t) < 0.0` (`d(x, t) < 2.00 mm`), with zero hidden tolerance offsets and across all states (including held/inhibited ticks during systole).
+- **Kinematic Plant Simplification**: Tip evolution follows 1st-order Euler integration `x_{k+1} = x_k + u_safe * dt`. Second-order motor torque/acceleration limits and viscoelastic tissue deflection are outside this software model.
+
+## 5. C11 Invariant Suite Evidence (`make host-test`)
+
+Verified under `-std=c11 -O2 -Wall -Wextra -Werror -pedantic`:
+
+```text
+[PASS] test_cbf_50k_bifurcation_and_shaft_strict: steps=50000 projections=46387 interlocks=46400 min_h=+0.1150mm breaches=0
+[PASS] test_held_state_full_cardiac_cycle: init_d=4.787mm min_hold_d=2.200mm (strict>=2.000mm)
+[PASS] test_cbf_fail_closed_invalid_inputs: NaN + singularity + negative radius all held at 0 mW
+[PASS] test_authority_fsm_strict: epoch=4 stale_rejected=3 expiries=1
+[PASS] test_double_buffered_crc_checkpoint: corrupted slot 1 fell back cleanly to valid slot 0 (gen=1 steps=42)
+```

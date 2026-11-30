@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AEGIS-CBF Codelab: Zero-Trust Surgical Safety on QNX Neutrino RTOS 8.0</title>
+  <meta name="description" content="Hands-on 7-module QNX 8.0 engineering codelab covering secpol process isolation, split resource managers, PCI MSI InterruptAttachEvent, CRC32 shared-memory checkpoints, and Lipschitz Time-Varying Control Barrier Functions." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-canvas: #F7F7F5;
+      --bg-surface: #FFFFFF;
+      --bg-subtle: #EFEFEC;
+      --text-ink: #111318;
+      --text-muted: #4B4E55;
+      --text-meta: #686B72;
+      --border-line: rgba(17, 19, 24, 0.10);
+      --border-strong: rgba(17, 19, 24, 0.18);
+      --accent-teal: #13675D;
+      --accent-teal-bg: rgba(19, 103, 93, 0.10);
+      --accent-amber: #8A5A00;
+      --accent-amber-bg: rgba(138, 90, 0, 0.10);
+      --accent-fault: #A72D26;
+      --accent-fault-bg: rgba(167, 45, 38, 0.10);
+      --code-bg: #11161F;
+      --code-text: #E6EDF3;
+    }
+    html.dark {
+      --bg-canvas: #0B0E14;
+      --bg-surface: #141923;
+      --bg-subtle: #1B2230;
+      --text-ink: #F3F5F7;
+      --text-muted: #AAB2BF;
+      --text-meta: #9EA8B6;
+      --border-line: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.20);
+      --accent-teal: #67C4B4;
+      --accent-teal-bg: rgba(103, 196, 180, 0.14);
+      --accent-amber: #E0AE58;
+      --accent-amber-bg: rgba(224, 174, 88, 0.14);
+      --accent-fault: #EE8A82;
+      --accent-fault-bg: rgba(238, 138, 130, 0.14);
+      --code-bg: #080B10;
+      --code-text: #E6EDF3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg-canvas);
+      color: var(--text-ink);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, pre, .mono {
+      font-family: "Geist Mono", ui-monospace, SFMono-Regular, monospace;
+    }
+    a { color: var(--accent-teal); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-line);
+      padding: 10px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--accent-teal-bg);
+      color: var(--accent-teal);
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 13px;
+    }
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text-ink);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover { opacity: 0.9; }
+    .layout {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 28px 24px 72px;
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      gap: 32px;
+      align-items: start;
+    }
+    @media (max-width: 920px) {
+      .layout { grid-template-columns: 1fr; padding: 18px 16px 48px; }
+      .sidebar { position: static !important; }
+    }
+    .sidebar {
+      position: sticky;
+      top: 72px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-line);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .progress-bar-wrap {
+      height: 6px;
+      background: var(--bg-subtle);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 8px 0 14px;
+    }
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent-teal);
+      transition: width 0.2s ease;
+    }
+    .toc-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .toc-item a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+    .toc-item a:hover, .toc-item a.active {
+      background: var(--bg-subtle);
+      color: var(--text-ink);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .toc-check {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent-teal);
+    }
+    .content {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      min-width: 0;
+    }
+    .hero, .module-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-line);
+      border-radius: 10px;
+      padding: 24px 28px;
+    }
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 28px;
+      line-height: 1.2;
+      letter-spacing: -0.03em;
+    }
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--text-meta);
+      margin-bottom: 14px;
+    }
+    .notice {
+      border-left: 3px solid var(--accent-amber);
+      background: var(--accent-amber-bg);
+      padding: 10px 14px;
+      border-radius: 0 6px 6px 0;
+      font-size: 13px;
+      margin: 14px 0 0;
+    }
+    .callout-teal {
+      border-left: 3px solid var(--accent-teal);
+      background: var(--accent-teal-bg);
+      padding: 11px 14px;
+      border-radius: 0 6px 6px 0;
+      font-size: 13px;
+      margin: 14px 0;
+    }
+    .callout-fault {
+      border-left: 3px solid var(--accent-fault);
+      background: var(--accent-fault-bg);
+      padding: 11px 14px;
+      border-radius: 0 6px 6px 0;
+      font-size: 13px;
+      margin: 14px 0;
+    }
+    .module-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border-line);
+      padding-bottom: 12px;
+      margin-bottom: 16px;
+    }
+    .module-header h2 {
+      margin: 0;
+      font-size: 20px;
+      letter-spacing: -0.02em;
+    }
+    .module-time {
+      font-size: 12px;
+      color: var(--text-meta);
+    }
+    .code-wrap {
+      position: relative;
+      margin: 12px 0;
+    }
+    pre {
+      margin: 0;
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 14px 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: rgba(255, 255, 255, 0.12);
+      color: #F3F5F7;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 5px;
+      padding: 3px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.22); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin: 12px 0;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border-line);
+      vertical-align: top;
+    }
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-meta);
+    }
+    .badge-ok { color: var(--accent-teal); font-weight: 600; }
+    .badge-deny { color: var(--accent-fault); font-weight: 600; }
+    details {
+      border: 1px solid var(--border-line);
+      border-radius: 7px;
+      padding: 8px 12px;
+      margin-top: 12px;
+      background: var(--bg-canvas);
+    }
+    summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .check-row {
+      margin-top: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-line);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    .check-row input { width: 16px; height: 16px; accent-color: var(--accent-teal); cursor: pointer; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>AEGIS-CBF Codelab</span>
+      <span class="pill">QNX 8.0 x86_64 · 7 Modules</span>
+    </div>
+    <div class="topbar-actions">
+      <a href="https://youtu.be/T3Ai1_ZT7-I" target="_blank" rel="noreferrer">Demo Video</a>
+      <a href="https://github.com/princejain756/aegis-cbf" target="_blank" rel="noreferrer">GitHub Repo</a>
+      <a href="https://github.com/princejain756/aegis-cbf/blob/main/docs/qnx-evidence.md" target="_blank" rel="noreferrer">QNX Evidence</a>
+      <button id="themeBtn" class="btn" type="button">Dark room</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Codelab modules">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+        <strong>Lab Progress</strong>
+        <span id="progressLabel" class="mono">0 / 7 done</span>
+      </div>
+      <div class="progress-bar-wrap"><div id="progressFill" class="progress-bar-fill"></div></div>
+      <ul class="toc-list">
+        <li class="toc-item"><a href="#m1"><span>1. Fail-Closed Supervisor</span><span class="toc-check" data-toc="m1"></span></a></li>
+        <li class="toc-item"><a href="#m2"><span>2. secpol &amp; Derived Types</span><span class="toc-check" data-toc="m2"></span></a></li>
+        <li class="toc-item"><a href="#m3"><span>3. PCI MMIO &amp; IRQ Pulses</span><span class="toc-check" data-toc="m3"></span></a></li>
+        <li class="toc-item"><a href="#m4"><span>4. CRC32 SHM Recovery</span><span class="toc-check" data-toc="m4"></span></a></li>
+        <li class="toc-item"><a href="#m5"><span>5. TimerTimeout &amp; Epochs</span><span class="toc-check" data-toc="m5"></span></a></li>
+        <li class="toc-item"><a href="#m6"><span>6. Time-Varying 3D CBF</span><span class="toc-check" data-toc="m6"></span></a></li>
+        <li class="toc-item"><a href="#m7"><span>7. Verify Gates 1 to 5</span><span class="toc-check" data-toc="m7"></span></a></li>
+      </ul>
+      <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-line);font-size:11.5px;color:var(--text-meta);">
+        QNX Global Hackathon 2026 standalone Codelab. Non-clinical research reference only.
+      </div>
+    </aside>
+
+    <main class="content">
+      <section class="hero">
+        <h1>Zero-Trust Mixed-Criticality Robotics on QNX Neutrino RTOS 8.0</h1>
+        <div class="meta-row">
+          <span>Target: QNX SDP 8.0 (`qcc -Vgcc_ntox86_64`)</span>
+          <span>Estimated Time: 45 min</span>
+          <span>Scope: Microkernel Isolation + Runtime Assurance</span>
+        </div>
+        <p style="margin:0;color:var(--text-muted);font-size:14.5px;">
+          Learn how to decouple an untrusted neural/MLP trajectory planner from physical hardware actuators so no planner panic, replay attack, freeze, or PCI driver segfault can bypass your safety invariant. Every snippet and verification log in this tutorial comes directly from running QNX 8.0 QEMU (`-device edu`) targets.
+        </p>
+        <div class="notice">
+          <strong>EULA Section 4.6(i) Compliance:</strong> In accordance with QNX license terms, this codelab evaluates functional safety invariants and microkernel capability boundaries only, with zero OS or middleware timing comparisons. Simulated surgical anatomy only; not a medical device.
+        </div>
+      </section>
+
+      <section id="m1" class="module-card">
+        <div class="module-header">
+          <h2>Module 1: Fail-Closed Supervisor &amp; Random Boot Sessions</h2>
+          <span class="module-time">~6 min · src/supervisor_d/main.c</span>
+        </div>
+        <p>Many reference demos fail open: if setting a security policy type fails, they print a warning and spawn the child anyway under parent privileges, or use a fixed session constant like <code>0x0041</code>. Instead, fail closed and mint an unpredictable session token from <code>/dev/urandom</code>.</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code>static uint64_t mint_boot_session(void) {
+    uint64_t s = 0u;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, &amp;s, sizeof(s));
+        close(fd);
+        if (n == (ssize_t)sizeof(s) &amp;&amp; s != 0u) {
+            return (s &amp; 0x0000FFFFFFFFFFFFULL) | 0x0001000000000000ULL;
+        }
+    }
+    uint64_t t = (uint64_t)monotonic_ns();
+    s = (t ^ ((uint64_t)getpid() * 0x9E3779B97F4A7C15ULL)) &amp; 0x0000FFFFFFFFFFFFULL;
+    return s | 0x0001000000000000ULL;
+}
+
+int sec_rc = secpol_posix_spawnattr_settypeid(NULL, &amp;attr, c-&gt;secpol_type, 0);
+if (sec_rc != 0) {
+    fprintf(stderr, "[supervisor_d FATAL] settypeid(%s) failed: rc=%d; failing closed\n",
+            c-&gt;secpol_type, sec_rc);
+    posix_spawnattr_destroy(&amp;attr);
+    return -1;
+}</code></pre>
+        </div>
+        <div class="callout-teal">
+          <strong>Design Rule:</strong> When <code>supervisor_d</code> waits for child resource managers to publish device paths like <code>/dev/aegis/intent</code>, check <code>stat(path, &amp;st) == 0 || errno == EPERM || errno == EACCES</code>. Returning <code>EPERM</code> on a restricted node proves it exists while kernel policy blocks unauthorized access.
+        </div>
+        <label class="check-row"><input type="checkbox" data-mod="m1" /> Completed Module 1 verification</label>
+      </section>
+
+      <section id="m2" class="module-card">
+        <div class="module-header">
+          <h2>Module 2: Enforcing QNX secpol &amp; Derived-Type Checks</h2>
+          <span class="module-time">~8 min · qnx/policy/aegis.secpol</span>
+        </div>
+        <p>Split untrusted AI submissions onto <code>/dev/aegis/intent</code> and operator commands onto <code>/dev/aegis/operator</code>. Restrict PCI BAR0 physical memory to the exact EDU physical range (<code>0xfea00000..0xfeafffff</code> = <code>4271898624-4272947199</code>):</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code>allow_attach aegis_arb_t /dev/aegis/intent;
+allow_attach aegis_arb_t /dev/aegis/operator;
+allow_attach aegis_drv_t /dev/aegis/stage_hw;
+
+allow aegis_ai_t  aegis_arb_t:channel connect;
+allow aegis_arb_t aegis_drv_t:channel connect;
+allow aegis_net_t aegis_arb_t:channel connect;
+
+allow aegis_drv_t self:ability {
+    nonroot pathspace io interrupt
+    mem_phys:4271898624-4272947199
+    prot_exec map_fixed public_channel
+};</code></pre>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Caller Type</th><th>/dev/aegis/stage_hw</th><th>/dev/aegis/operator</th><th>DCMD_AEGIS_CMD (/intent)</th><th>/dev/aegis/intent (PROPOSE)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td class="mono">aegis_sup_t__aegis_arb_t</td><td class="badge-ok">Allowed (rw)</td><td class="badge-ok">Allowed</td><td class="badge-deny">Denied (internal)</td><td class="badge-ok">Allowed</td></tr>
+            <tr><td class="mono">aegis_sup_t__aegis_ai_t</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-ok">Allowed (validated)</td></tr>
+            <tr><td class="mono">aegis_sup_t__aegis_net_t</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-ok">Allowed (ro)</td><td class="badge-deny">Denied</td><td class="badge-deny">Omitted</td></tr>
+          </tbody>
+        </table>
+        <div class="callout-fault">
+          <strong>Verified Pitfall Solved (QNX 8.0 Derived Types):</strong> Inside confined processes, <code>secpol_get_type_id(NULL, "aegis_arb_t")</code> returns <code>SECPOL_INVALID_TYPE (0xFFFFFFFFu)</code> because stripped parent names are not visible locally, whereas <code>"aegis_sup_t__aegis_arb_t"</code> resolves cleanly (<code>0x4</code>). Open the policy explicitly with <code>secpol_open(NULL, 0)</code> and check kernel-attested <code>ctp-&gt;info.type_id</code> directly in <code>io_open</code> and <code>io_devctl</code>, plus validate <code>msg-&gt;i.nbytes</code> before casting <code>_DEVCTL_DATA(msg-&gt;i)</code>.
+        </div>
+        <label class="check-row"><input type="checkbox" data-mod="m2" /> Completed Module 2 verification</label>
+      </section>
+
+      <section id="m3" class="module-card">
+        <div class="module-header">
+          <h2>Module 3: PCI MMIO, MSI &amp; InterruptAttachEvent</h2>
+          <span class="module-time">~7 min · src/drv_pci_stage/main.c</span>
+        </div>
+        <p>User-space QNX drivers discover hardware with <code>libpci</code>, enable MSI (<code>CAPID_MSI</code>), map physical BAR0 registers with <code>mmap_device_memory()</code>, and handle interrupts cleanly on a dedicated pulse thread:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code>g_drv.irq_pulse_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, on_edu_irq_pulse, NULL);
+g_drv.self_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
+
+struct sigevent sev;
+SIGEV_PULSE_INIT(&amp;sev, g_drv.self_coid, SIGEV_PULSE_PRIO_INHERIT, g_drv.irq_pulse_code, 0);
+g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &amp;sev, _NTO_INTR_FLAGS_TRK_MSK);</code></pre>
+        </div>
+        <details>
+          <summary>Expected QNX 8.0 QEMU Output (slog2info + pidin)</summary>
+<pre><code>[drv_pci_stage pid=770064] PCI CAPID_MSI enable -&gt; err=0
+[drv_pci_stage pid=770064] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+[drv_pci_stage pid=770064] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised</code></pre>
+        </details>
+        <label class="check-row"><input type="checkbox" data-mod="m3" /> Completed Module 3 verification</label>
+      </section>
+
+      <section id="m4" class="module-card">
+        <div class="module-header">
+          <h2>Module 4: Double-Buffered CRC32 SHM Recovery</h2>
+          <span class="module-time">~6 min · src/common/authority_fsm.c</span>
+        </div>
+        <p>When a driver crashes (<code>kill -11</code>), <code>safety_arbiter</code> receives <code>_PULSE_CODE_COIDDEATH</code> via <code>_NTO_CHF_COID_DISCONNECT</code>, revokes the active epoch, and cuts power to <code>0 mW</code>. To survive torn writes across crashes in <code>/dev/shmem/aegis_stage_shm</code>, alternate commits across two slots guarded by IEEE CRC32:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code>void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t next_slot_idx, const aegis_ckpt_slot_t *data) {
+    uint32_t s = next_slot_idx &amp; 1u;
+    aegis_ckpt_slot_t tmp = *data;
+    tmp.crc32 = 0u;
+    tmp.crc32 = aegis_crc32(&amp;tmp, offsetof(aegis_ckpt_slot_t, crc32));
+    ckpt-&gt;slots[s] = tmp;
+    atomic_thread_fence(memory_order_release);
+}</code></pre>
+        </div>
+        <details>
+          <summary>Expected QNX 8.0 Output on SIGSEGV Respawn</summary>
+<pre><code>[safety_arbiter pid=770067] SIGSEGV_FAULT (Inhibited): Fault on driver pid=770064 (_PULSE_CODE_COIDDEATH); 0 mW latch; epoch 2 revoked
+[drv_pci_stage pid=856080] Recovered CRC32 /aegis_stage_shm slot=0 gen=100 prev_pid=770064 new_pid=856080 steps=77 lost=0
+[safety_arbiter pid=770067] DRIVER_RESTORED (Verified): Respawn pid=770064 -&gt; 856080; CRC gen=100 steps=77 lost=0 (authority stays held)</code></pre>
+        </details>
+        <label class="check-row"><input type="checkbox" data-mod="m4" /> Completed Module 4 verification</label>
+      </section>
+
+      <section id="m5" class="module-card">
+        <div class="module-header">
+          <h2>Module 5: Bounded IPC Watchdogs &amp; Epoch Fencing</h2>
+          <span class="module-time">~5 min · src/safety_arbiter/main.c</span>
+        </div>
+        <p>Protect every synchronous hardware <code>devctl()</code> against deadlocked targets using QNX kernel timeouts, and verify epochs independently inside both <code>safety_arbiter</code> and <code>drv_pci_stage</code> so replayed frames cannot actuate:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code>uint64_t tmo_ns = 15000000ULL;
+TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &amp;tmo_ns, NULL);
+int rc = devctl(g_arb.drv_fd, DCMD_AEGIS_HW_ACTUATE, &amp;hw, sizeof(hw), NULL);
+if (rc != EOK || hw.reply.ok == 0) {
+    handle_driver_disconnect(now, rc == ETIMEDOUT ? "devctl_timeout" : "devctl_disconnect");
+    return;
+}</code></pre>
+        </div>
+        <label class="check-row"><input type="checkbox" data-mod="m5" /> Completed Module 5 verification</label>
+      </section>
+
+      <section id="m6" class="module-card">
+        <div class="module-header">
+          <h2>Module 6: Lipschitz Time-Varying 3D CBF Filter</h2>
+          <span class="module-time">~7 min · src/common/cbf_math.c</span>
+        </div>
+        <p>Model the full <code>28.0 mm</code> rigid laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Account for systolic wall velocity <code>-r_dot(t)</code> and zero-order-hold systole headroom, then clamp tangential speed only so normal escape velocity <code>u_perp</code> is preserved:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code>double pulse_headroom = (r_max &gt; r_now) ? (r_max - r_now) : 0.0;
+double max_r_dot = act_cap-&gt;pulse_amp_mm * (0.5 * TWO_PI * bif-&gt;cardiac_freq_hz);
+double zoh_margin = max_r_dot * dt_sec + 0.020;
+
+double h_ctrl = out.cbf_h_mm - pulse_headroom - zoh_margin;
+double grad_dot_u = grad.x * u_ai[0] + grad.y * u_ai[1] + grad.z * u_ai[2];
+double psi = grad_dot_u - r_dot + alpha * h_ctrl;
+if (psi &lt; 0.0) {
+    u_safe[0] = u_ai[0] - psi * grad.x;
+    u_safe[1] = u_ai[1] - psi * grad.y;
+    u_safe[2] = u_ai[2] - psi * grad.z;
+}</code></pre>
+        </div>
+        <div class="callout-teal">
+          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates <code>50,000</code> randomized adversarial trajectories against <code>0.00 mm</code> strict threshold (`h(x, t) &gt;= 0.0`): <code>steps=50000 projections=46387 interlocks=46400 min_h=+0.1150mm breaches=0</code>.
+        </div>
+        <label class="check-row"><input type="checkbox" data-mod="m6" /> Completed Module 6 verification</label>
+      </section>
+
+      <section id="m7" class="module-card">
+        <div class="module-header">
+          <h2>Module 7: Reproduce All 5 Verification Gates End-to-End</h2>
+          <span class="module-time">~6 min · scripts/verify-gates.sh</span>
+        </div>
+        <p>Run the automated verification scripts locally or against QNX 8.0 QEMU:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code># 1. Host C11 invariants + daemon schema v2 + UI truthContract tests
+./scripts/verify-gates.sh --mode host
+
+# 2. Cross-compile QNX 8.0 ELF binaries + secpol policy
+source ~/qnx800/qnxsdp-env.sh
+./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
+
+# 3. Boot QEMU and run live QNX Gates 1 to 5
+./scripts/run-qemu.sh --background
+./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080</code></pre>
+        </div>
+        <label class="check-row"><input type="checkbox" data-mod="m7" /> Verified all 5 live QNX gates cleanly</label>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("themeBtn");
+      const savedTheme = localStorage.getItem("aegis-codelab-theme");
+      if (savedTheme === "dark") {
+        root.classList.add("dark");
+        themeBtn.textContent = "Daylight";
+      }
+      themeBtn.addEventListener("click", () => {
+        const isDark = root.classList.toggle("dark");
+        themeBtn.textContent = isDark ? "Daylight" : "Dark room";
+        localStorage.setItem("aegis-codelab-theme", isDark ? "dark" : "light");
+      });
+
+      document.querySelectorAll(".copy-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const code = btn.nextElementSibling?.textContent || "";
+          navigator.clipboard?.writeText(code).then(() => {
+            btn.textContent = "Copied";
+            setTimeout(() => (btn.textContent = "Copy"), 1400);
+          });
+        });
+      });
+
+      const boxes = Array.from(document.querySelectorAll('input[type="checkbox"][data-mod]'));
+      const progressLabel = document.getElementById("progressLabel");
+      const progressFill = document.getElementById("progressFill");
+      function syncProgress() {
+        const state = {};
+        let done = 0;
+        boxes.forEach((b) => {
+          const id = b.getAttribute("data-mod");
+          state[id] = b.checked;
+          if (b.checked) done += 1;
+          const badge = document.querySelector(`[data-toc="${id}"]`);
+          if (badge) badge.textContent = b.checked ? "DONE" : "";
+        });
+        progressLabel.textContent = `${done} / ${boxes.length} done`;
+        progressFill.style.width = `${Math.round((done / boxes.length) * 100)}%`;
+        localStorage.setItem("aegis-codelab-progress", JSON.stringify(state));
+      }
+      try {
+        const saved = JSON.parse(localStorage.getItem("aegis-codelab-progress") || "{}");
+        boxes.forEach((b) => {
+          const id = b.getAttribute("data-mod");
+          if (saved[id]) b.checked = true;
+        });
+      } catch {}
+      boxes.forEach((b) => b.addEventListener("change", syncProgress));
+      syncProgress();
+    })();
+  </script>
+</body>
+</html>

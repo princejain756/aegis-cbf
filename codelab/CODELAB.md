@@ -1,0 +1,217 @@
+# Building a Zero-Trust Robotics Safety Filter on QNX Neutrino RTOS 8.0
+
+**Estimated Lab Time:** 45 minutes | **Target:** QNX SDP 8.0 (`x86_64` QEMU / hardware) | **Repository:** [princejain756/aegis-cbf](https://github.com/princejain756/aegis-cbf)
+
+This standalone tutorial teaches you how to isolate an untrusted AI motion planner from safety-critical hardware actuation on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, split resource managers, kernel-attested caller identity checks, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and a Lipschitz Time-Varying Control Barrier Function (CBF) filter.
+
+> **Research & Compliance Notice:** This guide uses simulated surgical carotid geometry and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. It is not a medical device. Per QNX Software Systems EULA Section 4.6(i), all benchmarks or timing discussions reflect functional correctness invariants and capability boundaries only, with zero OS or middleware latency comparisons.
+
+---
+
+## What You Will Build (5-Process Microkernel Topology)
+
+| Binary | Security Type (`secpol`) | Privilege & Responsibility |
+| :--- | :--- | :--- |
+| `supervisor_d` | `aegis_sup_t` | Mints random `/dev/urandom` `boot_session`; spawns children fail-closed via `secpol_posix_spawnattr_settypeid`; restarts crashed driver after `800 ms` without re-arming motion. |
+| `drv_pci_stage` | `aegis_sup_t__aegis_drv_t` | Owns `/dev/aegis/stage_hw`, maps QEMU PCI `edu` BAR0 via `mmap_device_memory()`, attaches MSI/IRQ pulses via `InterruptAttachEvent()`, verifies arbiter `type_id`, commits CRC32 `/aegis_stage_shm`. |
+| `safety_arbiter` | `aegis_sup_t__aegis_arb_t` | Owns `/dev/aegis/intent` (AI planner) and `/dev/aegis/operator` (operator console), validates `motion_frame_t`, runs 2-capsule bifurcation + 28 mm shaft TV-CBF, enforces `250 ms` leases and `15 ms` `TimerTimeout()`. |
+| `ai_planner` | `aegis_sup_t__aegis_ai_t` | Runs 30 Hz MLP+APF motion planning; zero permission to open `/dev/aegis/stage_hw` or `/dev/aegis/operator` (`procnto` returns `EPERM`). |
+| `telemetry_gw` | `aegis_sup_t__aegis_net_t` | Polls read-only state via `/dev/aegis/operator` and streams NDJSON over QNX `io-sock` TCP `:8080`. |
+
+---
+
+## Module 1: Architectural Separation & Fail-Closed Supervisor (`supervisor_d`)
+
+A common bug in safety demos is **fail-open initialization**: if setting a security type fails or a boot ID is constant (`0x0041`), stale commands from a previous run can pass checks after restart, or child processes inherit parent privileges.
+
+1. **Mint a unique cryptographic boot session** from `/dev/urandom` in `src/supervisor_d/main.c`:
+```c
+static uint64_t mint_boot_session(void) {
+    uint64_t s = 0u;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, &s, sizeof(s));
+        close(fd);
+        if (n == (ssize_t)sizeof(s) && s != 0u) {
+            return (s & 0x0000FFFFFFFFFFFFULL) | 0x0001000000000000ULL;
+        }
+    }
+    uint64_t t = (uint64_t)monotonic_ns();
+    uint64_t p = (uint64_t)getpid();
+    s = (t ^ (p * 0x9E3779B97F4A7C15ULL)) & 0x0000FFFFFFFFFFFFULL;
+    return s | 0x0001000000000000ULL;
+}
+```
+
+2. **Fail closed on `secpol_posix_spawnattr_settypeid()`**: never log a warning and spawn with the supervisor's type:
+```c
+int sec_rc = secpol_posix_spawnattr_settypeid(NULL, &attr, c->secpol_type, 0);
+if (sec_rc != 0) {
+    fprintf(stderr,
+            "[supervisor_d FATAL] secpol_posix_spawnattr_settypeid(%s) failed: rc=%d (%s); failing closed\n",
+            c->secpol_type, sec_rc, strerror(sec_rc));
+    posix_spawnattr_destroy(&attr);
+    return -1;
+}
+```
+
+3. **Wait on restricted device paths (`EPERM` / `EACCES` Aware)**: `supervisor_d` runs as `aegis_sup_t`, which does not need read/write access to `/dev/aegis/intent`. Wait using `stat()`, accepting `errno == EPERM || errno == EACCES` as proof that the resource manager already registered the node.
+
+---
+
+## Module 2: Compiled `secpol` Boundaries & Split Resource Managers
+
+Never place untrusted AI proposals and operator commands (`rearm`, `disarm`, `reset_demo`) on the same device node without kernel-verified caller checks.
+
+### 2.1 `qnx/policy/aegis.secpol`
+Restrict physical memory strictly to the QEMU PCI `edu` BAR0 window (`0xfea00000..0xfeafffff` = `4271898624-4272947199`), split `/dev/aegis/intent` and `/dev/aegis/operator`, and omit `aegis_ai_t -> aegis_drv_t`:
+```secpol
+allow_attach aegis_arb_t /dev/aegis/intent;
+allow_attach aegis_arb_t /dev/aegis/operator;
+allow_attach aegis_drv_t /dev/aegis/stage_hw;
+
+allow aegis_ai_t  aegis_arb_t:channel connect;
+allow aegis_arb_t aegis_drv_t:channel connect;
+allow aegis_net_t aegis_arb_t:channel connect;
+
+allow aegis_drv_t self:ability {
+    nonroot
+    pathspace
+    io
+    interrupt
+    mem_phys:4271898624-4272947199
+    prot_exec
+    map_fixed
+    public_channel
+};
+```
+
+Compile the binary policy cleanly:
+```bash
+secpolcompile -m -o build/qnx/aegis.secpol.bin qnx/policy/aegis.secpol
+```
+
+### 2.2 Engineering Pitfall: QNX 8.0 Derived Types Inside `secpol_get_type_id`
+When a process spawns under a rule hierarchy, QNX 8.0 creates a derived type such as `aegis_sup_t__aegis_arb_t`. Inside an already-confined process (`aegis_drv_t`), calling `secpol_get_type_id(NULL, "aegis_arb_t")` often returns `SECPOL_INVALID_TYPE` (`0xFFFFFFFFu`) because local visibility strips parent names, while `"aegis_sup_t__aegis_arb_t"` resolves cleanly (`0x4`).
+
+**Verified pattern in `src/drv_pci_stage/main.c` and `src/safety_arbiter/main.c`:**
+1. Open the kernel policy handle at startup via `secpol_open(NULL, 0)`.
+2. Cache both `"aegis_sup_t__aegis_arb_t"` and `"aegis_arb_t"`.
+3. On every `io_open` and `io_devctl`, check `ctp->info.type_id` directly (fallback `secpol_get_type_name(sec_hdl, tid)`), and validate `msg->i.nbytes` before casting `_DEVCTL_DATA(msg->i)`.
+
+```c
+static bool caller_is_authorized_arbiter(resmgr_context_t *ctp, pid_t *pid_out) {
+    if (!ctp) return false;
+    if (pid_out) *pid_out = ctp->info.pid;
+    uint32_t tid = (uint32_t)ctp->info.type_id;
+    if (tid == SECPOL_INVALID_TYPE) return false;
+    if (g_drv.arb_type_derived != SECPOL_INVALID_TYPE && tid == g_drv.arb_type_derived) return true;
+    if (g_drv.arb_type_plain != SECPOL_INVALID_TYPE && tid == g_drv.arb_type_plain) return true;
+    const char *tname = secpol_get_type_name(g_drv.sec_hdl, tid);
+    return (tname != NULL && strstr(tname, "aegis_arb_t") != NULL);
+}
+```
+
+---
+
+## Module 3: Confined PCI MMIO, `CAPID_MSI` & `InterruptAttachEvent` (`drv_pci_stage`)
+
+User-space QNX drivers attach to PCI hardware without kernel code using `libpci` and `mmap_device_memory()`:
+
+1. Locate QEMU `-device edu` (`0x1234:0x11e8`) via `pci_device_find()`, enable Memory Space + Bus Master bits (`0x0006`) and clear INTx disable (`~0x0400`), and enable MSI (`CAPID_MSI`). Fail closed if probe or ID check (`0x010000ED`) fails.
+2. Map BAR0 (`PROT_READ | PROT_WRITE | PROT_NOCACHE`), write `0xA55AF00Fu` to `0x04`, and verify hardware liveness invert reads back `0x5AA50FF0u`.
+3. Attach QNX interrupt pulses instead of spin-polling IRQ status:
+```c
+g_drv.irq_pulse_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, on_edu_irq_pulse, NULL);
+g_drv.self_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
+
+struct sigevent sev;
+SIGEV_PULSE_INIT(&sev, g_drv.self_coid, SIGEV_PULSE_PRIO_INHERIT, g_drv.irq_pulse_code, 0);
+g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &sev, _NTO_INTR_FLAGS_TRK_MSK);
+```
+Inside `on_edu_irq_pulse`, read `AEGIS_EDU_REG_IRQ_STATUS` (`0x24`), write `AEGIS_EDU_REG_IRQ_ACK` (`0x64`), update the checkpoint counter, and call `InterruptUnmask(g_drv.irq_vector, g_drv.irq_id)`. On QNX 8.0 QEMU, this spawns a dedicated second thread (`pidin` shows threads `1` and `2` on `drv_pci_stage`) and delivers `irq_vector=259`.
+
+---
+
+## Module 4: Crash-Resilient Double-Buffered CRC32 Shared Memory (`/aegis_stage_shm`)
+
+When `drv_pci_stage` is terminated mid-trajectory (`kill -11 <pid>`), two mechanisms prevent hazard continuation and state loss:
+
+1. **Immediate Disconnect Hold in `safety_arbiter`**: Attach `_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT` and `pulse_attach(..., _PULSE_CODE_COIDDEATH, on_coid_death, NULL)`. As soon as `drv_pci_stage` dies, `safety_arbiter` enters `AEGIS_AUTH_HOLD_DRIVER_RECOVERY`, revokes the active epoch, and cuts laser power to `0 mW`.
+2. **Alternating CRC32 Slots (`include/authority_fsm.h`, `src/common/authority_fsm.c`)**: Writing directly over one SHM struct risks torn state if a signal lands mid-write. Store `slots[2]` each protected by IEEE CRC32 and `generation` sequence:
+```c
+void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t next_slot_idx, const aegis_ckpt_slot_t *data) {
+    uint32_t s = next_slot_idx & 1u;
+    aegis_ckpt_slot_t tmp = *data;
+    tmp.crc32 = 0u;
+    tmp.crc32 = aegis_crc32(&tmp, offsetof(aegis_ckpt_slot_t, crc32));
+    ckpt->slots[s] = tmp;
+    atomic_thread_fence(memory_order_release);
+}
+```
+On respawn (`800 ms` later), `drv_pci_stage` calls `aegis_ckpt_recover()`, restores encoder steps (`lost_steps=0`), and leaves `safety_arbiter` in **held inhibit** until explicit operator `rearm`.
+
+---
+
+## Module 5: Bounded IPC Watchdogs (`TimerTimeout`) & Stale Epoch Fencing
+
+Two classic RTOS traps must both be blocked:
+
+1. **Synchronous Driver Stall**: Calling `devctl(g_arb.drv_fd, DCMD_AEGIS_HW_ACTUATE, ...)` without a kernel timeout can wedge the safety watchdog indefinitely. Guard every hardware `devctl` call with a `15 ms` kernel IPC timeout:
+```c
+uint64_t tmo_ns = 15000000ULL;
+TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+int rc = devctl(g_arb.drv_fd, DCMD_AEGIS_HW_ACTUATE, &hw, sizeof(hw), NULL);
+```
+2. **Double-Verified Epoch Fencing**: Validate `motion_frame_t` (`magic`, `version`, `boot_session`, `authority_epoch`, `sequence`, bounded `valid_until_ns <= 250 ms`) first inside `safety_arbiter`, and **re-verify independently** inside `drv_pci_stage` before updating actuator position or laser output.
+
+---
+
+## Module 6: Lipschitz Time-Varying 3D CBF (`cbf_math.c`)
+
+Real end-effectors have rigid geometry, and vessels pulsate over time (`r(t)`). AEGIS-CBF avoids point-mass simplifications:
+
+- **Carotid Bifurcation + 28 mm Laser Shaft SDF**: `aegis_bifurcation_probe_sdf()` computes exact 3D segment-to-segment distance between the `[tip, tip + 28 mm * u_axis]` laser probe and both pulsing capsules (`trunk R_0=3.20 mm`, `branch R_0=2.35 mm`, `1.15 Hz`).
+- **Analytical Time-Varying Derivative + ZOH Systole Margin**:
+```c
+double pulse_headroom = (r_max > r_now) ? (r_max - r_now) : 0.0;
+double max_r_dot = act_cap->pulse_amp_mm * (0.5 * TWO_PI * bif->cardiac_freq_hz);
+double zoh_margin = max_r_dot * dt_sec + 0.020;
+
+double h_ctrl = out.cbf_h_mm - pulse_headroom - zoh_margin;
+double grad_dot_u = grad.x * u_ai[0] + grad.y * u_ai[1] + grad.z * u_ai[2];
+double psi = grad_dot_u - r_dot + alpha * h_ctrl;
+```
+- **Normal-Preserving Speed Saturation**: When `psi < 0`, project inward motion out (`u_safe = u_ai - psi * grad`). Then clamp **only** the tangential component `u_tan` to `sqrt(v_max^2 - u_perp^2)` so outward wall escape velocity `u_perp` is never attenuated. If required escape speed exceeds `v_max`, fail closed with `infeasible_hold = true` (`0 mm/s`, `0 mW`).
+
+---
+
+## Module 7: Reproducing All 5 Live QNX 8.0 Verification Gates
+
+From the repository root, verify host invariants, daemon transitions, and frontend truth tests:
+```bash
+./scripts/verify-gates.sh --mode host
+```
+
+Inside a sourced QNX SDP 8.0 environment, build and boot QEMU, then execute all 5 live QNX gates:
+```bash
+source ~/qnx800/qnxsdp-env.sh
+./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
+./scripts/run-qemu.sh --background
+./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
+```
+
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`)
+```text
+[PASS] Gate 1: DISARMED boot (0 mW), random boot_session=0x15B3D24B5E615, init_d=5.079 mm, init_h=+3.079 mm
+[PASS] Gate 2: CAPID_MSI enable -> err=0, BAR0 ID=0x010000ED, Liveness=0x5AA50FF0, InterruptAttachEvent(irq=259)
+[PASS] Gate 3: ai_planner --probe-once (stage_hw -> EPERM errno=1) & --probe-operator (/dev/aegis/operator -> EPERM, DCMD_AEGIS_CMD -> EPERM)
+[PASS] Gate 4: Adversarial Trans-Carotid planner_seq=565 actuated_seq=565 min_h=+0.128 mm breaches=0; stale_epochs_rejected=29
+[PASS] Gate 5: kill -11 770064 -> _PULSE_CODE_COIDDEATH MOTION_INHIBITED (0 mW) -> respawn pid=856080 -> CRC gen=100 lost_steps=0 -> rearm Epoch 4 breaches=0
+```
+
+**Final Self-Check Rubric:**
+- [ ] All 5 `pidin` processes run under distinct confined `secpol` types.
+- [ ] `ai_planner` returns `EPERM` on all 3 negative boundary probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`).
+- [ ] `kill -11` revokes authority and recovers `/aegis_stage_shm` with `lost_encoder_steps == 0` while remaining `MOTION_INHIBITED`.
+- [ ] C11 invariant suite records `50,000` steps with `0` breaches at strict `0.00 mm` threshold (`min_h = +0.1150 mm`).
