@@ -1,0 +1,12 @@
+build/
+*.o
+*.d
+*.ifs
+*.vmdk
+*.img
+*.log
+.DS_Store
+node_modules/
+dist/
+output/
+tmp/
