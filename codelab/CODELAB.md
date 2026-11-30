@@ -2,7 +2,7 @@
 
 **Estimated Lab Time:** 45 minutes | **Target:** QNX SDP 8.0 (`x86_64` QEMU / hardware) | **Repository:** [princejain756/aegis-cbf](https://github.com/princejain756/aegis-cbf)
 
-This standalone tutorial teaches you how to isolate an untrusted AI motion planner (deterministic neural-policy surrogate: fixed-weight 2-layer tanh MLP + APF) from simulated surgical actuator hardware on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, split resource managers, kernel-attested caller identity checks, trusted server-side 750 ms operator hold verification, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and a Lipschitz-continuous nonsmooth multi-capsule Time-Varying Control Barrier Function (TV-CBF) filter.
+This standalone tutorial teaches you how to isolate an untrusted AI motion planner (trained `9->16->16->3` `tanh` MLP + APF in `ai_planner`, `65.60%` OOD episode breach rate unfiltered) from simulated surgical actuator hardware on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, privileged-band `SCHED_FIFO` priority partitioning (`72f > 68f > 63 > 10`), `_NTO_CHF_FIXED_PRIORITY` resource manager channels, split resource managers, kernel-attested caller identity checks, trusted server-side 750 ms operator hold verification, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and an exact closed-form 2-constraint active-set KKT QP Time-Varying Control Barrier Function (TV-CBF) filter.
 
 > **Research & Compliance Notice:** This guide uses synthetic surgical carotid geometry, simulated actuator power telemetry, and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. It is not a medical device. Per QNX Software Systems EULA Section 4.6(i), all benchmarks or timing discussions reflect functional correctness invariants and capability boundaries only, with zero OS or middleware latency comparisons.
 
@@ -24,7 +24,7 @@ This standalone tutorial teaches you how to isolate an untrusted AI motion plann
 
 A common bug in safety demos is **fail-open initialization**: if setting a security type fails or a boot ID is constant (`0x0041`), stale commands from a previous run can pass checks after restart, or child processes inherit parent privileges.
 
-1. **Mint a unique cryptographic boot session** from `/dev/urandom` in `src/supervisor_d/main.c`:
+1. **Mint a unique cryptographic boot session (strictly fail-closed)** from `/dev/urandom` in `src/supervisor_d/main.c`:
 ```c
 static uint64_t mint_boot_session(void) {
     uint64_t s = 0u;
@@ -36,10 +36,9 @@ static uint64_t mint_boot_session(void) {
             return (s & 0x0000FFFFFFFFFFFFULL) | 0x0001000000000000ULL;
         }
     }
-    uint64_t t = (uint64_t)monotonic_ns();
-    uint64_t p = (uint64_t)getpid();
-    s = (t ^ (p * 0x9E3779B97F4A7C15ULL)) & 0x0000FFFFFFFFFFFFULL;
-    return s | 0x0001000000000000ULL;
+    fprintf(stderr, "[supervisor_d FATAL] /dev/urandom failed to provide boot_session (%s); failing closed\n",
+            strerror(errno));
+    exit(EXIT_FAILURE);
 }
 ```
 
@@ -80,6 +79,18 @@ allow aegis_drv_t self:ability {
     io
     interrupt
     mem_phys:4271898624-4272947199
+    priority:64-75
+    schedule
+    prot_exec
+    map_fixed
+    public_channel
+};
+
+allow aegis_arb_t self:ability {
+    nonroot
+    pathspace
+    priority:64-70
+    schedule
     prot_exec
     map_fixed
     public_channel
@@ -128,7 +139,7 @@ g_drv.irq_pulse_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, on_edu_irq_pul
 g_drv.self_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
 
 struct sigevent sev;
-SIGEV_PULSE_INIT(&sev, g_drv.self_coid, SIGEV_PULSE_PRIO_INHERIT, g_drv.irq_pulse_code, 0);
+SIGEV_PULSE_INIT(&sev, g_drv.self_coid, 72, g_drv.irq_pulse_code, 0);
 g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &sev, _NTO_INTR_FLAGS_TRK_MSK);
 ```
 Inside `on_edu_irq_pulse`, read `AEGIS_EDU_REG_IRQ_STATUS` (`0x24`), write `AEGIS_EDU_REG_IRQ_ACK` (`0x64`), update the checkpoint counter, and call `InterruptUnmask(g_drv.irq_vector, g_drv.irq_id)`. On QNX 8.0 QEMU, this spawns a dedicated second thread (`pidin` shows threads `1` and `2` on `drv_pci_stage`) and delivers `irq_vector=259`.
@@ -182,19 +193,15 @@ int rc = devctl(g_arb.drv_fd, DCMD_AEGIS_HW_ACTUATE, &hw, sizeof(hw), NULL);
 Real end-effectors have rigid geometry, and vessels pulsate over time (`r(t)`). AEGIS-CBF avoids point-mass simplifications:
 
 - **Carotid Bifurcation + 28 mm Laser Shaft SDF**: `aegis_bifurcation_probe_sdf()` computes exact 3D segment-to-segment distance between the `[tip, tip + 28 mm * u_axis]` laser probe and both pulsing capsules (`trunk R_0=3.20 mm`, `branch R_0=2.35 mm`, `1.15 Hz`).
-- **Simultaneous Dual-Capsule Alternating Projection + ZOH Swept Refinement**:
+- **Exact Closed-Form 2-Constraint Active-Set KKT QP + ZOH Swept Refinement**:
 ```c
-for (int iter = 0; iter < 6; iter++) {
-    for (int c = 0; c < 2; c++) {
-        double psi_c = (gs[c].x * u_safe[0] + gs[c].y * u_safe[1] + gs[c].z * u_safe[2])
-                       - r_dots[c] + alpha * h_ctrls[c];
-        if (psi_c < 0.0) {
-            out.cbf_active = true;
-            u_safe[0] -= psi_c * gs[c].x;
-            u_safe[1] -= psi_c * gs[c].y;
-            u_safe[2] -= psi_c * gs[c].z;
-        }
-    }
+/* Evaluates 0-active, 1-active (2 candidates), and 2-active Gram-matrix KKT QP */
+double u_qp[3];
+if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
+    out.cbf_active = true;
+    u_safe[0] = u_qp[0];
+    u_safe[1] = u_qp[1];
+    u_safe[2] = u_qp[2];
 }
 ```
 - **Post-Projection Sampled-Data Check & Driver Power Latch**: Normal-preserving clamping limits only tangential speed to `sqrt(v_max^2 - u_perp^2)`, 4-pass ZOH swept midpoint and endpoint refinement guards discrete transitions under the shared workspace clamp, and a post-projection sampled-data clearance check fails closed (`infeasible_hold = true`, `DCMD_AEGIS_HW_INHIBIT -> 0 mW`) on any residual margin risk. Driver-owned simulated actuator power latches to `0 mW` unconditionally whenever clearance drops below `2.50 mm`, CBF is active, or a hold occurs.
@@ -203,7 +210,7 @@ for (int iter = 0; iter < 6; iter++) {
 
 ## Module 7: Reproducing All 5 Live QNX 8.0 Verification Gates
 
-From the repository root, verify host invariants, daemon transitions, and frontend truth tests:
+From the repository root, verify host invariants, trained MLP OOD ablation, daemon transitions, gateway E2E behavior, and frontend truth tests:
 ```bash
 ./scripts/verify-gates.sh --mode host
 ```
@@ -219,15 +226,15 @@ source ~/qnx800/qnxsdp-env.sh
 
 ### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1AF0B9D607C88), PCI BAR0 ID=0x010000ED Liveness=0x5AA50FF0, InterruptAttachEvent(irq=259) verified
-[PASS] Gate 3: Negative secpol EPERM matrix verified (open(/dev/aegis/operator)->errno=1, DCMD_AEGIS_CMD->rc=1)
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes, SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
 [PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (breaches=0)
-[PASS] Gate 5: SIGSEGV pid 503824 -> 806928, 0 lost steps, CRC gen=19 valid, held until rearm (epoch 3, verify-qnx-2)
-[PASS] Gate 5b: Autonomous driver lease watchdog inhibited 850 mW -> 0 mW (AUTONOMOUS_LEASE_INHIBIT) while safety_arbiter pid=503827 was SIGSTOPped
+[PASS] Gate 5: SIGSEGV pid 503824 -> 819216, 0 lost steps, CRC valid, held until rearm
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=503827 was SIGSTOPped
 ```
 
 **Final Self-Check Rubric:**
-- [ ] All 5 `pidin` processes run under distinct confined `secpol` types.
-- [ ] `ai_planner` returns `EPERM` on all 3 negative boundary probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`).
+- [ ] All 5 `pidin` processes run under distinct confined `secpol` types with `drv_pci_stage` (`72f`) and `safety_arbiter` (`68f`) isolated above the `1..63` unprivileged band via `_NTO_CHF_FIXED_PRIORITY`.
+- [ ] `ai_planner` returns `EPERM` on all 4 negative probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`, and `SCHED_FIFO:68`).
 - [ ] `kill -11` revokes authority and recovers `/aegis_stage_shm` with `lost_encoder_steps == 0` while remaining `MOTION_INHIBITED`.
-- [ ] C11 invariant suite records `50,000` steps with `0` breaches at strict `0.00 mm` threshold (`min_h = +0.1498 mm`).
+- [ ] C11 invariant suite records `10/10` passes (`50,000` steps `min_h = +0.1636 mm`, `breaches = 0`) and `1,000`-episode OOD eval drops trained MLP violations from `65.60%` to `0.00%`.

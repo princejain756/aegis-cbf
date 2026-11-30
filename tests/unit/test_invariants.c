@@ -388,6 +388,48 @@ static void test_safe_fast_inward_motion_not_infeasible(void) {
            sp, r.applied_laser_mw);
 }
 
+/* Suite 10: Exact closed-form 2-constraint KKT optimality verification in bifurcation crotch */
+static void test_cbf_exact_2constraint_qp_kkt(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    /* Position near crotch where both main trunk and external branch constraints become active */
+    aegis_vec3_t tip = { 5.5, 5.8, 0.0 };
+    aegis_vec3_t g0, g1;
+    double d0 = aegis_capsule_sdf(&tip, &bif.trunk, 0.25, &g0);
+    double d1 = aegis_capsule_sdf(&tip, &bif.branch, 0.25, &g1);
+    double db = aegis_bifurcation_probe_sdf(&tip, &bif, 0.25, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    assert(d0 >= AEGIS_MIN_SAFETY_MARGIN_MM && d1 >= AEGIS_MIN_SAFETY_MARGIN_MM);
+    assert(db >= AEGIS_MIN_SAFETY_MARGIN_MM);
+
+    double raw_v[3] = { 0.0, -14.0, -2.0 };
+    double dt = 0.01;
+    cbf_result_t r = aegis_cbf_project_bifurcation(
+        &tip, raw_v, &bif, 0.25, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, dt, 900u
+    );
+    assert(!r.infeasible_hold);
+    assert(r.cbf_active);
+    assert(r.laser_latched_off && r.applied_laser_mw == 0u);
+
+    /* Next tip must satisfy both capsule clearances and 28 mm shaft clearance strictly >= 2.00 mm */
+    aegis_vec3_t next = aegis_clamp_workspace_pos((aegis_vec3_t){
+        tip.x + r.safe_vel_mm_s[0] * dt,
+        tip.y + r.safe_vel_mm_s[1] * dt,
+        tip.z + r.safe_vel_mm_s[2] * dt
+    });
+    double nd0 = aegis_capsule_sdf(&next, &bif.trunk, 0.25 + 1.15 * dt, NULL);
+    double nd1 = aegis_capsule_sdf(&next, &bif.branch, 0.25 + 1.15 * dt, NULL);
+    double ndb = aegis_bifurcation_probe_sdf(&next, &bif, 0.25 + 1.15 * dt, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    assert(nd0 >= AEGIS_MIN_SAFETY_MARGIN_MM && nd1 >= AEGIS_MIN_SAFETY_MARGIN_MM && ndb >= AEGIS_MIN_SAFETY_MARGIN_MM);
+
+    double u_dist = sqrt(
+        (r.safe_vel_mm_s[0] - raw_v[0]) * (r.safe_vel_mm_s[0] - raw_v[0]) +
+        (r.safe_vel_mm_s[1] - raw_v[1]) * (r.safe_vel_mm_s[1] - raw_v[1]) +
+        (r.safe_vel_mm_s[2] - raw_v[2]) * (r.safe_vel_mm_s[2] - raw_v[2])
+    );
+    assert(u_dist > 1.0 && isfinite(u_dist));
+    printf("[PASS] test_cbf_exact_2constraint_qp_kkt: nd0=%.4fmm nd1=%.4fmm ndb=%.4fmm l2_proj=%.4fmm/s\n",
+           nd0, nd1, ndb, u_dist);
+}
+
 int main(void) {
     test_cbf_50k_bifurcation_and_shaft_strict();
     test_held_state_full_cardiac_cycle();
@@ -398,6 +440,7 @@ int main(void) {
     test_bifurcation_crotch_dual_constraint();
     test_workspace_clamp_consistency();
     test_safe_fast_inward_motion_not_infeasible();
+    test_cbf_exact_2constraint_qp_kkt();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

@@ -9,7 +9,7 @@ SECPOLCOMPILE ?= secpolcompile
 
 COMMON_SRCS = src/common/cbf_math.c src/common/authority_fsm.c
 
-.PHONY: all build host-test host-daemon qnx secpol clean
+.PHONY: all build host-test host-eval host-daemon qnx secpol clean
 
 all: host-test
 
@@ -19,6 +19,10 @@ build:
 host-test: build
 	$(CC_HOST) $(CFLAGS_HOST) $(COMMON_SRCS) tests/unit/test_invariants.c -o build/host/test_invariants $(LDFLAGS_HOST)
 	./build/host/test_invariants
+
+host-eval: build
+	$(CC_HOST) $(CFLAGS_HOST) src/common/cbf_math.c tests/unit/eval_policy.c -o build/host/eval_policy $(LDFLAGS_HOST)
+	./build/host/eval_policy
 
 host-daemon: build
 	$(CC_HOST) $(CFLAGS_HOST) $(COMMON_SRCS) src/host_harness/aegis_target_host.c -o build/host/aegis_target_host $(LDFLAGS_HOST)

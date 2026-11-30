@@ -16,6 +16,7 @@ export function App() {
     history,
     sampleAgeMs,
     freshness,
+    getLiveFreshness,
     pendingRearmId,
     rearmNotice,
     sendCommand,
@@ -110,6 +111,7 @@ export function App() {
         <AuthorityCard
           snapshot={snapshot}
           freshness={freshness}
+          getLiveFreshness={getLiveFreshness}
           sampleAgeMs={sampleAgeMs}
           pendingRearmId={pendingRearmId}
           rearmNotice={rearmNotice}

@@ -331,6 +331,119 @@ static bool clamp_tan_preserving_normal(
     return true;
 }
 
+/* Exact closed-form L2-optimal active-set QP solver for 2 linear half-space constraints:
+ * min 0.5 * ||u - u_ai||^2   s.t.   g0 . u >= b0,  g1 . u >= b1  (||g0|| = ||g1|| = 1).
+ * Evaluates empty, single-active, and dual-active Gram-matrix KKT candidates cleanly. */
+static bool solve_dual_cbf_qp(
+    const double u_ai[3],
+    const aegis_vec3_t *g0,
+    double b0,
+    const aegis_vec3_t *g1,
+    double b1,
+    double u_out[3],
+    bool *out_active
+) {
+    double g0u = g0->x * u_ai[0] + g0->y * u_ai[1] + g0->z * u_ai[2];
+    double g1u = g1->x * u_ai[0] + g1->y * u_ai[1] + g1->z * u_ai[2];
+    double s0 = g0u - b0;
+    double s1 = g1u - b1;
+    const double tol = 1e-10;
+
+    if (s0 >= 0.0 && s1 >= 0.0) {
+        u_out[0] = u_ai[0];
+        u_out[1] = u_ai[1];
+        u_out[2] = u_ai[2];
+        *out_active = false;
+        return true;
+    }
+
+    *out_active = true;
+    double best_cost = 1e30;
+    bool found = false;
+    double best_u[3] = { 0.0, 0.0, 0.0 };
+
+    /* Candidate 1: constraint 0 active (lambda0 = -s0 > 0, lambda1 = 0) */
+    if (s0 < 0.0) {
+        double c1[3] = {
+            u_ai[0] - s0 * g0->x,
+            u_ai[1] - s0 * g0->y,
+            u_ai[2] - s0 * g0->z
+        };
+        double chk1 = g1->x * c1[0] + g1->y * c1[1] + g1->z * c1[2] - b1;
+        if (chk1 >= -tol) {
+            double cost = s0 * s0;
+            if (!found || cost < best_cost) {
+                best_cost = cost;
+                best_u[0] = c1[0]; best_u[1] = c1[1]; best_u[2] = c1[2];
+                found = true;
+            }
+        }
+    }
+
+    /* Candidate 2: constraint 1 active (lambda0 = 0, lambda1 = -s1 > 0) */
+    if (s1 < 0.0) {
+        double c2[3] = {
+            u_ai[0] - s1 * g1->x,
+            u_ai[1] - s1 * g1->y,
+            u_ai[2] - s1 * g1->z
+        };
+        double chk0 = g0->x * c2[0] + g0->y * c2[1] + g0->z * c2[2] - b0;
+        if (chk0 >= -tol) {
+            double cost = s1 * s1;
+            if (!found || cost < best_cost) {
+                best_cost = cost;
+                best_u[0] = c2[0]; best_u[1] = c2[1]; best_u[2] = c2[2];
+                found = true;
+            }
+        }
+    }
+
+    /* Candidate 3: both constraints active (exact 2x2 Gram matrix KKT system) */
+    double dot01 = g0->x * g1->x + g0->y * g1->y + g0->z * g1->z;
+    double det = 1.0 - dot01 * dot01;
+    if (det > 1e-9) {
+        double rhs0 = -s0;
+        double rhs1 = -s1;
+        double lam0 = (rhs0 - dot01 * rhs1) / det;
+        double lam1 = (rhs1 - dot01 * rhs0) / det;
+        if (lam0 >= -tol && lam1 >= -tol) {
+            if (lam0 < 0.0) lam0 = 0.0;
+            if (lam1 < 0.0) lam1 = 0.0;
+            double c3[3] = {
+                u_ai[0] + lam0 * g0->x + lam1 * g1->x,
+                u_ai[1] + lam0 * g0->y + lam1 * g1->y,
+                u_ai[2] + lam0 * g0->z + lam1 * g1->z
+            };
+            double chk0 = g0->x * c3[0] + g0->y * c3[1] + g0->z * c3[2] - b0;
+            double chk1 = g1->x * c3[0] + g1->y * c3[1] + g1->z * c3[2] - b1;
+            if (chk0 >= -tol && chk1 >= -tol) {
+                double dx = c3[0] - u_ai[0];
+                double dy = c3[1] - u_ai[1];
+                double dz = c3[2] - u_ai[2];
+                double cost = dx * dx + dy * dy + dz * dz;
+                if (!found || cost < best_cost) {
+                    best_cost = cost;
+                    best_u[0] = c3[0]; best_u[1] = c3[1]; best_u[2] = c3[2];
+                    found = true;
+                }
+            }
+        }
+    } else if (!found && dot01 < 0.0) {
+        /* Opposing parallel normals: infeasible if half-spaces do not intersect */
+        if (b0 + b1 > tol) {
+            return false;
+        }
+    }
+
+    if (!found) {
+        return false;
+    }
+    u_out[0] = best_u[0];
+    u_out[1] = best_u[1];
+    u_out[2] = best_u[2];
+    return true;
+}
+
 cbf_result_t aegis_cbf_project_bifurcation(
     const aegis_vec3_t *tip_pos_mm,
     const double raw_vel_mm_s[3],
@@ -440,30 +553,20 @@ cbf_result_t aegis_cbf_project_bifurcation(
     double u_safe[3] = { u_ai[0], u_ai[1], u_ai[2] };
     out.cbf_active = false;
 
-    /* Simultaneous dual-capsule alternating projection + normal-preserving tangential clamp */
-    for (int iter = 0; iter < 6; iter++) {
-        bool any_adj = false;
-        for (int c = 0; c < 2; c++) {
-            double psi_c = (gs[c].x * u_safe[0] + gs[c].y * u_safe[1] + gs[c].z * u_safe[2])
-                           - r_dots[c] + alpha * h_ctrls[c];
-            if (psi_c < 0.0) {
-                out.cbf_active = true;
-                any_adj = true;
-                u_safe[0] -= psi_c * gs[c].x;
-                u_safe[1] -= psi_c * gs[c].y;
-                u_safe[2] -= psi_c * gs[c].z;
-            }
+    /* Exact closed-form 2-constraint L2-optimal active-set QP + normal-preserving tangential clamp */
+    bool qp_active = false;
+    if (!solve_dual_cbf_qp(u_ai, &gs[0], req_perps[0], &gs[1], req_perps[1], u_safe, &qp_active)) {
+        return out;
+    }
+    if (qp_active) {
+        out.cbf_active = true;
+    }
+    double cur_sp = sqrt(u_safe[0] * u_safe[0] + u_safe[1] * u_safe[1] + u_safe[2] * u_safe[2]);
+    if (cur_sp > AEGIS_MAX_TIP_SPEED_MM_S + 1e-9) {
+        if (!clamp_tan_preserving_normal(u_safe, grad, AEGIS_MAX_TIP_SPEED_MM_S)) {
+            return out;
         }
-        double cur_sp = sqrt(u_safe[0] * u_safe[0] + u_safe[1] * u_safe[1] + u_safe[2] * u_safe[2]);
-        if (cur_sp > AEGIS_MAX_TIP_SPEED_MM_S + 1e-9) {
-            if (!clamp_tan_preserving_normal(u_safe, grad, AEGIS_MAX_TIP_SPEED_MM_S)) {
-                return out;
-            }
-            out.cbf_active = true;
-        }
-        if (!any_adj) {
-            break;
-        }
+        out.cbf_active = true;
     }
 
     /* Discrete-time ZOH swept midpoint + endpoint refinement across workspace-clamped transition */

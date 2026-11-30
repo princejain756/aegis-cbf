@@ -318,7 +318,7 @@ static void drv_attach_edu_irq(dispatch_t *dpp) {
         return;
     }
     struct sigevent sev;
-    SIGEV_PULSE_INIT(&sev, g_drv.self_coid, SIGEV_PULSE_PRIO_INHERIT, g_drv.irq_pulse_code, 0);
+    SIGEV_PULSE_INIT(&sev, g_drv.self_coid, 72, g_drv.irq_pulse_code, 0);
     g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &sev, _NTO_INTR_FLAGS_TRK_MSK);
     if (g_drv.irq_id >= 0) {
         g_drv.irq_attached = 1;
@@ -393,7 +393,7 @@ static void drv_start_lease_watchdog(dispatch_t *dpp) {
         exit(EXIT_FAILURE);
     }
     struct sigevent sev;
-    SIGEV_PULSE_INIT(&sev, g_drv.self_coid, SIGEV_PULSE_PRIO_INHERIT, g_drv.lease_pulse_code, 0);
+    SIGEV_PULSE_INIT(&sev, g_drv.self_coid, 72, g_drv.lease_pulse_code, 0);
     timer_t tid;
     if (timer_create(CLOCK_MONOTONIC, &sev, &tid) != 0) {
         perror("drv_pci_stage timer_create");
@@ -462,7 +462,7 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
             err = EPERM;
         } else if (req.frame.valid_until_ns <= now) {
             err = ETIMEDOUT;
-        } else if (req.frame.valid_until_ns > now + AEGIS_MAX_LEASE_NS + 50000000LL) {
+        } else if (req.frame.valid_until_ns > now + AEGIS_MAX_LEASE_NS) {
             err = EINVAL;
         } else if (req.frame.authority_epoch < g_drv.shadow.last_epoch) {
             err = EPERM;
@@ -570,12 +570,14 @@ int main(int argc, char **argv) {
 
     struct sched_param sp;
     memset(&sp, 0, sizeof(sp));
-    sp.sched_priority = 20;
+    sp.sched_priority = 72;
     if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0) {
-        fprintf(stderr, "[drv_pci_stage] note: SCHED_FIFO prio 20 restricted (%s)\n", strerror(errno));
+        perror("drv_pci_stage sched_setscheduler(SCHED_FIFO, 72)");
+        return EXIT_FAILURE;
     }
 
     drv_slog_init();
+    drv_log_info("SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)");
     g_drv.sec_hdl = secpol_open(NULL, 0u);
     g_drv.arb_type_derived = secpol_get_type_id(g_drv.sec_hdl, "aegis_sup_t__aegis_arb_t");
     g_drv.arb_type_plain = secpol_get_type_id(g_drv.sec_hdl, "aegis_arb_t");
@@ -592,9 +594,14 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    dispatch_t *dpp = dispatch_create();
+    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY);
+    if (chid == -1) {
+        perror("ChannelCreate");
+        return EXIT_FAILURE;
+    }
+    dispatch_t *dpp = dispatch_create_channel(chid, 0);
     if (dpp == NULL) {
-        perror("dispatch_create");
+        perror("dispatch_create_channel");
         return EXIT_FAILURE;
     }
 

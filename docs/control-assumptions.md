@@ -42,7 +42,7 @@ Exact 3D segment-to-segment distance (`seg_seg_closest`) evaluates clearance bet
 - Signed barrier value: `h(x, t) = d(x, t) - d_min`.
 - Safe initial condition: boot park position `(-9.5, 8.2, 1.2) mm` guarantees `d(x_0, 0) > 4.5 mm` and `h(x_0, 0) >= +2.0 mm` even at peak systole.
 
-### Dual-Capsule Alternating Projection, ZOH Headroom & Sampled-Data Check
+### Exact Closed-Form 2-Constraint Active-Set KKT QP, ZOH Headroom & Sampled-Data Check
 
 Because controller ticks run at `30 Hz` (`dt = 1/30 s`) over a moving systolic bifurcated vessel geometry (`min(d_trunk, d_branch)` is Lipschitz-continuous and piecewise nonsmooth along the bifurcation crotch), `aegis_cbf_project_bifurcation()` evaluates both capsules (`trunk` and `branch`) simultaneously:
 
@@ -55,7 +55,7 @@ psi_i(x, t, u)   = grad_i(d) . u - r_dot_i(t) + alpha * h_ctrl,i >= 0
 
 With Lipschitz constant `alpha = 4.5 s^-1`:
 
-1. **Simultaneous dual-capsule alternating projection (6 passes)**: Iteratively projects out inward components against both trunk and branch constraints, followed by normal-preserving tangential clamping to `v_max = 25.00 mm/s`.
+1. **Exact closed-form 2-constraint active-set KKT QP (`solve_dual_cbf_qp`)**: Computes the minimum-L2-norm projection `argmin_u 0.5 ||u - u_des||^2` subject to `n_0 . u >= b_0` and `n_1 . u >= b_1` by checking the 0-active, single-active (2 candidate sets), and 2-active Gram-matrix KKT solution (`det = 1 - (n_0 . n_1)^2`) and picking the feasible KKT candidate minimizing `||u - u_des||^2`, followed by normal-preserving tangential clamping to `v_max = 25.00 mm/s`.
 2. **Discrete-time ZOH swept midpoint & endpoint refinement (4 passes)**: Integrates `mid = clamp_ws(x + 0.5 * u_safe * dt)` and `end = clamp_ws(x + u_safe * dt)` using the shared workspace clamp `aegis_clamp_workspace_pos()`, checks both `half_phase`/`next_phase` and peak systole (`phase = 0.25`), and adds normal outward bias if swept clearance drops below `d_min + 0.005 mm`.
 3. **Post-projection sampled-data clearance check**: Re-evaluates `chk_mid` and `chk_end` after tangential saturation; any violation triggers fail-closed `infeasible_hold = true`, `u_safe = 0`, `applied_laser_mw = 0`. Between the checked `t = 0`, `0.5*dt`, and `dt` points (`dt = 1/30 s`), radial deviation is bounded by the Lipschitz step slack `(v_max + max |r_dot|) * dt / 4 <= 0.23 mm`. Accordingly, AEGIS-CBF claims empirically verified sampled-data geometric filtering under this model rather than an unconditional continuous-time formal proof.
 
@@ -76,17 +76,18 @@ Non-finite inputs (`NaN`/`Inf`), non-positive step times (`dt <= 0` or `dt > 0.2
 
 ## 5. C11 Invariant Suite Evidence (`make host-test`)
 
-Verified under `-std=c11 -O2 -Wall -Wextra -Werror -pedantic` (all 9 suites):
+Verified under `-std=c11 -O2 -Wall -Wextra -Werror -pedantic` (all 10 suites):
 
 ```text
-[PASS] test_cbf_50k_bifurcation_and_shaft_strict: steps=50000 projections=47152 interlocks=47281 min_h=+0.1498mm breaches=0
+[PASS] test_cbf_50k_bifurcation_and_shaft_strict: steps=50000 projections=47148 interlocks=47281 min_h=+0.1636mm breaches=0
 [PASS] test_held_state_full_cardiac_cycle: init_d=4.787mm min_hold_d=2.200mm (strict>=2.000mm)
 [PASS] test_cbf_fail_closed_invalid_inputs: NaN + singularity + negative radius all held at 0 mW
 [PASS] test_authority_fsm_strict: epoch=4 stale_rejected=3 expiries=1
 [PASS] test_double_buffered_crc_checkpoint: corrupted slot 1 fell back cleanly to valid slot 0 (gen=1 steps=42)
 [PASS] test_unconditional_thermal_interlock: near_latched=108 far_enabled=88 (all directions enforced)
-[PASS] test_bifurcation_crotch_dual_constraint: steps=15000 min_mid=2.0115mm min_end=2.0117mm breaches=0
+[PASS] test_bifurcation_crotch_dual_constraint: steps=15000 min_mid=2.1292mm min_end=2.0532mm breaches=0
 [PASS] test_workspace_clamp_consistency: x_min=-18.0 y_max=15.0 edge_d=2.357mm
 [PASS] test_safe_fast_inward_motion_not_infeasible: safe_speed=25.000mm/s laser=850mW
+[PASS] test_cbf_exact_2constraint_qp_kkt: nd0=2.2930mm nd1=2.0962mm ndb=2.0962mm l2_proj=13.4671mm/s
 ALL AEGIS-CBF C11 INVARIANTS PASSED
 ```

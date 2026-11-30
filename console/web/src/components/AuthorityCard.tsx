@@ -16,6 +16,7 @@ import {
 interface AuthorityCardProps {
   snapshot: AegisTelemetrySnapshot | null;
   freshness: FeedFreshness;
+  getLiveFreshness?: () => FeedFreshness;
   sampleAgeMs: number;
   pendingRearmId: string | null;
   rearmNotice: string | null;
@@ -29,6 +30,7 @@ const HOLD_MS = 860;
 export function AuthorityCard({
   snapshot,
   freshness,
+  getLiveFreshness,
   sampleAgeMs,
   pendingRearmId,
   rearmNotice,
@@ -116,7 +118,8 @@ export function AuthorityCard({
 
     const completeHold = () => {
       if (firedRef.current) return;
-      if (freshnessRef.current !== "fresh") {
+      const liveFresh = getLiveFreshness ? getLiveFreshness() : freshnessRef.current;
+      if (liveFresh !== "fresh") {
         cancelHold();
         return;
       }
@@ -151,7 +154,7 @@ export function AuthorityCard({
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
-  }, [canRearm, onRearmBegin, onRearm]);
+  }, [canRearm, onRearmBegin, onRearm, getLiveFreshness, cancelHold]);
 
   const motionHeadline =
     freshness === "unavailable" || !snapshot
@@ -185,7 +188,10 @@ export function AuthorityCard({
   const tone =
     freshness === "unavailable" || isInhibited || (snapshot && !snapshot.driver_online)
       ? "fault"
-      : freshness === "delayed" || (snapshot && snapshot.motion_mode === "MOTION_LIMITED")
+      : freshness === "delayed" ||
+          (snapshot &&
+            (snapshot.motion_mode === "MOTION_LIMITED" ||
+              snapshot.actuator_output_confirmed !== true))
         ? "amber"
         : "verified";
 
@@ -221,10 +227,10 @@ export function AuthorityCard({
     <aside
       aria-label="Motion authority"
       data-testid="authority-card"
-      className="w-full sm:w-[348px] shrink-0 h-full border-b sm:border-b-0 sm:border-r border-[var(--border-line)] bg-[var(--bg-surface)] p-4 flex flex-col gap-3.5 overflow-y-auto select-none"
+      className="w-full sm:w-[348px] shrink-0 h-full border-b sm:border-b-0 sm:border-r border-[var(--border-line)] bg-[var(--bg-surface)] p-3 flex flex-col gap-2.5 overflow-y-auto select-none"
     >
       {/* Top Hero: Motion Authority + inline cause + deliberate arm/disarm right where eye lands */}
-      <div className="border-b border-[var(--border-line)] pb-3.5 flex flex-col gap-2.5">
+      <div className="border-b border-[var(--border-line)] pb-2.5 flex flex-col gap-2">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-meta)]">
           <span>ACTUATOR AUTHORITY</span>
           <span className="numeral">
@@ -249,7 +255,7 @@ export function AuthorityCard({
           </h1>
         </div>
 
-        <p className="text-[12.5px] leading-[17px] text-[var(--text-muted)] line-clamp-2 min-h-[17px]">
+        <p className="text-[12.5px] leading-[17px] text-[var(--text-muted)] truncate min-h-[17px]">
           {statusSubline}
         </p>
 
@@ -398,7 +404,7 @@ export function AuthorityCard({
       </div>
 
       {/* Clearance & Signed 0.00 mm Margin Scale */}
-      <div className="flex flex-col gap-2 border-b border-[var(--border-line)] pb-3.5">
+      <div className="flex flex-col gap-1.5 border-b border-[var(--border-line)] pb-2.5">
         <div className="flex items-baseline justify-between text-[13px]">
           <span className="text-[var(--text-muted)]">Applied clearance d(x)</span>
           <span className="numeral text-[15px] font-semibold text-[var(--text-ink)]">
@@ -409,13 +415,17 @@ export function AuthorityCard({
           <div>
             <div className="text-[10px] text-[var(--text-meta)]">Tip dist</div>
             <div className="numeral font-semibold text-[var(--text-ink)]">
-              {snapshot ? `${snapshot.tip_clearance_mm.toFixed(2)} mm` : "--"}
+              {snapshot
+                ? `${snapshot.tip_clearance_mm.toFixed(2)} mm${freshness !== "fresh" ? " (stale)" : ""}`
+                : "Not sampled"}
             </div>
           </div>
           <div>
             <div className="text-[10px] text-[var(--text-meta)]">Shaft (28 mm)</div>
             <div className="numeral font-semibold text-[var(--text-ink)]">
-              {snapshot ? `${snapshot.shaft_clearance_mm.toFixed(2)} mm` : "--"}
+              {snapshot
+                ? `${snapshot.shaft_clearance_mm.toFixed(2)} mm${freshness !== "fresh" ? " (stale)" : ""}`
+                : "Not sampled"}
             </div>
           </div>
           <div>
@@ -508,7 +518,7 @@ export function AuthorityCard({
       </div>
 
       {/* 3-process microkernel authority chain */}
-      <div className="flex flex-col gap-2 border-b border-[var(--border-line)] pb-3.5 text-[13px]">
+      <div className="flex flex-col gap-1 border-b border-[var(--border-line)] pb-2.5 text-[12.5px]">
         <div className="flex items-baseline justify-between gap-2">
           <span className="text-[var(--text-muted)]">Planner</span>
           <span className="numeral text-[var(--text-ink)] truncate">
@@ -548,7 +558,7 @@ export function AuthorityCard({
       </div>
 
       {/* Plain tabular session invariant strip */}
-      <div className="flex flex-col gap-1.5 text-[13px]">
+      <div className="flex flex-col gap-1 text-[12.5px]">
         <div className="flex items-baseline justify-between gap-2">
           <span className="text-[var(--text-muted)]">Boundary breaches (0.00 mm)</span>
           <span

@@ -169,10 +169,15 @@ export function SurgicalViewport({
   const vesselR = snapshot?.carotid_radius_mm ?? 3.2;
   const tipMm = snapshot?.tip_pos_mm ?? [-9.5, 8.2, 1.2];
   const targetMm = snapshot?.intent_target_mm ?? [9.5, 6.2, 0.6];
-  const signedDist = snapshot?.signed_dist_mm ?? 4.4;
+  const signedDist = snapshot ? snapshot.signed_dist_mm : Number.NaN;
   const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
   const cbfActive = !!snapshot?.cbf_active && !isInhibited;
-  const tipGhost = !snapshot || !snapshot.driver_online || freshness !== "fresh" || isInhibited;
+  const tipGhost =
+    !snapshot ||
+    !snapshot.driver_online ||
+    freshness !== "fresh" ||
+    isInhibited ||
+    snapshot.actuator_output_confirmed !== true;
 
   /* Pause physiological vessel pulse loop whenever motion/driver is held or offline */
   useEffect(() => {
@@ -326,25 +331,32 @@ export function SurgicalViewport({
 
     /* 4. Architectural vertical caliper measurement from tip to carotid surface d(x) */
     ctx.save();
-    ctx.strokeStyle = cbfActive ? amberColor : isInhibited ? faultColor : isDark ? "#C4CCD8" : "#373B42";
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(tipCoords.tipX, tipCoords.tipY);
-    ctx.lineTo(tipCoords.tipX, tipCoords.wallTopY);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (snapshot && freshness === "fresh") {
+      ctx.strokeStyle = cbfActive ? amberColor : isInhibited ? faultColor : isDark ? "#C4CCD8" : "#373B42";
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(tipCoords.tipX, tipCoords.tipY);
+      ctx.lineTo(tipCoords.tipX, tipCoords.wallTopY);
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-    /* Wall witness contact marker on vessel upper wall */
-    ctx.fillStyle = cbfActive ? amberColor : faultColor;
-    ctx.beginPath();
-    ctx.arc(tipCoords.tipX, tipCoords.wallTopY, 3.8, 0, Math.PI * 2);
-    ctx.fill();
+      /* Wall witness contact marker on vessel upper wall */
+      ctx.fillStyle = cbfActive ? amberColor : faultColor;
+      ctx.beginPath();
+      ctx.arc(tipCoords.tipX, tipCoords.wallTopY, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     /* Crisp measurement pill connected laterally so it never collides with tip or shaft */
     const midY = (tipCoords.tipY + tipCoords.wallTopY) / 2;
     const branchSuffix = formatActiveBranch(snapshot).badge;
-    const labelText = `d(x) = ${signedDist.toFixed(2)} mm${branchSuffix}`;
+    const labelText =
+      !snapshot || !Number.isFinite(signedDist)
+        ? "d(x): Not sampled"
+        : freshness !== "fresh"
+          ? `d(x) ≈ ${signedDist.toFixed(2)} mm (stale)`
+          : `d(x) = ${signedDist.toFixed(2)} mm${branchSuffix}`;
     ctx.font = '600 11px "Geist Mono", ui-monospace, monospace';
     const textW = ctx.measureText(labelText).width;
     const pillW = textW + 14;
@@ -357,12 +369,14 @@ export function SurgicalViewport({
     );
     const pillY = clamp(midY - pillH / 2, 46, rect.vh - 54);
 
-    ctx.strokeStyle = isDark ? "rgba(255,255,255,0.45)" : "rgba(17,19,24,0.38)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(tipCoords.tipX, midY);
-    ctx.lineTo(placeLeft ? pillX + pillW : pillX, pillY + pillH / 2);
-    ctx.stroke();
+    if (snapshot && freshness === "fresh") {
+      ctx.strokeStyle = isDark ? "rgba(255,255,255,0.45)" : "rgba(17,19,24,0.38)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(tipCoords.tipX, midY);
+      ctx.lineTo(placeLeft ? pillX + pillW : pillX, pillY + pillH / 2);
+      ctx.stroke();
+    }
 
     ctx.fillStyle = isDark ? "rgba(20, 25, 35, 0.94)" : "rgba(255, 255, 255, 0.95)";
     ctx.strokeStyle = isDark ? "rgba(255,255,255,0.22)" : "rgba(17,19,24,0.20)";

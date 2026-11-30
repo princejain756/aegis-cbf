@@ -24,6 +24,11 @@ export function useAegisTelemetry() {
   const [rearmNotice, setRearmNotice] = useState<string | null>(null);
   const lastPacketAtRef = useRef<number>(0);
   const lastBootRef = useRef<string>("");
+  const lastTicksRef = useRef<number>(-1);
+  const lastEventSeqRef = useRef<number>(-1);
+  const lastElapsedRef = useRef<number>(-1);
+  const wsConnectedRef = useRef<boolean>(false);
+  const hasSnapshotRef = useRef<boolean>(false);
   const rearmTimerRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -46,7 +51,10 @@ export function useAegisTelemetry() {
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (alive) setWsConnected(true);
+        if (alive) {
+          wsConnectedRef.current = true;
+          setWsConnected(true);
+        }
       };
 
       ws.onmessage = (ev) => {
@@ -55,6 +63,22 @@ export function useAegisTelemetry() {
           const parsed: unknown = JSON.parse(String(ev.data));
           if (!isValidTelemetryPacket(parsed)) return;
           const data = parsed;
+          if (lastBootRef.current === data.boot_session) {
+            if (
+              data.total_control_ticks < lastTicksRef.current ||
+              data.event_seq < lastEventSeqRef.current ||
+              data.elapsed_ms < lastElapsedRef.current
+            ) {
+              return;
+            }
+            if (
+              data.total_control_ticks === lastTicksRef.current &&
+              data.event_seq === lastEventSeqRef.current &&
+              data.elapsed_ms === lastElapsedRef.current
+            ) {
+              return;
+            }
+          }
           lastPacketAtRef.current = performance.now();
           setSampleAgeMs(0);
 
@@ -63,6 +87,10 @@ export function useAegisTelemetry() {
             setHistory([]);
           }
           lastBootRef.current = data.boot_session;
+          lastTicksRef.current = data.total_control_ticks;
+          lastEventSeqRef.current = data.event_seq;
+          lastElapsedRef.current = data.elapsed_ms;
+          hasSnapshotRef.current = true;
 
           setSnapshot(data);
 
@@ -112,6 +140,7 @@ export function useAegisTelemetry() {
 
       ws.onclose = () => {
         if (!alive) return;
+        wsConnectedRef.current = false;
         setWsConnected(false);
         reconnectTimer = window.setTimeout(connect, 600);
       };
@@ -172,8 +201,8 @@ export function useAegisTelemetry() {
       source_verified: sourceInfo.isLiveQnx,
       exported_at: new Date().toISOString(),
       freshness: classifyFreshness(wsConnected, Boolean(snapshot), sampleAgeMs),
-      sample_age_ms: sampleAgeMs,
-      snapshot,
+      sample_age_ms: snapshot ? sampleAgeMs : null,
+      snapshot: snapshot ?? null,
       barrier_history_10s: history,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -191,6 +220,13 @@ export function useAegisTelemetry() {
     URL.revokeObjectURL(url);
   }, [history, sampleAgeMs, snapshot, wsConnected]);
 
+  const getLiveFreshness = useCallback((): FeedFreshness => {
+    const age = lastPacketAtRef.current === 0
+      ? 9999
+      : Math.round(performance.now() - lastPacketAtRef.current);
+    return classifyFreshness(wsConnectedRef.current, hasSnapshotRef.current, age);
+  }, []);
+
   const freshness: FeedFreshness = classifyFreshness(
     wsConnected,
     Boolean(snapshot),
@@ -203,6 +239,7 @@ export function useAegisTelemetry() {
     history,
     sampleAgeMs,
     freshness,
+    getLiveFreshness,
     wsConnected,
     pendingRearmId,
     rearmNotice,

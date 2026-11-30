@@ -47,10 +47,13 @@ done
 cd "$ROOT_DIR"
 
 if [[ "$MODE" == "host" ]]; then
-  echo "[verify-gates] (1/3) Running C11 safety invariant tests..."
+  echo "[verify-gates] (1/5) Running C11 safety invariant tests..."
   make host-test
 
-  echo "[verify-gates] (2/3) Verifying host reference daemon TCP schema and state transitions..."
+  echo "[verify-gates] (2/5) Running trained 9->16->16->3 neural policy OOD ablation benchmark..."
+  make host-eval
+
+  echo "[verify-gates] (3/5) Verifying host reference daemon TCP schema and state transitions..."
   make host-daemon
   python3 - <<'PY'
 import json
@@ -127,10 +130,11 @@ finally:
     proc.wait()
 PY
 
-  echo "[verify-gates] (3/4) Verifying WebSocket gateway origin and schema security..."
+  echo "[verify-gates] (4/5) Verifying WebSocket gateway security and end-to-end telemetry behavior..."
   node --test "$ROOT_DIR/console/gateway/tests/gateway.test.mjs"
+  node --test "$ROOT_DIR/console/gateway/tests/e2e_behavior.test.mjs"
 
-  echo "[verify-gates] (4/4) Verifying frontend TypeScript build and truthContract tests..."
+  echo "[verify-gates] (5/5) Verifying frontend TypeScript build and truthContract tests..."
   (
     cd "$ROOT_DIR/console/web"
     npx tsc --noEmit
@@ -173,7 +177,7 @@ def run_cmd(cmd, wait_s=1.2):
     ser.sendall(cmd.encode("utf-8") + b"\n")
     return drain_serial(wait_s)
 
-# Prompt check and clean supervisor boot
+# Gate 1 & 2: process confinement, SCHED_FIFO priorities (drv=32 > arb=28 > planner=10), PCI BAR0, InterruptAttachEvent
 run_cmd("", 0.5)
 uname_out = run_cmd("uname -a", 0.8)
 assert "QNX" in uname_out and "8.0" in uname_out, f"Not QNX 8.0 target: {uname_out}"
@@ -181,19 +185,23 @@ assert "QNX" in uname_out and "8.0" in uname_out, f"Not QNX 8.0 target: {uname_o
 run_cmd("slay -f supervisor_d telemetry_gw ai_planner safety_arbiter drv_pci_stage 2>/dev/null; rm -f /dev/shmem/aegis_stage_shm", 1.2)
 run_cmd("on -T aegis_sup_t /system/bin/supervisor_d >/tmp/aegis_verify.log 2>&1 &", 2.8)
 log_out = run_cmd("cat /tmp/aegis_verify.log", 1.2)
-pid_out = run_cmd("pidin -F '%a %b %N' | grep -E 'supervisor_d|drv_pci_stage|safety_arbiter|ai_planner|telemetry_gw'", 1.0)
+pid_out = run_cmd("pidin -F '%a %b %p %H %N' | grep -E 'supervisor_d|drv_pci_stage|safety_arbiter|ai_planner|telemetry_gw'", 1.0)
 for proc_name in ["supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner", "telemetry_gw"]:
     assert proc_name in pid_out, f"Missing QNX process {proc_name}:\n{pid_out}"
 
+assert "72f " in pid_out or " 72" in pid_out, f"Expected drv_pci_stage SCHED_FIFO prio 72 in pidin:\n{pid_out}"
+assert "68f " in pid_out or " 68" in pid_out, f"Expected safety_arbiter SCHED_FIFO prio 68 in pidin:\n{pid_out}"
 assert "ID=0x010000ED" in log_out and "Liveness=0x5AA50FF0" in log_out, f"BAR0 probe missing:\n{log_out}"
 assert "InterruptAttachEvent(irq=" in log_out and "armed + initial EDU IRQ raised" in log_out, f"InterruptAttachEvent missing:\n{log_out}"
-print("[PASS] Gate 1 & Gate 2: QNX 8.0 processes, PCI BAR0, InterruptAttachEvent verified")
+print("[PASS] Gate 1 & Gate 2: QNX 8.0 processes, SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified")
 
 probe1 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once; echo EXIT1=$?", 1.2)
 probe2 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-operator; echo EXIT2=$?", 1.2)
+probe3 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-priority; echo EXIT3=$?", 1.2)
 assert "DENIED errno=1" in probe1 and "EXIT1=0" in probe1, f"Gate 3 stage_hw failed:\n{probe1}"
 assert "open(/dev/aegis/operator)->errno=1" in probe2 and "DCMD_AEGIS_CMD(/dev/aegis/intent)->rc=1" in probe2, f"Gate 3 operator probe failed:\n{probe2}"
-print("[PASS] Gate 3: Negative secpol EPERM matrix verified")
+assert "target=SCHED_FIFO:68 result=DENIED errno=1" in probe3 and "EXIT3=0" in probe3, f"Gate 3 priority probe failed:\n{probe3}"
+print("[PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified")
 
 sock = socket.create_connection(("127.0.0.1", telem_port), timeout=4.0)
 stream = sock.makefile("r")

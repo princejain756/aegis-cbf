@@ -357,7 +357,9 @@ static void step_control(int64_t now, double dt) {
         inhibit_driver_output(now);
         char d[156];
         snprintf(d, sizeof(d),
-                 "250 ms lease expired; actuator HOLD + 0 mW latch; epoch %llu revoked",
+                 g_arb.actuator_output_confirmed
+                     ? "250 ms lease expired; 0 mW confirmed latch; epoch %llu revoked"
+                     : "250 ms lease expired; cmd latch off (output unconfirmed); epoch %llu revoked",
                  (unsigned long long)pre_epoch);
         push_event(now, "drv_pci_stage", "LEASE_EXPIRED", "Inhibited", d);
     }
@@ -969,9 +971,10 @@ int main(int argc, char **argv) {
 
     struct sched_param sp;
     memset(&sp, 0, sizeof(sp));
-    sp.sched_priority = 22;
+    sp.sched_priority = 68;
     if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0) {
-        fprintf(stderr, "[safety_arbiter] note: SCHED_FIFO prio 22 restricted (%s)\n", strerror(errno));
+        perror("safety_arbiter sched_setscheduler(SCHED_FIFO, 68)");
+        return EXIT_FAILURE;
     }
 
     arb_slog_init();
@@ -996,7 +999,7 @@ int main(int argc, char **argv) {
     g_arb.min_cbf_h_mm = 100.0;
     g_arb.event_seq = 0u;
 
-    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT);
+    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY);
     if (chid == -1) {
         perror("ChannelCreate");
         return EXIT_FAILURE;
@@ -1065,7 +1068,7 @@ int main(int argc, char **argv) {
     }
 
     struct sigevent sev;
-    SIGEV_PULSE_INIT(&sev, self_coid, SIGEV_PULSE_PRIO_INHERIT, timer_code, 0);
+    SIGEV_PULSE_INIT(&sev, self_coid, 68, timer_code, 0);
     timer_t tid;
     if (timer_create(CLOCK_MONOTONIC, &sev, &tid) != 0) {
         perror("timer_create");

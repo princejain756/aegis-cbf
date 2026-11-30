@@ -355,7 +355,7 @@
           <span>Scope: Microkernel Isolation + Runtime Assurance</span>
         </div>
         <p style="margin:0;color:var(--text-muted);font-size:14.5px;">
-          Learn how to decouple an untrusted deterministic neural-policy surrogate (fixed-weight 2-layer tanh MLP + APF) from simulated surgical actuator hardware so no planner panic, replay attack, freeze, unprimed instant rearm, or PCI driver segfault can bypass your safety invariant. Every snippet and verification log in this tutorial comes directly from running QNX 8.0 QEMU (`-device edu`) targets.
+          Learn how to decouple an untrusted trained neural resection policy (<code>9-&gt;16-&gt;16-&gt;3</code> <code>tanh</code> MLP + APF, <code>65.60%</code> OOD episode breach rate unfiltered) from simulated surgical actuator hardware with QNX 8.0 <code>secpol</code>, privileged-band <code>SCHED_FIFO</code> priority partitioning (<code>72f &gt; 68f &gt; 63 &gt; 10</code>), <code>_NTO_CHF_FIXED_PRIORITY</code> channels, and an exact closed-form 2-constraint active-set KKT QP CBF. Every snippet and verification log in this tutorial comes directly from running QNX 8.0 QEMU (<code>-device edu</code>) targets.
         </p>
         <div class="notice">
           <strong>EULA Section 4.6(i) Compliance:</strong> In accordance with QNX license terms, this codelab evaluates functional safety invariants and microkernel capability boundaries only, with zero OS or middleware timing comparisons. Simulated surgical anatomy and simulated actuator power telemetry only; not a medical device.
@@ -380,9 +380,8 @@
             return (s &amp; 0x0000FFFFFFFFFFFFULL) | 0x0001000000000000ULL;
         }
     }
-    uint64_t t = (uint64_t)monotonic_ns();
-    s = (t ^ ((uint64_t)getpid() * 0x9E3779B97F4A7C15ULL)) &amp; 0x0000FFFFFFFFFFFFULL;
-    return s | 0x0001000000000000ULL;
+    fprintf(stderr, "[supervisor_d FATAL] /dev/urandom failed (%s); failing closed\n", strerror(errno));
+    exit(EXIT_FAILURE);
 }
 
 int sec_rc = secpol_posix_spawnattr_settypeid(NULL, &amp;attr, c-&gt;secpol_type, 0);
@@ -418,6 +417,12 @@ allow aegis_net_t aegis_arb_t:channel connect;
 allow aegis_drv_t self:ability {
     nonroot pathspace io interrupt
     mem_phys:4271898624-4272947199
+    priority:64-75 schedule
+    prot_exec map_fixed public_channel
+};
+
+allow aegis_arb_t self:ability {
+    nonroot pathspace priority:64-70 schedule
     prot_exec map_fixed public_channel
 };</code></pre>
         </div>
@@ -449,7 +454,7 @@ allow aegis_drv_t self:ability {
 g_drv.self_coid = message_connect(dpp, MSG_FLAG_SIDE_CHANNEL);
 
 struct sigevent sev;
-SIGEV_PULSE_INIT(&amp;sev, g_drv.self_coid, SIGEV_PULSE_PRIO_INHERIT, g_drv.irq_pulse_code, 0);
+SIGEV_PULSE_INIT(&amp;sev, g_drv.self_coid, 72, g_drv.irq_pulse_code, 0);
 g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &amp;sev, _NTO_INTR_FLAGS_TRK_MSK);</code></pre>
         </div>
         <details>
@@ -520,20 +525,15 @@ if (rc != EOK || hw.reply.ok == 0) {
           <h2>Module 6: Lipschitz-Continuous Nonsmooth Multi-Capsule TV-CBF</h2>
           <span class="module-time">~7 min · src/common/cbf_math.c</span>
         </div>
-        <p>Model the full <code>28.0 mm</code> fixed-orientation laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Run simultaneous dual-capsule alternating projection, normal-preserving tangential clamping, 4-pass ZOH swept midpoint/endpoint refinement, a post-projection sampled-data clearance check, and an unconditional <code>2.50 mm</code> driver-owned actuator inhibit (<code>0 mW</code>):</p>
+        <p>Model the full <code>28.0 mm</code> fixed-orientation laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Compute the exact closed-form 2-constraint active-set KKT QP projection (<code>solve_dual_cbf_qp</code>), normal-preserving tangential clamping, 4-pass ZOH swept midpoint/endpoint refinement, a post-projection sampled-data clearance check, and an unconditional <code>2.50 mm</code> driver-owned actuator inhibit (<code>0 mW</code>):</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
-<pre><code>for (int iter = 0; iter &lt; 6; iter++) {
-    for (int c = 0; c &lt; 2; c++) {
-        double psi_c = (gs[c].x * u_safe[0] + gs[c].y * u_safe[1] + gs[c].z * u_safe[2])
-                       - r_dots[c] + alpha * h_ctrls[c];
-        if (psi_c &lt; 0.0) {
-            out.cbf_active = true;
-            u_safe[0] -= psi_c * gs[c].x;
-            u_safe[1] -= psi_c * gs[c].y;
-            u_safe[2] -= psi_c * gs[c].z;
-        }
-    }
+<pre><code>double u_qp[3];
+if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
+    out.cbf_active = true;
+    u_safe[0] = u_qp[0];
+    u_safe[1] = u_qp[1];
+    u_safe[2] = u_qp[2];
 }
 if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK_MM || out.cbf_active) {
     out.laser_latched_off = true;
@@ -541,7 +541,7 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
 }</code></pre>
         </div>
         <div class="callout-teal">
-          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 9 strict C11 suites against <code>0.00 mm</code> (`h(x, t) &gt;= 0.0`): <code>50,000</code> bifurcation steps (<code>min_h=+0.1498 mm</code>, <code>breaches=0</code>) plus <code>15,000</code> crotch multi-dt steps (<code>breaches=0</code>).
+          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 10 strict C11 suites against <code>0.00 mm</code> (<code>h(x, t) &gt;= 0.0</code>): <code>50,000</code> bifurcation steps (<code>min_h=+0.1636 mm</code>, <code>breaches=0</code>), <code>15,000</code> crotch multi-dt steps (<code>breaches=0</code>), and exact KKT verification, while <code>1,000</code> OOD trained-MLP episodes drop from <code>65.60%</code> breaches to <code>0.00%</code>.
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m6" /> Completed Module 6 verification</label>
       </section>

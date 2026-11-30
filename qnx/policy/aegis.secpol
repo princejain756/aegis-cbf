@@ -28,15 +28,19 @@ allow aegis_drv_t self:ability {
     io
     interrupt
     mem_phys:4271898624-4272947199
+    priority:64-75
+    schedule
     prot_exec
     map_fixed
     public_channel
 };
 
-# Arbiter minimal pathspace + channel abilities
+# Arbiter minimal pathspace + channel + RT scheduling abilities
 allow aegis_arb_t self:ability {
     nonroot
     pathspace
+    priority:64-70
+    schedule
     prot_exec
     map_fixed
     public_channel

@@ -145,25 +145,67 @@ test("formatActuatorPowerState enforces explicit confirmation and feed freshness
 });
 
 test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject malformed/stale states", () => {
+  const validPacket = {
+    schema: 2,
+    boot_session: "0x1AF0B9D607C88",
+    elapsed_ms: 420,
+    motion_mode: "MOTION_INHIBITED",
+    tip_pos_mm: [0, 6.5, 0],
+    wall_witness_mm: [0, 3.2, 0],
+    intent_target_mm: [0, 6.5, 0],
+    raw_vel_mm_s: [0, 0, 0],
+    safe_vel_mm_s: [0, 0, 0],
+    signed_dist_mm: 3.1,
+    tip_clearance_mm: 3.1,
+    shaft_clearance_mm: 3.4,
+    cbf_h_mm: 1.1,
+    min_cbf_h_mm: 1.1,
+    cbf_psi: 4.95,
+    carotid_radius_mm: 3.2,
+    applied_laser_mw: 0,
+    authority_epoch: 0,
+    revoked_epoch: 0,
+    event_seq: 1,
+    total_control_ticks: 10,
+    lease_remaining_ms: 0,
+    boundary_breaches_count: 0,
+    cbf_projections_count: 0,
+    driver_recoveries_count: 0,
+    secpol_denials_count: 0,
+    lost_encoder_steps: 0,
+    ckpt_generation: 1,
+    driver_online: true,
+    actuator_output_confirmed: true,
+    laser_latched_off: true,
+    rearm_eligible: true,
+    cbf_active: false,
+    infeasible_hold: false,
+    planner_frozen: false,
+    ckpt_crc_valid: true,
+    edu_irq_attached: true,
+    events: [],
+    receipt: { request_id: "", prev_epoch: 0, new_epoch: 0, elapsed_ms: 0 },
+  };
+
+  assert.equal(isValidTelemetryPacket(validPacket), true);
   assert.equal(isValidTelemetryPacket({ error: "bad packet" }), false);
-  assert.equal(isValidTelemetryPacket({ schema: 2 }), false);
-  assert.equal(
-    isValidTelemetryPacket({
-      schema: 2,
-      boot_session: "0x1AF0",
-      motion_mode: "MOTION_INHIBITED",
-      tip_pos_mm: [0, 6.5, 0],
-      signed_dist_mm: 3.1,
-    }),
-    true
-  );
+  assert.equal(isValidTelemetryPacket({ gateway_error: "disallowed_cmd" }), false);
+  assert.equal(isValidTelemetryPacket({ schema: 2, boot_session: "x", motion_mode: "MOTION_INHIBITED", tip_pos_mm: [0, 6.5, 0], signed_dist_mm: 3.1 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, schema: 999 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, motion_mode: "UNKNOWN" }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, tip_pos_mm: ["invalid", null, {}] }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, raw_vel_mm_s: [0, 0] }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, tip_clearance_mm: Number.NaN }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, actuator_output_confirmed: "yes" }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, receipt: { request_id: "x" } }), false);
 
   assert.equal(formatViewportStatus(null, "unavailable"), "Not sampled");
-  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED" }, "unavailable"), "State unconfirmed");
-  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED" }, "delayed"), "Telemetry delayed");
-  assert.equal(formatViewportStatus({ driver_online: false, motion_mode: "MOTION_ALLOWED" }, "fresh"), "Driver offline");
-  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_INHIBITED" }, "fresh"), "Hold active");
-  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED" }, "fresh"), "Live 30 Hz");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED", actuator_output_confirmed: true }, "unavailable"), "State unconfirmed");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED", actuator_output_confirmed: true }, "delayed"), "Telemetry delayed");
+  assert.equal(formatViewportStatus({ driver_online: false, motion_mode: "MOTION_ALLOWED", actuator_output_confirmed: false }, "fresh"), "Driver offline");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_INHIBITED", actuator_output_confirmed: true }, "fresh"), "Hold active");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED", actuator_output_confirmed: false }, "fresh"), "Output unconfirmed");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED", actuator_output_confirmed: true }, "fresh"), "Live 30 Hz");
 
   assert.equal(formatHeaderEpoch(null, "unavailable"), "EPOCH NOT SAMPLED");
   assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_ALLOWED", revoked_epoch: 0, authority_epoch: 2 }, "delayed"), "EPOCH UNCONFIRMED");

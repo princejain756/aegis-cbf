@@ -199,6 +199,11 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
 
         {tab === "pci_bar0" && (
           <div className="flex flex-col gap-4">
+            {snapshot && freshness !== "fresh" && (
+              <div className="rounded border border-[#8A5A00]/35 bg-[#8A5A00]/8 px-2.5 py-1.5 text-[11px] font-medium text-[#8A5A00] dark:text-[#E0AE58]">
+                Stale telemetry: values below are last observed, not live.
+              </div>
+            )}
             <div className="text-[12px] text-[var(--text-muted)]">
               PCI BDF 0:2.0 (<span className="numeral">0x1234:0x11e8</span>) MMIO BAR0 via{" "}
               <span className="numeral">mmap_device_memory()</span>
@@ -221,7 +226,7 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
                   <td className="py-2 pr-2">{bar0Id.expected}</td>
                   <td className="py-2 pr-2">{bar0Id.observed}</td>
                   <td className={`py-2 font-sans font-semibold ${statusClass(bar0Id.status)}`}>
-                    {bar0Id.status}
+                    {snapshot && freshness !== "fresh" ? `${bar0Id.status} (stale)` : bar0Id.status}
                   </td>
                 </tr>
                 <tr>
@@ -230,7 +235,7 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
                   <td className="py-2 pr-2">{bar0Live.expected}</td>
                   <td className="py-2 pr-2">{bar0Live.observed}</td>
                   <td className={`py-2 font-sans font-semibold ${statusClass(bar0Live.status)}`}>
-                    {bar0Live.status}
+                    {snapshot && freshness !== "fresh" ? `${bar0Live.status} (stale)` : bar0Live.status}
                   </td>
                 </tr>
                 <tr>
@@ -245,7 +250,13 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
                         : "text-[var(--text-meta)]"
                     }`}
                   >
-                    {snapshot?.edu_irq_attached ? "Attached" : "Offline"}
+                    {!snapshot
+                      ? "Not sampled"
+                      : freshness !== "fresh"
+                        ? `${snapshot.edu_irq_attached ? "Attached" : "Offline"} (stale)`
+                        : snapshot.edu_irq_attached
+                          ? "Attached"
+                          : "Offline"}
                   </td>
                 </tr>
                 <tr>
@@ -255,10 +266,16 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
                   <td className="py-2 pr-2">
                     {snapshot
                       ? `${snapshot.edu_irq_raised_count} / ${snapshot.edu_irq_handled_count}`
-                      : "0 / 0"}
+                      : "Not sampled"}
                   </td>
                   <td className="py-2 font-sans text-[var(--text-muted)]">
-                    {snapshot?.driver_online ? "Active" : "Held"}
+                    {!snapshot
+                      ? "Not sampled"
+                      : freshness !== "fresh"
+                        ? `${snapshot.driver_online ? "Active" : "Held"} (stale)`
+                        : snapshot.driver_online
+                          ? "Active"
+                          : "Held"}
                   </td>
                 </tr>
               </tbody>
@@ -270,7 +287,9 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-[var(--text-muted)]">Driver recoveries observed</span>
-                <span className="numeral font-semibold">{snapshot?.driver_recoveries_count ?? 0}</span>
+                <span className="numeral font-semibold">
+                  {snapshot ? snapshot.driver_recoveries_count : "Not sampled"}
+                </span>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-[var(--text-muted)]">CRC32 slot status</span>
@@ -294,20 +313,23 @@ export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onEx
               EULA §4.6(i) scope: application correctness invariants only; zero OS timing or latency benchmarks.
             </div>
             <pre className="numeral text-[12px] leading-[18px] bg-[var(--bg-subtle)] p-3 rounded-md overflow-x-auto">
-              {[
-                `source=${snapshot?.source ?? "disconnected"} boot=${snapshot?.boot_session || "not_sampled"} epoch=${snapshot?.authority_epoch ?? 0} seq=${snapshot?.event_seq ?? 0}`,
-                `planner_mode=${snapshot?.planner_mode ?? "unknown"} (${snapshot?.planner_mode_label ?? "Not sampled"})`,
-                `planner_seq=${snapshot?.last_planner_seq ?? 0} actuated_seq=${snapshot?.last_actuated_seq ?? 0}`,
-                `raw_vel=[${(snapshot?.raw_vel_mm_s ?? [0, 0, 0]).map((v) => v.toFixed(2)).join(", ")}] mm/s`,
-                `safe_vel=[${(snapshot?.safe_vel_mm_s ?? [0, 0, 0]).map((v) => v.toFixed(2)).join(", ")}] mm/s`,
-                `tip_d=${snapshot ? snapshot.tip_clearance_mm.toFixed(3) : "0.000"} shaft_d=${snapshot ? snapshot.shaft_clearance_mm.toFixed(3) : "0.000"} branch=${snapshot?.active_branch ?? "--"}`,
-                `cbf_h=${snapshot ? snapshot.cbf_h_mm.toFixed(3) : "0.000"} min_h=${snapshot ? snapshot.min_cbf_h_mm.toFixed(3) : "0.000"} psi=${snapshot ? snapshot.cbf_psi.toFixed(3) : "0.000"}`,
-                `irq_vector=${snapshot?.edu_irq_vector ?? 0} raised=${snapshot?.edu_irq_raised_count ?? 0} handled=${snapshot?.edu_irq_handled_count ?? 0}`,
-                `ckpt_gen=${snapshot?.ckpt_generation ?? 0} ckpt_crc=${snapshot?.ckpt_crc_valid ? "valid" : "invalid"} lost_steps=${snapshot?.lost_encoder_steps ?? 0}`,
-                `stale_epochs_rejected=${snapshot?.stale_epochs_rejected ?? 0} lease_expiries=${snapshot?.lease_expiries_count ?? 0}`,
-                `driver_recoveries=${snapshot?.driver_recoveries_count ?? 0} secpol_denials=${snapshot?.secpol_denials_count ?? 0} errno=${snapshot?.last_secpol_errno ?? 0}`,
-                `role_denials=${snapshot?.arbiter_role_denials_count ?? 0} rearm_rejected=${snapshot?.rearm_rejections_count ?? 0}`,
-              ].join("\n")}
+              {snapshot
+                ? [
+                    `freshness=${freshness} confirmed=${snapshot.actuator_output_confirmed === true}`,
+                    `source=${snapshot.source} boot=${snapshot.boot_session} epoch=${snapshot.authority_epoch} seq=${snapshot.event_seq}`,
+                    `planner_mode=${snapshot.planner_mode} (${snapshot.planner_mode_label})`,
+                    `planner_seq=${snapshot.last_planner_seq} actuated_seq=${snapshot.last_actuated_seq}`,
+                    `raw_vel=[${snapshot.raw_vel_mm_s.map((v) => v.toFixed(2)).join(", ")}] mm/s`,
+                    `safe_vel=[${snapshot.safe_vel_mm_s.map((v) => v.toFixed(2)).join(", ")}] mm/s`,
+                    `tip_d=${snapshot.tip_clearance_mm.toFixed(3)} shaft_d=${snapshot.shaft_clearance_mm.toFixed(3)} branch=${snapshot.active_branch}`,
+                    `cbf_h=${snapshot.cbf_h_mm.toFixed(3)} min_h=${snapshot.min_cbf_h_mm.toFixed(3)} psi=${snapshot.cbf_psi.toFixed(3)}`,
+                    `irq_vector=${snapshot.edu_irq_vector} raised=${snapshot.edu_irq_raised_count} handled=${snapshot.edu_irq_handled_count}`,
+                    `ckpt_gen=${snapshot.ckpt_generation} ckpt_crc=${snapshot.ckpt_crc_valid ? "valid" : "invalid"} lost_steps=${snapshot.lost_encoder_steps}`,
+                    `stale_epochs_rejected=${snapshot.stale_epochs_rejected} lease_expiries=${snapshot.lease_expiries_count}`,
+                    `driver_recoveries=${snapshot.driver_recoveries_count} secpol_denials=${snapshot.secpol_denials_count} errno=${snapshot.last_secpol_errno}`,
+                    `role_denials=${snapshot.arbiter_role_denials_count ?? 0} rearm_rejected=${snapshot.rearm_rejections_count ?? 0}`,
+                  ].join("\n")
+                : "Telemetry not sampled."}
             </pre>
           </div>
         )}

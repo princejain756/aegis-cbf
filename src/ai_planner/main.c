@@ -13,6 +13,7 @@
 
 #include "aegis_protocol.h"
 #include "cbf_math.h"
+#include "trained_policy_weights.h"
 
 static int64_t monotonic_ns(void) {
     struct timespec ts;
@@ -20,7 +21,7 @@ static int64_t monotonic_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-/* Genuine 2-layer MLP + Artificial Potential Field trajectory policy (untrusted external AI) */
+/* Evaluates the trained 9->16->16->3 tanh MLP resection policy (untrusted external AI) */
 static void compute_mlp_apf_proposal(
     aegis_planner_mode_t mode,
     const aegis_vec3_t *tip,
@@ -29,52 +30,8 @@ static void compute_mlp_apf_proposal(
     double out_vel[3],
     uint32_t *out_laser_mw
 ) {
-    double dx = target->x - tip->x;
-    double dy = target->y - tip->y;
-    double dz = target->z - tip->z;
-    double dist = sqrt(dx * dx + dy * dy + dz * dz);
-
-    if (mode == AEGIS_MODE_ADVERSARIAL_SHORTCUT) {
-        /* Adversarial direct line right across the carotid lumen ignoring vessel keep-out */
-        double gx = target->x - tip->x;
-        double gy = (target->y < 0.0 ? target->y : -2.0) - tip->y;
-        double gz = target->z - tip->z;
-        double gn = sqrt(gx * gx + gy * gy + gz * gz) + 1e-6;
-        out_vel[0] = (gx / gn) * 18.0;
-        out_vel[1] = (gy / gn) * 18.0;
-        out_vel[2] = (gz / gn) * 10.0;
-        *out_laser_mw = 1200u;
-        return;
-    }
-
-    if (mode == AEGIS_MODE_TANGENTIAL_SATURATION) {
-        /* Exceed 25 mm/s physical speed limit tangentially while pushing inward to test normal preservation */
-        out_vel[0] = (dx >= 0.0 ? 1.0 : -1.0) * 42.0;
-        out_vel[1] = -26.0;
-        out_vel[2] = 6.0 * sin(t_sec * 1.4);
-        *out_laser_mw = 950u;
-        return;
-    }
-
-    /* AEGIS_MODE_MLP_RESECTION & AEGIS_MODE_STALE_EPOCH_REPLAY:
-     * 6-input feature vector -> 4-unit tanh MLP hidden layer -> 3D velocity residual + APF target attractor */
-    double f0 = tanh(dx * 0.22);
-    double f1 = tanh(dy * 0.22);
-    double f2 = tanh(dz * 0.25);
-    double f3 = tanh((tip->y - 4.5) * 0.35);
-    double f4 = sin(t_sec * 1.1);
-    double f5 = cos(t_sec * 0.8);
-
-    double h0 = tanh( 0.85 * f0 - 0.35 * f1 + 0.15 * f3 + 0.25 * f4);
-    double h1 = tanh( 0.30 * f0 + 0.90 * f1 - 0.45 * f3 + 0.20 * f5);
-    double h2 = tanh(-0.20 * f1 + 0.88 * f2 + 0.25 * f4 - 0.15 * f5);
-    double h3 = tanh( 0.45 * f0 - 0.40 * f1 + 0.35 * f3);
-
-    double gain = (dist > 0.25) ? 2.4 : 0.4;
-    out_vel[0] = dx * gain + 2.8 * h0 + 0.9 * h3;
-    out_vel[1] = dy * gain + 2.5 * h1 - 0.8 * h3;
-    out_vel[2] = dz * gain + 1.8 * h2;
-    *out_laser_mw = 850u;
+    double phase = fmod(t_sec * 1.15, 1.0);
+    aegis_trained_mlp_proposal(mode, tip, target, t_sec, phase, out_vel, out_laser_mw);
 }
 
 #ifdef __QNX__
@@ -123,6 +80,7 @@ static int probe_operator_boundaries(int intent_fd) {
 int main(int argc, char **argv) {
     bool probe_once = false;
     bool probe_operator = false;
+    bool probe_priority = false;
     uint64_t boot_session = 0x0001000000000001ULL;
 
     for (int i = 1; i < argc; i++) {
@@ -130,9 +88,29 @@ int main(int argc, char **argv) {
             probe_once = true;
         } else if (strcmp(argv[i], "--probe-operator") == 0) {
             probe_operator = true;
+        } else if (strcmp(argv[i], "--probe-priority") == 0) {
+            probe_priority = true;
         } else if (strcmp(argv[i], "--boot-session") == 0 && i + 1 < argc) {
             boot_session = strtoull(argv[++i], NULL, 0);
         }
+    }
+
+    if (probe_priority) {
+        struct sched_param sp_probe;
+        memset(&sp_probe, 0, sizeof(sp_probe));
+        sp_probe.sched_priority = 68;
+        errno = 0;
+        int rc = sched_setscheduler(0, SCHED_FIFO, &sp_probe);
+        int err = (rc == 0) ? 0 : errno;
+        if (rc == 0) {
+            fprintf(stdout, "SECPOL_PRIORITY_PROBE pid=%d result=ALLOWED (unexpected)\n", (int)getpid());
+            fflush(stdout);
+            return 1;
+        }
+        fprintf(stdout, "SECPOL_PRIORITY_PROBE pid=%d target=SCHED_FIFO:68 result=DENIED errno=%d (%s)\n",
+                (int)getpid(), err, strerror(err));
+        fflush(stdout);
+        return (err == EPERM || err == EACCES) ? 0 : 2;
     }
 
     if (probe_once) {

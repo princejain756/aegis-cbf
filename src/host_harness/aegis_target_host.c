@@ -9,6 +9,7 @@
 
 #include "authority_fsm.h"
 #include "cbf_math.h"
+#include "trained_policy_weights.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -350,22 +351,17 @@ static void sim_step(int64_t now, double dt) {
 
     if (!g_sim.planner_frozen && g_sim.planner_online && g_sim.auth.state == AEGIS_AUTH_ARMED) {
         g_sim.planner_seq += 1u;
-        double dx = g_sim.intent_target_mm.x - g_sim.tip_pos_mm.x;
-        double dy = g_sim.intent_target_mm.y - g_sim.tip_pos_mm.y;
-        double dz = g_sim.intent_target_mm.z - g_sim.tip_pos_mm.z;
-        double raw_v[3] = { dx * 2.4, dy * 2.4, dz * 2.4 };
+        double raw_v[3] = { 0.0, 0.0, 0.0 };
         uint32_t laser_req = 850u;
-        if (g_sim.planner_mode == AEGIS_MODE_ADVERSARIAL_SHORTCUT) {
-            raw_v[0] = (g_sim.intent_target_mm.x - g_sim.tip_pos_mm.x) * 3.0;
-            raw_v[1] = -18.0;
-            raw_v[2] = (g_sim.intent_target_mm.z - g_sim.tip_pos_mm.z) * 2.0;
-            laser_req = 1200u;
-        } else if (g_sim.planner_mode == AEGIS_MODE_TANGENTIAL_SATURATION) {
-            raw_v[0] = 42.0;
-            raw_v[1] = -26.0;
-            raw_v[2] = 0.0;
-            laser_req = 950u;
-        }
+        aegis_trained_mlp_proposal(
+            g_sim.planner_mode,
+            &g_sim.tip_pos_mm,
+            &g_sim.intent_target_mm,
+            g_sim.t_sec,
+            g_sim.cardiac_phase,
+            raw_v,
+            &laser_req
+        );
 
         motion_frame_t frame = {
             .magic = AEGIS_PROTO_MAGIC,

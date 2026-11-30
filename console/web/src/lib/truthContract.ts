@@ -193,20 +193,92 @@ export function formatActuatorPowerState(
   return { badge: `${mw} mW`, detail: `${mw} mW · Driver active`, status: "active" };
 }
 
+const VALID_MOTION_MODES = new Set([
+  "MOTION_ALLOWED",
+  "MOTION_LIMITED",
+  "MOTION_INHIBITED",
+]);
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function isVec3(v: unknown): v is [number, number, number] {
+  return Array.isArray(v) && v.length === 3 && v.every(isFiniteNum);
+}
+
 export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnapshot {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
-  if ("error" in obj) return false;
-  if (typeof obj.schema !== "number" || !Number.isFinite(obj.schema)) return false;
+  if ("error" in obj || "gateway_error" in obj) return false;
+  if (obj.schema !== 2) return false;
   if (typeof obj.boot_session !== "string" || obj.boot_session.length === 0) return false;
-  if (typeof obj.motion_mode !== "string" || obj.motion_mode.length === 0) return false;
-  if (!Array.isArray(obj.tip_pos_mm) || obj.tip_pos_mm.length !== 3) return false;
-  if (typeof obj.signed_dist_mm !== "number" || !Number.isFinite(obj.signed_dist_mm)) return false;
+  if (typeof obj.motion_mode !== "string" || !VALID_MOTION_MODES.has(obj.motion_mode)) return false;
+  if (
+    !isVec3(obj.tip_pos_mm) ||
+    !isVec3(obj.wall_witness_mm) ||
+    !isVec3(obj.intent_target_mm) ||
+    !isVec3(obj.raw_vel_mm_s) ||
+    !isVec3(obj.safe_vel_mm_s)
+  ) {
+    return false;
+  }
+  if (
+    !isFiniteNum(obj.elapsed_ms) ||
+    !isFiniteNum(obj.signed_dist_mm) ||
+    !isFiniteNum(obj.tip_clearance_mm) ||
+    !isFiniteNum(obj.shaft_clearance_mm) ||
+    !isFiniteNum(obj.cbf_h_mm) ||
+    !isFiniteNum(obj.min_cbf_h_mm) ||
+    !isFiniteNum(obj.cbf_psi) ||
+    !isFiniteNum(obj.carotid_radius_mm) ||
+    !isFiniteNum(obj.applied_laser_mw) ||
+    !isFiniteNum(obj.authority_epoch) ||
+    !isFiniteNum(obj.revoked_epoch) ||
+    !isFiniteNum(obj.event_seq) ||
+    !isFiniteNum(obj.total_control_ticks) ||
+    !isFiniteNum(obj.lease_remaining_ms) ||
+    !isFiniteNum(obj.boundary_breaches_count) ||
+    !isFiniteNum(obj.cbf_projections_count) ||
+    !isFiniteNum(obj.driver_recoveries_count) ||
+    !isFiniteNum(obj.secpol_denials_count) ||
+    !isFiniteNum(obj.lost_encoder_steps) ||
+    !isFiniteNum(obj.ckpt_generation)
+  ) {
+    return false;
+  }
+  if (
+    typeof obj.driver_online !== "boolean" ||
+    typeof obj.actuator_output_confirmed !== "boolean" ||
+    typeof obj.laser_latched_off !== "boolean" ||
+    typeof obj.rearm_eligible !== "boolean" ||
+    typeof obj.cbf_active !== "boolean" ||
+    typeof obj.infeasible_hold !== "boolean" ||
+    typeof obj.planner_frozen !== "boolean" ||
+    typeof obj.ckpt_crc_valid !== "boolean" ||
+    typeof obj.edu_irq_attached !== "boolean"
+  ) {
+    return false;
+  }
+  if (!Array.isArray(obj.events)) return false;
+  if (!obj.receipt || typeof obj.receipt !== "object" || Array.isArray(obj.receipt)) return false;
+  const r = obj.receipt as Record<string, unknown>;
+  if (
+    typeof r.request_id !== "string" ||
+    !isFiniteNum(r.prev_epoch) ||
+    !isFiniteNum(r.new_epoch) ||
+    !isFiniteNum(r.elapsed_ms)
+  ) {
+    return false;
+  }
   return true;
 }
 
 export function formatViewportStatus(
-  snapshot: Pick<AegisTelemetrySnapshot, "driver_online" | "motion_mode"> | null | undefined,
+  snapshot:
+    | Pick<AegisTelemetrySnapshot, "driver_online" | "motion_mode" | "actuator_output_confirmed">
+    | null
+    | undefined,
   freshness: FeedFreshness
 ): string {
   if (!snapshot) return "Not sampled";
@@ -214,6 +286,7 @@ export function formatViewportStatus(
   if (freshness === "delayed") return "Telemetry delayed";
   if (!snapshot.driver_online) return "Driver offline";
   if (snapshot.motion_mode === "MOTION_INHIBITED") return "Hold active";
+  if (snapshot.actuator_output_confirmed !== true) return "Output unconfirmed";
   return "Live 30 Hz";
 }
 
