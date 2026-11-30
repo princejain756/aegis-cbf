@@ -106,11 +106,11 @@ Injected `kill -11 487440` (`SIGSEGV`) into the live PCI stage driver:
 
 ## Gate 5: Live Surgical Console Connected to QNX 8.0 QEMU Target
 
-Streamed live NDJSON telemetry (`"source":"qnx_8_0_qemu_target"`) from QNX 8.0 `io-sock` (`telemetry_gw` `:8080`) over an SSH tunnel into `console/gateway/server.mjs` and the production React workstation UI, captured in [live_qnx8_qemu_verified.png](../mockups/live_qnx8_qemu_verified.png):
+Streamed live NDJSON telemetry (`"source":"qnx_8_0_qemu_target"`) from QNX 8.0 `io-sock` (`telemetry_gw` `:8080`) over an SSH tunnel into `console/gateway/server.mjs` and the production React workstation UI (right after triggering two live `secpol` exploit probes), captured in [live_qnx8_qemu_verified.png](../mockups/live_qnx8_qemu_verified.png):
 
-- Header status: `AEGIS-CBF | QNX 8.0 QEMU Target · Non-Clinical | BOOT 0x0041 | EPOCH 3 ACTIVE | EVT #1808`
-- Live process lineage displayed: `Planner PID 487444`, `Arbiter PID 487443`, `PCI driver 487440 -> 880656` (respawned cleanly)
-- Safety invariants verified on screen: `Boundary breaches: 0`, `secpol EACCES blocks: 1`, `Checkpoint delta: 0 steps`, `Applied clearance d(x): 2.31 mm`, `CBF margin h(x): +0.31 mm`, `Sim actuator power: 0 mW`
+- Header status: `AEGIS-CBF | QNX 8.0 QEMU Target · Non-Clinical | BOOT 0x0041 | EPOCH 1 ACTIVE | EVT #1804`
+- Live process lineage displayed: `Planner PID 512019 (Active)`, `Arbiter PID 512016 (CBF active)`, `PCI driver PID 512014 (Online)`
+- Safety invariants verified on screen: `Boundary breaches: 0`, `secpol EACCES blocks: 2`, `Checkpoint delta: 0 steps`, `CBF control ticks: 1,486`, `Applied clearance d(x): 2.23 mm`, `CBF margin h(x): +0.23 mm`, `Session min h(x): +1.91 mm`, `Sim actuator power: 0 mW · Latch shut` (`<video>` `readyState: 4`)
 
 ---
 
