@@ -30,6 +30,7 @@ export interface BarrierSample {
   tip_clearance_mm: number;
   shaft_clearance_mm: number;
   applied_laser_mw: number;
+  actuator_output_confirmed: boolean;
   cbf_active: boolean;
   infeasible_hold: boolean;
 }

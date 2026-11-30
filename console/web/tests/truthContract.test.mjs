@@ -83,7 +83,7 @@ test("formatActiveBranch translates numeric C enum 0/1 and tip vs shaft clearanc
   assert.deepEqual(formatActiveBranch(null), { label: "Not sampled", badge: "" });
 });
 
-test("formatActuatorPowerState distinguishes confirmed 0 mW from unconfirmed IPC loss", () => {
+test("formatActuatorPowerState enforces explicit confirmation and feed freshness", () => {
   assert.deepEqual(
     formatActuatorPowerState({
       applied_laser_mw: 0,
@@ -94,13 +94,40 @@ test("formatActuatorPowerState distinguishes confirmed 0 mW from unconfirmed IPC
   );
   assert.deepEqual(
     formatActuatorPowerState({
+      applied_laser_mw: 0,
+      laser_latched_off: true,
+      actuator_output_confirmed: undefined,
+    }),
+    {
+      badge: "Output Unconfirmed",
+      detail: "Inhibit requested · Output unconfirmed",
+      status: "unconfirmed",
+    }
+  );
+  assert.deepEqual(
+    formatActuatorPowerState({
       applied_laser_mw: 850,
       laser_latched_off: true,
       actuator_output_confirmed: false,
     }),
     {
       badge: "Output Unconfirmed",
-      detail: "Last 850 mW · IPC lost (unconfirmed)",
+      detail: "Last 850 mW · Output unconfirmed",
+      status: "unconfirmed",
+    }
+  );
+  assert.deepEqual(
+    formatActuatorPowerState(
+      {
+        applied_laser_mw: 850,
+        laser_latched_off: false,
+        actuator_output_confirmed: true,
+      },
+      "delayed"
+    ),
+    {
+      badge: "Output Unconfirmed",
+      detail: "Telemetry stale · Output unconfirmed",
       status: "unconfirmed",
     }
   );
@@ -118,17 +145,20 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
   const srcRoot = path.resolve(import.meta.dirname, "../src");
   const authority = fs.readFileSync(path.join(srcRoot, "components/AuthorityCard.tsx"), "utf8");
   const drawer = fs.readFileSync(path.join(srcRoot, "components/TraceDrawer.tsx"), "utf8");
+  const chart = fs.readFileSync(path.join(srcRoot, "components/BarrierStripChart.tsx"), "utf8");
   const app = fs.readFileSync(path.join(srcRoot, "App.tsx"), "utf8");
 
   assert.equal(authority.includes('key="disarm-cta"'), true);
   assert.equal(authority.includes('key="rearm-cta"'), true);
   assert.equal(authority.includes("lastArmedAtRef"), true);
+  assert.equal(authority.includes("hold active"), false);
+  assert.equal(chart.includes(': "0 mW"'), false);
   assert.equal(authority.includes("min_clearance_mm"), false);
   assert.equal(authority.includes("0x0041"), false);
   assert.equal(drawer.includes("0x0041"), false);
   assert.equal(app.includes("0x0041"), false);
   assert.equal(drawer.includes("BAR0 0x010000ED match · checkpoint delta 0 steps"), false);
-  for (const text of [authority, drawer, app]) {
+  for (const text of [authority, drawer, chart, app]) {
     assert.equal(/[—–]/.test(text), false, "No em or en dashes allowed in UI copy");
   }
 });

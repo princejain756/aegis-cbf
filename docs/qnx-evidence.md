@@ -93,7 +93,7 @@ After trusted server-side 872 ms hold (`rearm_begin -> rearm`, `req=verify-qnx-1
 
 ## Gate 5 & Gate 5b: `SIGSEGV` Fault Containment, Autonomous Watchdog (`SIGSTOP`) & CRC32 Recovery
 
-Injecting `kill -11 503824` into live `drv_pci_stage` triggers bounded `devctl_timeout` disconnect handling (`cmd latch off (output unconfirmed)` with `actuator_output_confirmed=false`), double-buffered CRC32 shared-memory recovery (`lost=0`), and confirmed `0 mW` inhibit upon replacement respawn (`pid=806928`) held until explicit 839 ms operator rearm (`verify-qnx-2`). Then suspending `safety_arbiter pid=503827` via `kill -STOP` while laser power is active (`850 mW`) proves `drv_pci_stage` autonomously drops output to `0 mW` (`AUTONOMOUS_LEASE_INHIBIT`) when its `200 ms` motion lease expires:
+Injecting `kill -11 503824` into live `drv_pci_stage` triggers bounded `devctl_timeout` disconnect handling (`cmd latch off (output unconfirmed)` with `actuator_output_confirmed=false`), double-buffered CRC32 shared-memory recovery (`lost=0`), and confirmed `0 mW` inhibit upon replacement respawn (`pid=806928`) held until explicit 839 ms operator rearm (`verify-qnx-2`). Then suspending `safety_arbiter pid=503827` via `kill -STOP` while laser power is active (`850 mW`) proves `drv_pci_stage`'s `100 ms` periodic watchdog timer detects expiration of the `200 ms` frame lease (`250 ms` protocol ceiling) and autonomously latches output to `0 mW` (`AUTONOMOUS_LEASE_INHIBIT` within `<= 300 ms` of arbiter suspension):
 
 ```text
 [safety_arbiter pid=503827] [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=503824 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked

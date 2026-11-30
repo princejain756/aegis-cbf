@@ -136,6 +136,7 @@ export function App() {
           <BarrierStripChart
             history={history}
             latest={history.length > 0 ? history[history.length - 1] : null}
+            freshness={freshness}
           />
         </div>
 

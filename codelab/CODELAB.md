@@ -212,7 +212,7 @@ Inside a sourced QNX SDP 8.0 environment, build, rebuild the QEMU image, boot QE
 ```bash
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
-cd /path/to/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build
+(cd /path/to/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build)
 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```

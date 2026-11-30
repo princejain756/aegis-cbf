@@ -557,10 +557,10 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
 <pre><code># 1. Host C11 invariants + daemon schema v2 + UI truthContract tests
 ./scripts/verify-gates.sh --mode host
 
-# 2. Cross-compile QNX 8.0 ELF binaries + rebuild secure QEMU image
+# 2. Cross-compile QNX 8.0 ELF binaries + rebuild secure QEMU image (stay in repo root)
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
-cd /path/to/qemu-vm &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build
+(cd /path/to/qemu-vm &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build)
 
 # 3. Boot QEMU and run live QNX Gates 1 to 5b
 ./scripts/run-qemu.sh --background

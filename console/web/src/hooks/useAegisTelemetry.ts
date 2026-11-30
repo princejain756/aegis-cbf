@@ -67,6 +67,7 @@ export function useAegisTelemetry() {
             tip_clearance_mm: data.tip_clearance_mm ?? data.signed_dist_mm,
             shaft_clearance_mm: data.shaft_clearance_mm ?? data.signed_dist_mm,
             applied_laser_mw: data.applied_laser_mw,
+            actuator_output_confirmed: data.actuator_output_confirmed === true,
             cbf_active: Boolean(data.cbf_active),
             infeasible_hold: Boolean(data.infeasible_hold),
           };

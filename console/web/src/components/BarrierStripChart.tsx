@@ -1,15 +1,16 @@
 import { useEffect, useRef } from "react";
-import type { BarrierSample } from "../types/telemetry";
+import type { BarrierSample, FeedFreshness } from "../types/telemetry";
 import { formatMmSigned, formatMw } from "../lib/displayLabels";
 
 interface BarrierStripChartProps {
   history: BarrierSample[];
   latest: BarrierSample | null;
+  freshness?: FeedFreshness;
 }
 
 const HEIGHT_PX = 78;
 
-export function BarrierStripChart({ history, latest }: BarrierStripChartProps) {
+export function BarrierStripChart({ history, latest, freshness = "fresh" }: BarrierStripChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -99,10 +100,11 @@ export function BarrierStripChart({ history, latest }: BarrierStripChartProps) {
         const count = history.length;
         const stepX = plotW / Math.max(1, count - 1);
 
-        // Laser output bar along bottom band (up to 16 px high)
+        // Laser output bar along bottom band (up to 16 px high, confirmed samples only)
         ctx.fillStyle = laserColor;
         const barW = Math.max(1.5, stepX * 0.9);
         for (let i = 0; i < count; i++) {
+          if (history[i].actuator_output_confirmed !== true) continue;
           const mw = Math.max(0, Math.min(1000, history[i].applied_laser_mw));
           if (mw <= 0) continue;
           const x = padL + i * stepX;
@@ -193,7 +195,11 @@ export function BarrierStripChart({ history, latest }: BarrierStripChartProps) {
           <span className="hidden sm:inline-flex items-center gap-1 numeral">
             <span className="h-1.5 w-3 rounded-sm bg-[#0E7490]/40 dark:bg-[#38BDF8]/40" />
             R(t): {latest ? `${latest.carotid_radius_mm.toFixed(2)} mm` : "--"} · Laser:{" "}
-            {latest ? formatMw(latest.applied_laser_mw) : "0 mW"}
+            {!latest
+              ? "Not sampled"
+              : freshness !== "fresh" || latest.actuator_output_confirmed !== true
+                ? "Unconfirmed"
+                : formatMw(latest.applied_laser_mw)}
           </span>
         </div>
         <span className="numeral text-[10px]">

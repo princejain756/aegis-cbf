@@ -274,14 +274,22 @@ for _ in range(120):
 assert rearm_ok and armed_snap is not None, "Gate 5 explicit operator rearm did not restore active authority"
 print(f"[PASS] Gate 5: SIGSEGV pid {drv_pid_initial} -> {held_snap['driver_pid']}, 0 lost steps, CRC valid, held until rearm")
 
-# Gate 5b: Suspend safety_arbiter (SIGSTOP) while laser active (>0 mW) and prove drv_pci_stage autonomous 100ms lease watchdog fires
+# Gate 5b: Suspend safety_arbiter (SIGSTOP) while laser active (>0 mW) and prove drv_pci_stage autonomous lease watchdog fires
 arb_pid = armed_snap["arbiter_pid"]
+drv_pid_new = held_snap["driver_pid"]
 pre_mw = armed_snap["applied_laser_mw"]
-run_cmd(f"kill -STOP {arb_pid}", 0.5)
-time.sleep(0.55)
-wdog_log = run_cmd("slog2info | grep AUTONOMOUS_LEASE_INHIBIT | tail -n 5; grep AUTONOMOUS_LEASE_INHIBIT /tmp/aegis_verify.log | tail -n 5", 1.0)
-assert "AUTONOMOUS_LEASE_INHIBIT" in wdog_log, f"Gate 5b failed: driver did not autonomously inhibit while arbiter stopped:\n{wdog_log}"
-run_cmd(f"kill -CONT {arb_pid}", 0.5)
+pre_wdog = run_cmd(f"slog2info | grep -c 'aegis_drv_pci.{drv_pid_new}.*AUTONOMOUS_LEASE_INHIBIT' || true", 0.7)
+pre_cnt = max([int(x) for x in pre_wdog.splitlines() if x.strip().isdigit()] + [0])
+try:
+    run_cmd(f"kill -STOP {arb_pid}", 0.5)
+    time.sleep(0.55)
+    post_wdog = run_cmd(f"slog2info | grep -c 'aegis_drv_pci.{drv_pid_new}.*AUTONOMOUS_LEASE_INHIBIT' || true", 0.8)
+    post_cnt = max([int(x) for x in post_wdog.splitlines() if x.strip().isdigit()] + [0])
+    wdog_line = run_cmd(f"slog2info | grep 'aegis_drv_pci.{drv_pid_new}' | grep AUTONOMOUS_LEASE_INHIBIT | tail -n 3", 0.8)
+    assert post_cnt > pre_cnt and f"aegis_drv_pci.{drv_pid_new}" in wdog_line, \
+        f"Gate 5b failed: no new PID-scoped AUTONOMOUS_LEASE_INHIBIT event (pre={pre_cnt}, post={post_cnt}):\n{wdog_line}"
+finally:
+    run_cmd(f"kill -CONT {arb_pid}", 0.5)
 post_wdog_ok = False
 for _ in range(60):
     snap = json.loads(stream.readline())
@@ -289,7 +297,7 @@ for _ in range(60):
         post_wdog_ok = True
         break
 assert post_wdog_ok, "Gate 5b failed: arbiter did not confirm 0 mW inhibit after SIGCONT"
-print(f"[PASS] Gate 5b: Autonomous driver lease watchdog inhibited {pre_mw} mW -> 0 mW while safety_arbiter pid={arb_pid} was SIGSTOPped")
+print(f"[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid={drv_pid_new}) inhibited {pre_mw} mW -> 0 mW while safety_arbiter pid={arb_pid} was SIGSTOPped")
 
 sock.close()
 ser.close()

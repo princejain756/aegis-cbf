@@ -165,16 +165,24 @@ export function formatActuatorPowerState(
         "applied_laser_mw" | "laser_latched_off" | "actuator_output_confirmed"
       >
     | null
-    | undefined
+    | undefined,
+  freshness: FeedFreshness = "fresh"
 ): { badge: string; detail: string; status: "inhibited" | "unconfirmed" | "active" } {
   if (!snapshot) {
     return { badge: "Not sampled", detail: "Not sampled", status: "unconfirmed" };
   }
-  if (snapshot.actuator_output_confirmed === false) {
+  if (freshness !== "fresh") {
+    return {
+      badge: "Output Unconfirmed",
+      detail: "Telemetry stale · Output unconfirmed",
+      status: "unconfirmed",
+    };
+  }
+  if (snapshot.actuator_output_confirmed !== true) {
     const mw = Number.isFinite(snapshot.applied_laser_mw) ? Math.round(snapshot.applied_laser_mw) : 0;
     return {
       badge: "Output Unconfirmed",
-      detail: mw > 0 ? `Last ${mw} mW · IPC lost (unconfirmed)` : "Inhibit requested · Output unconfirmed",
+      detail: mw > 0 ? `Last ${mw} mW · Output unconfirmed` : "Inhibit requested · Output unconfirmed",
       status: "unconfirmed",
     };
   }

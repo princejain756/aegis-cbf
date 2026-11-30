@@ -165,7 +165,7 @@ export function AuthorityCard({
     !snapshot
       ? "Waiting for target stream on :8081"
       : freshness !== "fresh"
-        ? `Sample stale (${sampleAgeMs} ms > ${FRESHNESS_FRESH_MS} ms limit) · hold active`
+        ? `Telemetry stale (${sampleAgeMs} ms > ${FRESHNESS_FRESH_MS} ms) · state unconfirmed`
         : rearmNotice
           ? rearmNotice
           : isInhibited
@@ -252,13 +252,19 @@ export function AuthorityCard({
           <div className="flex items-center justify-between pr-2 border-r border-[var(--border-line)]">
             <span className="text-[var(--text-meta)]">Stage</span>
             <span className={`font-semibold ${headlineColor}`}>
-              {isInhibited ? "Inhibited" : snapshot?.cbf_active ? "Limited" : "Allowed"}
+              {freshness !== "fresh" || !snapshot
+                ? "Unconfirmed"
+                : isInhibited
+                  ? "Inhibited"
+                  : snapshot.cbf_active
+                    ? "Limited"
+                    : "Allowed"}
             </span>
           </div>
           <div className="flex items-center justify-between pl-1">
             <span className="text-[var(--text-meta)]">Output</span>
             {(() => {
-              const pwr = formatActuatorPowerState(snapshot);
+              const pwr = formatActuatorPowerState(snapshot, freshness);
               const colorCls =
                 pwr.status === "unconfirmed"
                   ? "text-[#A72D26] dark:text-[#EE8A82]"
@@ -479,7 +485,7 @@ export function AuthorityCard({
         <div className="flex items-baseline justify-between gap-2 text-[12px] pt-0.5">
           <span className="text-[var(--text-muted)] shrink-0">Driver power</span>
           {(() => {
-            const pwr = formatActuatorPowerState(snapshot);
+            const pwr = formatActuatorPowerState(snapshot, freshness);
             const colorCls =
               pwr.status === "unconfirmed"
                 ? "text-[#A72D26] dark:text-[#EE8A82]"
