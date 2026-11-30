@@ -428,7 +428,7 @@ allow aegis_drv_t self:ability {
           <tbody>
             <tr><td class="mono">aegis_sup_t__aegis_arb_t</td><td class="badge-ok">Allowed (rw)</td><td class="badge-ok">Allowed</td><td class="badge-deny">Denied (internal)</td><td class="badge-ok">Allowed</td></tr>
             <tr><td class="mono">aegis_sup_t__aegis_ai_t</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-ok">Allowed (validated)</td></tr>
-            <tr><td class="mono">aegis_sup_t__aegis_net_t</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-ok">Allowed (ro)</td><td class="badge-deny">Denied</td><td class="badge-deny">Omitted</td></tr>
+            <tr><td class="mono">aegis_sup_t__aegis_net_t</td><td class="badge-deny">EPERM (errno=1)</td><td class="badge-ok">Allowed (allowlisted op)</td><td class="badge-deny">Denied</td><td class="badge-deny">Omitted</td></tr>
           </tbody>
         </table>
         <div class="callout-fault">
@@ -469,13 +469,21 @@ g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &amp;sev, _NTO_INTR_FLAGS_
         <p>When a driver crashes (<code>kill -11</code>), <code>safety_arbiter</code> receives <code>_PULSE_CODE_COIDDEATH</code> via <code>_NTO_CHF_COID_DISCONNECT</code>, revokes the active epoch, and cuts power to <code>0 mW</code>. To survive torn writes across crashes in <code>/dev/shmem/aegis_stage_shm</code>, alternate commits across two slots guarded by IEEE CRC32:</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
-<pre><code>void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t next_slot_idx, const aegis_ckpt_slot_t *data) {
-    uint32_t s = next_slot_idx &amp; 1u;
-    aegis_ckpt_slot_t tmp = *data;
-    tmp.crc32 = 0u;
-    tmp.crc32 = aegis_crc32(&amp;tmp, offsetof(aegis_ckpt_slot_t, crc32));
-    ckpt-&gt;slots[s] = tmp;
-    atomic_thread_fence(memory_order_release);
+<pre><code>uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot) {
+    uint32_t c1 = aegis_crc32(slot, offsetof(aegis_ckpt_slot_t, crc32));
+    size_t tail_off = offsetof(aegis_ckpt_slot_t, reserved);
+    uint32_t tail_crc = aegis_crc32((const uint8_t *)slot + tail_off, sizeof(*slot) - tail_off);
+    return c1 ^ ((tail_crc &lt;&lt; 13) | (tail_crc &gt;&gt; 19));
+}
+
+void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt_slot_t *next_state) {
+    uint32_t target_idx = (active_idx == 0u) ? 1u : 0u;
+    aegis_ckpt_slot_t tmp = *next_state;
+    tmp.magic = AEGIS_CKPT_MAGIC;
+    tmp.version = AEGIS_PROTO_VERSION;
+    tmp.reserved = 0u;
+    tmp.crc32 = aegis_ckpt_slot_crc(&amp;tmp);
+    ckpt-&gt;slots[target_idx] = tmp;
 }</code></pre>
         </div>
         <details>
@@ -511,7 +519,7 @@ if (rc != EOK || hw.reply.ok == 0) {
           <h2>Module 6: Lipschitz-Continuous Nonsmooth Multi-Capsule TV-CBF</h2>
           <span class="module-time">~7 min · src/common/cbf_math.c</span>
         </div>
-        <p>Model the full <code>28.0 mm</code> rigid laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Run simultaneous dual-capsule alternating projection, normal-preserving tangential clamping, 4-pass ZOH swept midpoint/endpoint refinement, a mandatory final independent oracle check, and an unconditional <code>2.50 mm</code> simulated actuator power interlock (<code>0 mW</code>):</p>
+        <p>Model the full <code>28.0 mm</code> fixed-orientation laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Run simultaneous dual-capsule alternating projection, normal-preserving tangential clamping, 4-pass ZOH swept midpoint/endpoint refinement, a post-projection sampled-data clearance check, and an unconditional <code>2.50 mm</code> driver-owned actuator inhibit (<code>0 mW</code>):</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
 <pre><code>for (int iter = 0; iter &lt; 6; iter++) {

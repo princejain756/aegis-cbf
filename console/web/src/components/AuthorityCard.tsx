@@ -476,7 +476,7 @@ export function AuthorityCard({
         </div>
 
         <div className="flex items-baseline justify-between text-[13px] pt-0.5">
-          <span className="text-[var(--text-muted)]">Sim actuator power</span>
+          <span className="text-[var(--text-muted)]">Driver actuator power</span>
           <span
             className={`numeral text-[13px] font-semibold ${
               snapshot?.laser_latched_off
@@ -485,8 +485,8 @@ export function AuthorityCard({
             }`}
           >
             {snapshot?.laser_latched_off
-              ? "0 mW · Latch shut"
-              : `${formatMw(snapshot?.applied_laser_mw)} · Active`}
+              ? "0 mW · Driver inhibited"
+              : `${formatMw(snapshot?.applied_laser_mw)} · Driver active`}
           </span>
         </div>
       </div>
@@ -562,6 +562,12 @@ export function AuthorityCard({
           <span className="text-[var(--text-muted)]">Kernel secpol denials (EPERM)</span>
           <span className="numeral text-[var(--text-ink)]">
             {formatInt(snapshot?.secpol_denials_count ?? 0)}
+          </span>
+        </div>
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-[var(--text-muted)]">Arbiter role / rearm denials</span>
+          <span className="numeral text-[var(--text-ink)]">
+            {formatInt((snapshot?.arbiter_role_denials_count ?? 0) + (snapshot?.rearm_rejections_count ?? 0))}
           </span>
         </div>
         <div className="flex items-baseline justify-between gap-2">

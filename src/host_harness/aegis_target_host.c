@@ -84,6 +84,8 @@ typedef struct {
     uint64_t total_control_ticks;
     uint64_t boundary_breaches_count;
     uint64_t secpol_denials_count;
+    uint64_t arbiter_role_denials_count;
+    uint64_t rearm_rejections_count;
     int32_t  last_secpol_errno;
     uint64_t lost_encoder_steps;
     uint32_t edu_bar0_id;
@@ -246,6 +248,8 @@ static void handle_command(const char *line, int64_t now) {
         g_sim.prev_driver_pid = g_sim.driver_pid;
         g_sim.revoked_epoch = g_sim.auth.authority_epoch;
         aegis_authority_on_fault(&g_sim.auth, AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
+        memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
+        g_sim.pending_rearm_start_ns = 0;
         push_event(now, "drv_pci_stage", "SIGSEGV_FAULT", "Inhibited",
                    "Simulated driver crash; 0 mW latch; authority held");
     } else if (strcmp(cmd, "run_secpol_exploit") == 0) {
@@ -257,6 +261,8 @@ static void handle_command(const char *line, int64_t now) {
     } else if (strcmp(cmd, "disarm") == 0) {
         g_sim.revoked_epoch = g_sim.auth.authority_epoch;
         aegis_authority_disarm(&g_sim.auth);
+        memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
+        g_sim.pending_rearm_start_ns = 0;
         push_event(now, "operatord", "AUTHORITY_HOLD", "Inhibited", "Operator disarmed (0 mW latch)");
     } else if (strcmp(cmd, "rearm_begin") == 0) {
         char req_id[64];
@@ -279,9 +285,7 @@ static void handle_command(const char *line, int64_t now) {
             if (!hold_ok) {
                 memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
                 g_sim.pending_rearm_start_ns = 0;
-                g_sim.secpol_denials_count += 1u;
-                g_sim.last_secpol_errno = EPERM;
-                g_sim.last_secpol_denial_ns = now;
+                g_sim.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                            "Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin");
                 return;
@@ -332,6 +336,8 @@ static void sim_step(int64_t now, double dt) {
     uint64_t pre_epoch = g_sim.auth.authority_epoch;
     if (aegis_authority_tick(&g_sim.auth, now)) {
         g_sim.revoked_epoch = pre_epoch;
+        memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
+        g_sim.pending_rearm_start_ns = 0;
         push_event(now, "drv_pci_stage", "LEASE_EXPIRED", "Inhibited", "250 ms lease expired; 0 mW hold");
     }
 
@@ -468,7 +474,8 @@ static void send_snapshot(int client_fd, int64_t now) {
         "\"active_branch\":%d,\"cbf_h_mm\":%.3f,\"min_clearance_mm\":%.3f,\"min_cbf_h_mm\":%.3f,\"cbf_psi\":%.3f,"
         "\"cbf_active\":%s,\"laser_latched_off\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
         "\"cbf_projections_count\":%llu,\"total_control_ticks\":%llu,\"boundary_breaches_count\":%llu,"
-        "\"secpol_denials_count\":%llu,\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
+        "\"secpol_denials_count\":%llu,\"arbiter_role_denials_count\":%llu,\"rearm_rejections_count\":%llu,"
+        "\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
         "\"lease_expiries_count\":%llu,\"driver_recoveries_count\":%llu,"
         "\"lost_encoder_steps\":%llu,\"last_planner_seq\":%llu,\"last_actuated_seq\":%llu,"
         "\"edu_bar0_id\":\"0x00000000\",\"edu_bar0_liveness\":\"0x00000000\","
@@ -519,6 +526,8 @@ static void send_snapshot(int client_fd, int64_t now) {
         (unsigned long long)g_sim.total_control_ticks,
         (unsigned long long)g_sim.boundary_breaches_count,
         (unsigned long long)g_sim.secpol_denials_count,
+        (unsigned long long)g_sim.arbiter_role_denials_count,
+        (unsigned long long)g_sim.rearm_rejections_count,
         g_sim.last_secpol_errno,
         (unsigned long long)g_sim.auth.stale_epochs_rejected,
         (unsigned long long)g_sim.auth.lease_expiries,

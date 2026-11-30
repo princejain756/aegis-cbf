@@ -512,7 +512,7 @@ cbf_result_t aegis_cbf_project_bifurcation(
         }
     }
 
-    /* Mandatory final independent oracle verification of the returned velocity vector */
+    /* Post-projection sampled-data clearance and speed invariant check */
     aegis_vec3_t chk_mid = aegis_clamp_workspace_pos((aegis_vec3_t){
         tip_pos_mm->x + 0.5 * u_safe[0] * dt_sec,
         tip_pos_mm->y + 0.5 * u_safe[1] * dt_sec,

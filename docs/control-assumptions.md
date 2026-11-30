@@ -42,7 +42,7 @@ Exact 3D segment-to-segment distance (`seg_seg_closest`) evaluates clearance bet
 - Signed barrier value: `h(x, t) = d(x, t) - d_min`.
 - Safe initial condition: boot park position `(-9.5, 8.2, 1.2) mm` guarantees `d(x_0, 0) > 4.5 mm` and `h(x_0, 0) >= +2.0 mm` even at peak systole.
 
-### Dual-Capsule Alternating Projection, ZOH Headroom & Swept Oracle Check
+### Dual-Capsule Alternating Projection, ZOH Headroom & Sampled-Data Check
 
 Because controller ticks run at `30 Hz` (`dt = 1/30 s`) over a moving systolic bifurcated vessel geometry (`min(d_trunk, d_branch)` is Lipschitz-continuous and piecewise nonsmooth along the bifurcation crotch), `aegis_cbf_project_bifurcation()` evaluates both capsules (`trunk` and `branch`) simultaneously:
 
@@ -57,7 +57,7 @@ With Lipschitz constant `alpha = 4.5 s^-1`:
 
 1. **Simultaneous dual-capsule alternating projection (6 passes)**: Iteratively projects out inward components against both trunk and branch constraints, followed by normal-preserving tangential clamping to `v_max = 25.00 mm/s`.
 2. **Discrete-time ZOH swept midpoint & endpoint refinement (4 passes)**: Integrates `mid = clamp_ws(x + 0.5 * u_safe * dt)` and `end = clamp_ws(x + u_safe * dt)` using the shared workspace clamp `aegis_clamp_workspace_pos()`, checks both `half_phase`/`next_phase` and peak systole (`phase = 0.25`), and adds normal outward bias if swept clearance drops below `d_min + 0.005 mm`.
-3. **Mandatory final independent oracle verification**: Re-evaluates `chk_mid` and `chk_end` after all saturation; any violation returns fail-closed `infeasible_hold = true`, `u_safe = 0`, `applied_laser_mw = 0`.
+3. **Post-projection sampled-data clearance check**: Re-evaluates `chk_mid` and `chk_end` after tangential saturation; any violation triggers fail-closed `infeasible_hold = true`, `u_safe = 0`, `applied_laser_mw = 0`. Between the checked `t = 0`, `0.5*dt`, and `dt` points (`dt = 1/30 s`), radial deviation is bounded by the Lipschitz step slack `(v_max + max |r_dot|) * dt / 4 <= 0.23 mm`. Accordingly, AEGIS-CBF claims empirically verified sampled-data geometric filtering under this model rather than an unconditional continuous-time formal proof.
 
 ## 3. Normal-Preserving Saturation and Fail-Closed Infeasibility
 
@@ -72,7 +72,7 @@ Non-finite inputs (`NaN`/`Inf`), non-positive step times (`dt <= 0` or `dt > 0.2
 ## 4. Plant Modeling Assumptions and Breach Accounting
 
 - **Strict `0.00 mm` Breach Threshold**: Both `safety_arbiter` and `tests/unit/test_invariants.c` increment `boundary_breaches_count` whenever `h(x, t) < 0.0` (`d(x, t) < 2.00 mm`), with zero hidden tolerance offsets and across all states (including held/inhibited ticks during systole).
-- **Kinematic Plant Simplification**: Tip evolution follows 1st-order Euler integration `x_{k+1} = x_k + u_safe * dt`. Second-order motor torque/acceleration limits and viscoelastic tissue deflection are outside this software model.
+- **Kinematic, Geometric & Hold-Safe Boundaries**: Tip evolution follows 1st-order Euler integration `x_{k+1} = x_k + u_safe * dt`. The instrument shaft is modeled as a fixed-orientation 28.0 mm zero-radius line segment (arbitrary 6-DOF rotation and finite shaft thickness are outside this model). Under stationary fault hold (`u = 0`), safety relies on sufficient pre-fault diastolic/systolic headroom so radial vessel expansion during `R_max - R_min` stays outside `d_min = 2.00 mm`. Second-order motor dynamics, viscoelastic tissue deflection, and physical dead-man switch hardware (emulated here via the server-side `rearm_begin -> rearm` 750 ms `CLOCK_MONOTONIC` command handshake) are documented simulation boundaries.
 
 ## 5. C11 Invariant Suite Evidence (`make host-test`)
 

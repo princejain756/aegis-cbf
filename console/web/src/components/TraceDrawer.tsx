@@ -299,6 +299,7 @@ export function TraceDrawer({ open, snapshot, onClose, onExportTrace }: TraceDra
                 `ckpt_gen=${snapshot?.ckpt_generation ?? 0} ckpt_crc=${snapshot?.ckpt_crc_valid ? "valid" : "invalid"} lost_steps=${snapshot?.lost_encoder_steps ?? 0}`,
                 `stale_epochs_rejected=${snapshot?.stale_epochs_rejected ?? 0} lease_expiries=${snapshot?.lease_expiries_count ?? 0}`,
                 `driver_recoveries=${snapshot?.driver_recoveries_count ?? 0} secpol_denials=${snapshot?.secpol_denials_count ?? 0} errno=${snapshot?.last_secpol_errno ?? 0}`,
+                `role_denials=${snapshot?.arbiter_role_denials_count ?? 0} rearm_rejected=${snapshot?.rearm_rejections_count ?? 0}`,
               ].join("\n")}
             </pre>
           </div>

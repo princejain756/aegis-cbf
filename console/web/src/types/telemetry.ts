@@ -81,6 +81,8 @@ export interface AegisTelemetrySnapshot {
   total_control_ticks: number;
   boundary_breaches_count: number;
   secpol_denials_count: number;
+  arbiter_role_denials_count?: number;
+  rearm_rejections_count?: number;
   last_secpol_errno: number;
   stale_epochs_rejected: number;
   lease_expiries_count: number;

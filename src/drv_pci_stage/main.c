@@ -125,6 +125,8 @@ static void drv_init_shm_checkpoint(void) {
         g_drv.shadow.prev_driver_pid = g_drv.shadow.last_driver_pid;
         g_drv.shadow.last_driver_pid = me;
         g_drv.shadow.driver_recoveries += 1u;
+        g_drv.shadow.applied_laser_mw = 0u;
+        g_drv.shadow.actuator_inhibited = 1u;
         drv_commit_shadow();
         char msg[180];
         snprintf(msg, sizeof(msg),
@@ -145,6 +147,8 @@ static void drv_init_shm_checkpoint(void) {
         g_drv.shadow.tip_pos_mm[2] = AEGIS_INIT_TIP_Z_MM;
         g_drv.shadow.last_driver_pid = me;
         g_drv.shadow.prev_driver_pid = me;
+        g_drv.shadow.applied_laser_mw = 0u;
+        g_drv.shadow.actuator_inhibited = 1u;
         g_drv.active_slot = 1u; /* first commit lands in slot 0 with generation = 1 */
         g_drv.ckpt_crc_valid = 1u;
         drv_commit_shadow();
@@ -337,7 +341,11 @@ static bool caller_is_authorized_arbiter(resmgr_context_t *ctp, pid_t *pid_out) 
     if (g_drv.arb_type_derived != SECPOL_INVALID_TYPE && tid == g_drv.arb_type_derived) return true;
     if (g_drv.arb_type_plain != SECPOL_INVALID_TYPE && tid == g_drv.arb_type_plain) return true;
     const char *tname = secpol_get_type_name(g_drv.sec_hdl, tid);
-    if (tname != NULL && strstr(tname, "aegis_arb_t") != NULL) return true;
+    if (tname != NULL &&
+        (strcmp(tname, "aegis_sup_t__aegis_arb_t") == 0 ||
+         strcmp(tname, "aegis_arb_t") == 0)) {
+        return true;
+    }
     return false;
 }
 
@@ -367,6 +375,8 @@ static void fill_hw_reply(aegis_hw_reply_t *rep, int32_t ok, int32_t err_code) {
     rep->tip_pos_mm[0] = g_drv.shadow.tip_pos_mm[0];
     rep->tip_pos_mm[1] = g_drv.shadow.tip_pos_mm[1];
     rep->tip_pos_mm[2] = g_drv.shadow.tip_pos_mm[2];
+    rep->applied_laser_mw = g_drv.shadow.applied_laser_mw;
+    rep->actuator_inhibited = g_drv.shadow.actuator_inhibited;
 }
 
 static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb) {
@@ -397,10 +407,14 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
             err = EPERM;
         } else if (req.frame.valid_until_ns <= now) {
             err = ETIMEDOUT;
+        } else if (req.frame.valid_until_ns > now + AEGIS_MAX_LEASE_NS + 50000000LL) {
+            err = EINVAL;
         } else if (req.frame.authority_epoch < g_drv.shadow.last_epoch) {
             err = EPERM;
         } else if (req.frame.authority_epoch == g_drv.shadow.last_epoch &&
                    req.frame.sequence <= g_drv.shadow.last_sequence) {
+            err = EINVAL;
+        } else if (req.frame.laser_req_mw > AEGIS_MAX_LASER_MW) {
             err = EINVAL;
         } else if (!isfinite(req.dt_sec) || req.dt_sec <= 0.0 || req.dt_sec > 0.25 ||
                    !isfinite(req.frame.vel_mm_s[0]) ||
@@ -419,6 +433,8 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
             g_drv.shadow.tip_pos_mm[1] = next_p.y;
             g_drv.shadow.tip_pos_mm[2] = next_p.z;
             g_drv.shadow.encoder_steps += 1u;
+            g_drv.shadow.applied_laser_mw = req.frame.laser_req_mw;
+            g_drv.shadow.actuator_inhibited = (req.frame.laser_req_mw == 0u) ? 1u : 0u;
 
             if (g_drv.bar0 != NULL) {
                 edu_wr32(AEGIS_EDU_REG_LIVENESS, 0xA55AF00Fu);
@@ -430,6 +446,11 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
             }
             drv_commit_shadow();
             ok = 1;
+        }
+        if (ok == 0) {
+            g_drv.shadow.applied_laser_mw = 0u;
+            g_drv.shadow.actuator_inhibited = 1u;
+            drv_commit_shadow();
         }
         fill_hw_reply(&payload->reply, ok, err);
         msg->o.ret_val = ok ? EOK : err;
@@ -444,6 +465,16 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
         return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(aegis_hw_devctl_t));
     }
 
+    if (dcmd == (int)DCMD_AEGIS_HW_INHIBIT) {
+        g_drv.shadow.applied_laser_mw = 0u;
+        g_drv.shadow.actuator_inhibited = 1u;
+        drv_commit_shadow();
+        fill_hw_reply(&payload->reply, 1, 0);
+        msg->o.ret_val = EOK;
+        msg->o.nbytes = (int32_t)sizeof(aegis_hw_devctl_t);
+        return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(aegis_hw_devctl_t));
+    }
+
     if (dcmd == (int)DCMD_AEGIS_HW_RESET) {
         g_drv.shadow.tip_pos_mm[0] = AEGIS_INIT_TIP_X_MM;
         g_drv.shadow.tip_pos_mm[1] = AEGIS_INIT_TIP_Y_MM;
@@ -452,6 +483,8 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
         g_drv.shadow.lost_encoder_steps = 0u;
         g_drv.shadow.last_epoch = 0u;
         g_drv.shadow.last_sequence = 0u;
+        g_drv.shadow.applied_laser_mw = 0u;
+        g_drv.shadow.actuator_inhibited = 1u;
         drv_commit_shadow();
         fill_hw_reply(&payload->reply, 1, 0);
         msg->o.ret_val = EOK;

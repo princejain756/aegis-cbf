@@ -108,7 +108,9 @@ static bool caller_is_authorized_arbiter(resmgr_context_t *ctp, pid_t *pid_out) 
     if (g_drv.arb_type_derived != SECPOL_INVALID_TYPE && tid == g_drv.arb_type_derived) return true;
     if (g_drv.arb_type_plain != SECPOL_INVALID_TYPE && tid == g_drv.arb_type_plain) return true;
     const char *tname = secpol_get_type_name(g_drv.sec_hdl, tid);
-    return (tname != NULL && strstr(tname, "aegis_arb_t") != NULL);
+    return (tname != NULL &&
+            (strcmp(tname, "aegis_sup_t__aegis_arb_t") == 0 ||
+             strcmp(tname, "aegis_arb_t") == 0));
 }
 ```
 
@@ -140,13 +142,21 @@ When `drv_pci_stage` is terminated mid-trajectory (`kill -11 <pid>`), two mechan
 1. **Immediate Disconnect Hold in `safety_arbiter`**: Attach `_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT` and `pulse_attach(..., _PULSE_CODE_COIDDEATH, on_coid_death, NULL)`. As soon as `drv_pci_stage` dies, `safety_arbiter` enters `AEGIS_AUTH_HOLD_DRIVER_RECOVERY`, revokes the active epoch, and cuts laser power to `0 mW`.
 2. **Alternating CRC32 Slots (`include/authority_fsm.h`, `src/common/authority_fsm.c`)**: Writing directly over one SHM struct risks torn state if a signal lands mid-write. Store `slots[2]` each protected by IEEE CRC32 and `generation` sequence:
 ```c
-void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t next_slot_idx, const aegis_ckpt_slot_t *data) {
-    uint32_t s = next_slot_idx & 1u;
-    aegis_ckpt_slot_t tmp = *data;
-    tmp.crc32 = 0u;
-    tmp.crc32 = aegis_crc32(&tmp, offsetof(aegis_ckpt_slot_t, crc32));
-    ckpt->slots[s] = tmp;
-    atomic_thread_fence(memory_order_release);
+uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot) {
+    uint32_t c1 = aegis_crc32(slot, offsetof(aegis_ckpt_slot_t, crc32));
+    size_t tail_off = offsetof(aegis_ckpt_slot_t, reserved);
+    uint32_t tail_crc = aegis_crc32((const uint8_t *)slot + tail_off, sizeof(*slot) - tail_off);
+    return c1 ^ ((tail_crc << 13) | (tail_crc >> 19));
+}
+
+void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt_slot_t *next_state) {
+    uint32_t target_idx = (active_idx == 0u) ? 1u : 0u;
+    aegis_ckpt_slot_t tmp = *next_state;
+    tmp.magic = AEGIS_CKPT_MAGIC;
+    tmp.version = AEGIS_PROTO_VERSION;
+    tmp.reserved = 0u;
+    tmp.crc32 = aegis_ckpt_slot_crc(&tmp);
+    ckpt->slots[target_idx] = tmp;
 }
 ```
 On respawn (`800 ms` later), `drv_pci_stage` calls `aegis_ckpt_recover()`, restores encoder steps (`lost_steps=0`), and leaves `safety_arbiter` in **held inhibit** until explicit operator `rearm`.
@@ -187,7 +197,7 @@ for (int iter = 0; iter < 6; iter++) {
     }
 }
 ```
-- **Mandatory Final Oracle Check & Unconditional Thermal Latch**: Normal-preserving clamping limits only tangential speed to `sqrt(v_max^2 - u_perp^2)`, 4-pass ZOH swept midpoint and endpoint refinement guards discrete transitions under the shared workspace clamp, and a final independent oracle check fails closed (`infeasible_hold = true`, `0 mW`) on any residual risk. Simulated actuator power telemetry latches to `0 mW` unconditionally whenever clearance drops below `2.50 mm`, CBF is active, or a hold occurs.
+- **Post-Projection Sampled-Data Check & Driver Power Latch**: Normal-preserving clamping limits only tangential speed to `sqrt(v_max^2 - u_perp^2)`, 4-pass ZOH swept midpoint and endpoint refinement guards discrete transitions under the shared workspace clamp, and a post-projection sampled-data clearance check fails closed (`infeasible_hold = true`, `DCMD_AEGIS_HW_INHIBIT -> 0 mW`) on any residual margin risk. Driver-owned simulated actuator power latches to `0 mW` unconditionally whenever clearance drops below `2.50 mm`, CBF is active, or a hold occurs.
 
 ---
 
@@ -219,4 +229,4 @@ source ~/qnx800/qnxsdp-env.sh
 - [ ] All 5 `pidin` processes run under distinct confined `secpol` types.
 - [ ] `ai_planner` returns `EPERM` on all 3 negative boundary probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`).
 - [ ] `kill -11` revokes authority and recovers `/aegis_stage_shm` with `lost_encoder_steps == 0` while remaining `MOTION_INHIBITED`.
-- [ ] C11 invariant suite records `50,000` steps with `0` breaches at strict `0.00 mm` threshold (`min_h = +0.1150 mm`).
+- [ ] C11 invariant suite records `50,000` steps with `0` breaches at strict `0.00 mm` threshold (`min_h = +0.1498 mm`).

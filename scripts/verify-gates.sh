@@ -87,6 +87,10 @@ try:
         bypass_snap = json.loads(stream.readline())
     assert bypass_snap["authority_epoch"] == 0 and bypass_snap["motion_mode"] == "MOTION_INHIBITED", \
         f"Trusted arbiter failed to reject unprimed instant rearm: epoch={bypass_snap['authority_epoch']}"
+    assert bypass_snap.get("rearm_rejections_count", 0) >= 1, \
+        f"Expected rearm_rejections_count >= 1, got {bypass_snap.get('rearm_rejections_count')}"
+    assert bypass_snap.get("secpol_denials_count", -1) == 0, \
+        f"Rearm rejection must not inflate secpol_denials_count: got {bypass_snap.get('secpol_denials_count')}"
 
     sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-rearm"}\n')
     time.sleep(0.85)
@@ -182,7 +186,7 @@ for proc_name in ["supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner
     assert proc_name in pid_out, f"Missing QNX process {proc_name}:\n{pid_out}"
 
 assert "ID=0x010000ED" in log_out and "Liveness=0x5AA50FF0" in log_out, f"BAR0 probe missing:\n{log_out}"
-assert "InterruptAttachEvent(" in log_out, f"InterruptAttachEvent missing:\n{log_out}"
+assert "InterruptAttachEvent(irq=" in log_out and "armed + initial EDU IRQ raised" in log_out, f"InterruptAttachEvent missing:\n{log_out}"
 print("[PASS] Gate 1 & Gate 2: QNX 8.0 processes, PCI BAR0, InterruptAttachEvent verified")
 
 probe1 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once; echo EXIT1=$?", 1.2)
@@ -197,7 +201,10 @@ boot_snap = json.loads(stream.readline())
 assert boot_snap["source"] == "qnx_8_0_qemu_target", f"Unexpected source {boot_snap.get('source')}"
 assert boot_snap["motion_mode"] == "MOTION_INHIBITED", "Expected DISARMED boot"
 assert boot_snap["applied_laser_mw"] == 0, "Expected 0 mW boot"
+assert boot_snap["edu_irq_attached"] is True and boot_snap["edu_irq_handled_count"] > 0, \
+    f"Expected positive IRQ delivery on boot, got attached={boot_snap.get('edu_irq_attached')} handled={boot_snap.get('edu_irq_handled_count')}"
 drv_pid_initial = boot_snap["driver_pid"]
+secpol_pre = boot_snap["secpol_denials_count"]
 
 sock.sendall(b'{"cmd":"rearm","request_id":"qnx-bypass-test"}\n')
 time.sleep(0.25)
@@ -205,6 +212,10 @@ for _ in range(8):
     bypass_snap = json.loads(stream.readline())
 assert bypass_snap["authority_epoch"] == 0 and bypass_snap["motion_mode"] == "MOTION_INHIBITED", \
     f"QNX arbiter allowed unprimed instant rearm! epoch={bypass_snap['authority_epoch']}"
+assert bypass_snap.get("rearm_rejections_count", 0) >= 1, \
+    f"QNX arbiter did not record rearm_rejections_count: {bypass_snap.get('rearm_rejections_count')}"
+assert bypass_snap.get("secpol_denials_count") == secpol_pre, \
+    f"Rearm rejection inflated secpol_denials_count: pre={secpol_pre} post={bypass_snap.get('secpol_denials_count')}"
 
 sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-1"}\n')
 time.sleep(0.85)

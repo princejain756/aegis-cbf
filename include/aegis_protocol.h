@@ -163,6 +163,8 @@ typedef struct {
     uint64_t total_control_ticks;
     uint64_t boundary_breaches_count;
     uint64_t secpol_denials_count;
+    uint64_t arbiter_role_denials_count;
+    uint64_t rearm_rejections_count;
     uint64_t stale_epochs_rejected;
     uint64_t lease_expiries_count;
     uint64_t driver_recoveries_count;
@@ -214,6 +216,9 @@ typedef struct {
     int32_t  last_driver_pid;
     int32_t  prev_driver_pid;
     uint64_t driver_recoveries;
+    uint32_t applied_laser_mw;
+    uint8_t  actuator_inhibited;
+    uint8_t  pad_inhibit[3];
 } aegis_ckpt_slot_t;
 
 typedef struct {
@@ -242,6 +247,9 @@ typedef struct {
     uint64_t encoder_steps;
     uint64_t lost_encoder_steps;
     double   tip_pos_mm[3];
+    uint32_t applied_laser_mw;
+    uint8_t  actuator_inhibited;
+    uint8_t  pad_inhibit[3];
 } aegis_hw_reply_t;
 
 typedef union {
@@ -317,6 +325,7 @@ typedef struct {
 #define DCMD_AEGIS_CMD             __DIOT(_DCMD_MISC, 0x21, aegis_cmd_req_t)
 #define DCMD_AEGIS_SNAPSHOT        __DIOF(_DCMD_MISC, 0x22, aegis_full_snapshot_t)
 #define DCMD_AEGIS_EXPLOIT_PROBE   __DIOT(_DCMD_MISC, 0x23, int32_t)
+#define DCMD_AEGIS_HW_INHIBIT      __DIOTF(_DCMD_MISC, 0x24, aegis_hw_devctl_t)
 #endif
 
 #ifdef __cplusplus

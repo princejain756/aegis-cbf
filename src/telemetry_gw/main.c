@@ -32,6 +32,34 @@ static int64_t monotonic_ns(void) {
 }
 
 static int64_t g_drop_until_ns = 0;
+static bool g_read_only = false;
+
+static bool gw_cmd_allowed(const char *line) {
+    const char *p = strstr(line, "\"cmd\":");
+    if (!p) return false;
+    p += 6;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return false;
+    p++;
+    char cmd[48];
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < sizeof(cmd)) {
+        cmd[i++] = *p++;
+    }
+    cmd[i] = '\0';
+    return (strcmp(cmd, "set_target") == 0 ||
+            strcmp(cmd, "set_planner_mode") == 0 ||
+            strcmp(cmd, "set_mode") == 0 ||
+            strcmp(cmd, "freeze_planner") == 0 ||
+            strcmp(cmd, "resume_planner") == 0 ||
+            strcmp(cmd, "crash_driver") == 0 ||
+            strcmp(cmd, "run_secpol_exploit") == 0 ||
+            strcmp(cmd, "disarm") == 0 ||
+            strcmp(cmd, "rearm_begin") == 0 ||
+            strcmp(cmd, "rearm") == 0 ||
+            strcmp(cmd, "reset_demo") == 0 ||
+            strcmp(cmd, "drop_telemetry") == 0);
+}
 
 static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
     if (client_fd < 0) return;
@@ -79,7 +107,8 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         "\"active_branch\":%d,\"cbf_h_mm\":%.3f,\"min_clearance_mm\":%.3f,\"min_cbf_h_mm\":%.3f,\"cbf_psi\":%.3f,"
         "\"cbf_active\":%s,\"laser_latched_off\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
         "\"cbf_projections_count\":%llu,\"total_control_ticks\":%llu,\"boundary_breaches_count\":%llu,"
-        "\"secpol_denials_count\":%llu,\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
+        "\"secpol_denials_count\":%llu,\"arbiter_role_denials_count\":%llu,\"rearm_rejections_count\":%llu,"
+        "\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
         "\"lease_expiries_count\":%llu,\"driver_recoveries_count\":%llu,"
         "\"lost_encoder_steps\":%llu,\"last_planner_seq\":%llu,\"last_actuated_seq\":%llu,"
         "\"edu_bar0_id\":\"0x%08X\",\"edu_bar0_liveness\":\"0x%08X\","
@@ -130,6 +159,8 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         (unsigned long long)s->base.total_control_ticks,
         (unsigned long long)s->base.boundary_breaches_count,
         (unsigned long long)s->base.secpol_denials_count,
+        (unsigned long long)s->base.arbiter_role_denials_count,
+        (unsigned long long)s->base.rearm_rejections_count,
         s->base.last_secpol_errno,
         (unsigned long long)s->base.stale_epochs_rejected,
         (unsigned long long)s->base.lease_expiries_count,
@@ -160,9 +191,14 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
 
 int main(int argc, char **argv) {
     int port = 8080;
+    const char *bind_ip = "0.0.0.0";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--boot-session") == 0 && i + 1 < argc) {
             i++;
+        } else if (strcmp(argv[i], "--read-only") == 0) {
+            g_read_only = true;
+        } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+            bind_ip = argv[++i];
         } else if (argv[i][0] >= '0' && argv[i][0] <= '9') {
             port = atoi(argv[i]);
         }
@@ -184,7 +220,9 @@ int main(int argc, char **argv) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
 
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
@@ -198,8 +236,8 @@ int main(int argc, char **argv) {
     }
     fcntl(srv, F_SETFL, O_NONBLOCK);
 
-    fprintf(stdout, "[telemetry_gw pid=%d] listening on 0.0.0.0:%d -> %s (QNX 8.0 io-sock)\n",
-            (int)getpid(), port, AEGIS_DEV_OPERATOR);
+    fprintf(stdout, "[telemetry_gw pid=%d] listening on %s:%d (mode=%s) -> %s (QNX 8.0 io-sock)\n",
+            (int)getpid(), bind_ip, port, g_read_only ? "read_only" : "allowlisted_op", AEGIS_DEV_OPERATOR);
     fflush(stdout);
 
     int op_fd = -1;
@@ -247,16 +285,18 @@ int main(int argc, char **argv) {
                     char *nl = NULL;
                     while ((nl = strchr(rx_buf, '\n')) != NULL) {
                         *nl = '\0';
-                        if (strstr(rx_buf, "\"drop_telemetry\"") != NULL) {
-                            g_drop_until_ns = monotonic_ns() + 1800000000LL;
-                        } else if (op_fd >= 0) {
-                            aegis_cmd_req_t cmd;
-                            memset(&cmd, 0, sizeof(cmd));
-                            snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
-                                     (int)(sizeof(cmd.json_line) - 1), rx_buf);
-                            if (devctl(op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
-                                close(op_fd);
-                                op_fd = -1;
+                        if (!g_read_only && gw_cmd_allowed(rx_buf)) {
+                            if (strstr(rx_buf, "\"drop_telemetry\"") != NULL) {
+                                g_drop_until_ns = monotonic_ns() + 1800000000LL;
+                            } else if (op_fd >= 0) {
+                                aegis_cmd_req_t cmd;
+                                memset(&cmd, 0, sizeof(cmd));
+                                snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
+                                         (int)(sizeof(cmd.json_line) - 1), rx_buf);
+                                if (devctl(op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
+                                    close(op_fd);
+                                    op_fd = -1;
+                                }
                             }
                         }
                         size_t rem = rx_len - (size_t)(nl - rx_buf + 1);
