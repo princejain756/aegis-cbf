@@ -8,7 +8,7 @@ LDFLAGS_QNX ?= -lm -lslog2 -lsecpol -lpci
 
 COMMON_SRCS = src/common/cbf_math.c src/common/authority_fsm.c
 
-.PHONY: all host-test qnx clean
+.PHONY: all host-test host-daemon qnx clean
 
 all: host-test
 
@@ -18,6 +18,9 @@ build:
 host-test: build
 	$(CC_HOST) $(CFLAGS_HOST) $(COMMON_SRCS) tests/unit/test_invariants.c -o build/host/test_invariants $(LDFLAGS_HOST)
 	./build/host/test_invariants
+
+host-daemon: build
+	$(CC_HOST) $(CFLAGS_HOST) $(COMMON_SRCS) src/host_harness/aegis_target_host.c -o build/host/aegis_target_host $(LDFLAGS_HOST)
 
 qnx: build
 	$(QCC) $(CFLAGS_QNX) $(COMMON_SRCS) src/drv_pci_stage/main.c -o build/qnx/drv_pci_stage $(LDFLAGS_QNX)

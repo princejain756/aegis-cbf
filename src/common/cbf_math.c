@@ -124,12 +124,19 @@ cbf_result_t aegis_cbf_project(
 
     aegis_vec3_t grad = { 0.0, 1.0, 0.0 };
     double dist = aegis_capsule_sdf(tip_pos_mm, cap, cardiac_phase, &grad);
-    double h = dist - d_min_mm;
+    /* Guard the worst-case systolic expansion envelope so even an abrupt motor inhibit
+     * (v = 0 across an entire cardiac cycle) preserves instantaneous d(x) >= d_min_mm. */
+    double r_now = aegis_capsule_radius_at(cap, cardiac_phase);
+    double r_max = cap->base_radius_mm + fabs(cap->pulse_amp_mm);
+    double pulse_headroom = (r_max > r_now) ? (r_max - r_now) : 0.0;
+    double h_raw = dist - d_min_mm;
+    double h_ctrl = (h_raw - pulse_headroom) - 0.06;
     double grad_dot_u = grad.x * u_ai[0] + grad.y * u_ai[1] + grad.z * u_ai[2];
-    double psi = grad_dot_u + alpha * h;
+    double eff_alpha = (h_ctrl < 0.15) ? 22.0 : alpha;
+    double psi = grad_dot_u + eff_alpha * h_ctrl;
 
     out.signed_dist_mm = dist;
-    out.cbf_h_mm = h;
+    out.cbf_h_mm = h_raw;
     out.cbf_psi = psi;
 
     if (psi < 0.0) {
@@ -144,7 +151,7 @@ cbf_result_t aegis_cbf_project(
         out.safe_vel_mm_s[2] = u_ai[2];
     }
 
-    /* Re-clamp safe velocity norm while preserving non-negativity of grad . u* when h <= 0 */
+    /* Re-clamp safe velocity norm while preserving non-negativity of grad . u* when h_raw <= 0 */
     double safe_speed = sqrt(
         out.safe_vel_mm_s[0] * out.safe_vel_mm_s[0] +
         out.safe_vel_mm_s[1] * out.safe_vel_mm_s[1] +
@@ -159,7 +166,7 @@ cbf_result_t aegis_cbf_project(
 
     bool inward_req = grad_dot_u < -0.05;
     bool near_interlock = (dist <= AEGIS_LASER_INTERLOCK_MM) && (inward_req || out.cbf_active);
-    if (out.cbf_active || near_interlock || h <= 0.0) {
+    if (out.cbf_active || near_interlock || h_raw <= 0.0) {
         out.laser_latched_off = true;
         out.applied_laser_mw = 0u;
     } else {

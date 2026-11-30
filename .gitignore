@@ -5,6 +5,7 @@ build/
 *.vmdk
 *.img
 *.log
+*.tsbuildinfo
 .DS_Store
 node_modules/
 dist/

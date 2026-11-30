@@ -1,0 +1,88 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-subtle: var(--bg-subtle);
+  --color-ink: var(--text-ink);
+  --color-muted: var(--text-muted);
+  --color-meta: var(--text-meta);
+  --color-line: var(--border-line);
+  --color-line-strong: var(--border-strong);
+}
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #F7F7F5;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EFEFEC;
+  --text-ink: #111318;
+  --text-muted: #4B4E55;
+  --text-meta: #686B72;
+  --border-line: rgba(17, 19, 24, 0.09);
+  --border-strong: rgba(17, 19, 24, 0.18);
+  --elevation-card: 0 8px 24px rgba(17, 19, 24, 0.07);
+
+  --sem-intent: #0E6E86;
+  --sem-amber: #8A5A00;
+  --sem-fault: #A72D26;
+  --sem-verified: #13675D;
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #0B0E14;
+  --bg-surface: #141923;
+  --bg-subtle: #1B2230;
+  --text-ink: #F3F5F7;
+  --text-muted: #AAB2BF;
+  --text-meta: #9EA8B6;
+  --border-line: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.20);
+  --elevation-card: 0 8px 24px rgba(0, 0, 0, 0.24);
+
+  --sem-intent: #79BCC8;
+  --sem-amber: #E0AE58;
+  --sem-fault: #EE8A82;
+  --sem-verified: #67C4B4;
+}
+
+.theme-switching,
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
+  animation: none !important;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    background-color: var(--bg-canvas);
+    color: var(--text-ink);
+    font-family: var(--font-sans);
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+}
+
+.numeral {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+
+.app-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-line);
+  box-shadow: var(--elevation-card);
+}
