@@ -364,7 +364,7 @@ export function AuthorityCard({
                   ? canRearm
                     ? armPrompt
                     : snapshot?.rearm_block_reason || "Re-arm blocked"
-                  : "Stream hold active"}
+                  : "Telemetry unconfirmed"}
             </span>
             <svg className="relative w-5 h-5 shrink-0 -rotate-90" viewBox="0 0 24 24" aria-hidden="true">
               <circle
