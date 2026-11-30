@@ -159,6 +159,8 @@ typedef struct {
     uint8_t  infeasible_hold;
     uint8_t  ckpt_crc_valid;
     uint32_t applied_laser_mw;
+    uint8_t  actuator_output_confirmed;
+    uint8_t  reserved_pad[3];
     uint64_t cbf_projections_count;
     uint64_t total_control_ticks;
     uint64_t boundary_breaches_count;

@@ -4,11 +4,11 @@ import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
 import {
   formatInt,
   formatMmSigned,
-  formatMw,
 } from "../lib/displayLabels";
 import {
   FRESHNESS_FRESH_MS,
   formatActiveBranch,
+  formatActuatorPowerState,
   formatCheckpointStatus,
   resolveSessionMinH,
 } from "../lib/truthContract";
@@ -257,15 +257,16 @@ export function AuthorityCard({
           </div>
           <div className="flex items-center justify-between pl-1">
             <span className="text-[var(--text-meta)]">Output</span>
-            <span
-              className={`numeral font-semibold ${
-                snapshot?.laser_latched_off
+            {(() => {
+              const pwr = formatActuatorPowerState(snapshot);
+              const colorCls =
+                pwr.status === "unconfirmed"
+                  ? "text-[#A72D26] dark:text-[#EE8A82]"
+                  : pwr.status === "inhibited"
                   ? "text-[#8A5A00] dark:text-[#E0AE58]"
-                  : "text-[#13675D] dark:text-[#67C4B4]"
-              }`}
-            >
-              {snapshot?.laser_latched_off ? "0 mW Latched" : `${formatMw(snapshot?.applied_laser_mw)}`}
-            </span>
+                  : "text-[#13675D] dark:text-[#67C4B4]";
+              return <span className={`numeral font-semibold ${colorCls}`}>{pwr.badge}</span>;
+            })()}
           </div>
         </div>
 
@@ -475,19 +476,22 @@ export function AuthorityCard({
           </div>
         </div>
 
-        <div className="flex items-baseline justify-between text-[13px] pt-0.5">
-          <span className="text-[var(--text-muted)]">Driver actuator power</span>
-          <span
-            className={`numeral text-[13px] font-semibold ${
-              snapshot?.laser_latched_off
+        <div className="flex items-baseline justify-between gap-2 text-[12px] pt-0.5">
+          <span className="text-[var(--text-muted)] shrink-0">Driver power</span>
+          {(() => {
+            const pwr = formatActuatorPowerState(snapshot);
+            const colorCls =
+              pwr.status === "unconfirmed"
+                ? "text-[#A72D26] dark:text-[#EE8A82]"
+                : pwr.status === "inhibited"
                 ? "text-[#8A5A00] dark:text-[#E0AE58]"
-                : "text-[var(--text-ink)]"
-            }`}
-          >
-            {snapshot?.laser_latched_off
-              ? "0 mW · Driver inhibited"
-              : `${formatMw(snapshot?.applied_laser_mw)} · Driver active`}
-          </span>
+                : "text-[var(--text-ink)]";
+            return (
+              <span className={`numeral text-[12px] font-semibold text-right ${colorCls}`}>
+                {pwr.detail}
+              </span>
+            );
+          })()}
         </div>
       </div>
 

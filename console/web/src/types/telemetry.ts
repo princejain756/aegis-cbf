@@ -75,6 +75,7 @@ export interface AegisTelemetrySnapshot {
   cbf_psi: number;
   cbf_active: boolean;
   laser_latched_off: boolean;
+  actuator_output_confirmed?: boolean;
   infeasible_hold: boolean;
   applied_laser_mw: number;
   cbf_projections_count: number;

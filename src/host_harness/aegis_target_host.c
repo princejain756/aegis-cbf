@@ -59,6 +59,7 @@ typedef struct {
     double last_psi;
     bool cbf_active;
     bool laser_latched_off;
+    bool actuator_output_confirmed;
     bool infeasible_hold;
     uint32_t applied_laser_mw;
     aegis_planner_mode_t planner_mode;
@@ -160,6 +161,7 @@ static void sim_init(void) {
     g_sim.planner_online = true;
     g_sim.driver_online = true;
     g_sim.laser_latched_off = true;
+    g_sim.actuator_output_confirmed = true;
     g_sim.planner_pid = 4108;
     g_sim.prev_planner_pid = 4108;
     g_sim.arbiter_pid = 4092;
@@ -244,6 +246,8 @@ static void handle_command(const char *line, int64_t now) {
         push_event(now, "supervisor_d", "PLANNER_RESPAWN", "Held", d);
     } else if (strcmp(cmd, "crash_driver") == 0) {
         g_sim.driver_online = false;
+        g_sim.actuator_output_confirmed = false;
+        g_sim.laser_latched_off = true;
         g_sim.driver_recover_until_ns = now + 900000000LL;
         g_sim.prev_driver_pid = g_sim.driver_pid;
         g_sim.revoked_epoch = g_sim.auth.authority_epoch;
@@ -251,7 +255,7 @@ static void handle_command(const char *line, int64_t now) {
         memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
         g_sim.pending_rearm_start_ns = 0;
         push_event(now, "drv_pci_stage", "SIGSEGV_FAULT", "Inhibited",
-                   "Simulated driver crash; 0 mW latch; authority held");
+                   "Simulated driver crash; cmd latch off (output unconfirmed until recovery)");
     } else if (strcmp(cmd, "run_secpol_exploit") == 0) {
         g_sim.secpol_denials_count += 1u;
         g_sim.last_secpol_errno = EPERM;
@@ -318,6 +322,9 @@ static void sim_step(int64_t now, double dt) {
 
     if (!g_sim.driver_online && now >= g_sim.driver_recover_until_ns) {
         g_sim.driver_online = true;
+        g_sim.laser_latched_off = true;
+        g_sim.applied_laser_mw = 0u;
+        g_sim.actuator_output_confirmed = true;
         g_sim.driver_pid += 77;
         g_sim.ckpt_gen += 1u;
         push_event(now, "supervisor_d", "DRIVER_RESTORED", "Verified",
@@ -328,7 +335,7 @@ static void sim_step(int64_t now, double dt) {
         g_sim.raw_vel_mm_s[0] = g_sim.raw_vel_mm_s[1] = g_sim.raw_vel_mm_s[2] = 0.0;
         g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
         g_sim.laser_latched_off = true;
-        g_sim.applied_laser_mw = 0u;
+        g_sim.actuator_output_confirmed = false;
         compute_wall_witness();
         return;
     }
@@ -401,6 +408,7 @@ static void sim_step(int64_t now, double dt) {
             }
             g_sim.laser_latched_off = cbf.laser_latched_off;
             g_sim.applied_laser_mw = cbf.applied_laser_mw;
+            g_sim.actuator_output_confirmed = true;
             compute_wall_witness();
             return;
         }
@@ -409,6 +417,7 @@ static void sim_step(int64_t now, double dt) {
     g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
     g_sim.laser_latched_off = true;
     g_sim.applied_laser_mw = 0u;
+    g_sim.actuator_output_confirmed = g_sim.driver_online;
     g_sim.cbf_active = false;
     compute_wall_witness();
 }
@@ -472,7 +481,7 @@ static void send_snapshot(int client_fd, int64_t now) {
         "\"raw_vel_mm_s\":[%.3f,%.3f,%.3f],\"safe_vel_mm_s\":[%.3f,%.3f,%.3f],"
         "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"tip_clearance_mm\":%.3f,\"shaft_clearance_mm\":%.3f,"
         "\"active_branch\":%d,\"cbf_h_mm\":%.3f,\"min_clearance_mm\":%.3f,\"min_cbf_h_mm\":%.3f,\"cbf_psi\":%.3f,"
-        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
+        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"actuator_output_confirmed\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
         "\"cbf_projections_count\":%llu,\"total_control_ticks\":%llu,\"boundary_breaches_count\":%llu,"
         "\"secpol_denials_count\":%llu,\"arbiter_role_denials_count\":%llu,\"rearm_rejections_count\":%llu,"
         "\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
@@ -520,6 +529,7 @@ static void send_snapshot(int client_fd, int64_t now) {
         g_sim.last_psi,
         g_sim.cbf_active ? "true" : "false",
         g_sim.laser_latched_off ? "true" : "false",
+        g_sim.actuator_output_confirmed ? "true" : "false",
         g_sim.infeasible_hold ? "true" : "false",
         g_sim.applied_laser_mw,
         (unsigned long long)g_sim.cbf_projections_count,

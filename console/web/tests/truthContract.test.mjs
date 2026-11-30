@@ -6,6 +6,7 @@ import {
   classifyFreshness,
   classifySource,
   formatActiveBranch,
+  formatActuatorPowerState,
   formatCheckpointStatus,
   resolveSessionMinH,
   verifyBar0Id,
@@ -80,6 +81,37 @@ test("formatActiveBranch translates numeric C enum 0/1 and tip vs shaft clearanc
     { label: "Shaft · Ext.", badge: " · ext shaft" }
   );
   assert.deepEqual(formatActiveBranch(null), { label: "Not sampled", badge: "" });
+});
+
+test("formatActuatorPowerState distinguishes confirmed 0 mW from unconfirmed IPC loss", () => {
+  assert.deepEqual(
+    formatActuatorPowerState({
+      applied_laser_mw: 0,
+      laser_latched_off: true,
+      actuator_output_confirmed: true,
+    }),
+    { badge: "0 mW Latched", detail: "0 mW · Driver inhibited", status: "inhibited" }
+  );
+  assert.deepEqual(
+    formatActuatorPowerState({
+      applied_laser_mw: 850,
+      laser_latched_off: true,
+      actuator_output_confirmed: false,
+    }),
+    {
+      badge: "Output Unconfirmed",
+      detail: "Last 850 mW · IPC lost (unconfirmed)",
+      status: "unconfirmed",
+    }
+  );
+  assert.deepEqual(
+    formatActuatorPowerState({
+      applied_laser_mw: 850,
+      laser_latched_off: false,
+      actuator_output_confirmed: true,
+    }),
+    { badge: "850 mW", detail: "850 mW · Driver active", status: "active" }
+  );
 });
 
 test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {

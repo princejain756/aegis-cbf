@@ -9,7 +9,7 @@ SECPOLCOMPILE ?= secpolcompile
 
 COMMON_SRCS = src/common/cbf_math.c src/common/authority_fsm.c
 
-.PHONY: all host-test host-daemon qnx secpol clean
+.PHONY: all build host-test host-daemon qnx secpol clean
 
 all: host-test
 

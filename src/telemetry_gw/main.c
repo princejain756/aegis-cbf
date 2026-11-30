@@ -105,7 +105,7 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         "\"raw_vel_mm_s\":[%.3f,%.3f,%.3f],\"safe_vel_mm_s\":[%.3f,%.3f,%.3f],"
         "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"tip_clearance_mm\":%.3f,\"shaft_clearance_mm\":%.3f,"
         "\"active_branch\":%d,\"cbf_h_mm\":%.3f,\"min_clearance_mm\":%.3f,\"min_cbf_h_mm\":%.3f,\"cbf_psi\":%.3f,"
-        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
+        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"actuator_output_confirmed\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
         "\"cbf_projections_count\":%llu,\"total_control_ticks\":%llu,\"boundary_breaches_count\":%llu,"
         "\"secpol_denials_count\":%llu,\"arbiter_role_denials_count\":%llu,\"rearm_rejections_count\":%llu,"
         "\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
@@ -153,6 +153,7 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         s->cbf_psi,
         s->base.cbf_active ? "true" : "false",
         s->base.laser_latched_off ? "true" : "false",
+        s->base.actuator_output_confirmed ? "true" : "false",
         s->base.infeasible_hold ? "true" : "false",
         s->base.applied_laser_mw,
         (unsigned long long)s->base.cbf_projections_count,

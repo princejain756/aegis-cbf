@@ -139,7 +139,7 @@ Inside `on_edu_irq_pulse`, read `AEGIS_EDU_REG_IRQ_STATUS` (`0x24`), write `AEGI
 
 When `drv_pci_stage` is terminated mid-trajectory (`kill -11 <pid>`), two mechanisms prevent hazard continuation and state loss:
 
-1. **Immediate Disconnect Hold in `safety_arbiter`**: Attach `_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT` and `pulse_attach(..., _PULSE_CODE_COIDDEATH, on_coid_death, NULL)`. As soon as `drv_pci_stage` dies, `safety_arbiter` enters `AEGIS_AUTH_HOLD_DRIVER_RECOVERY`, revokes the active epoch, and cuts laser power to `0 mW`.
+1. **Bounded Disconnect & Output Confirmation in `safety_arbiter`**: Attach `_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT` with `_PULSE_CODE_COIDDEATH` (on idle disconnect) alongside a `15 ms` `TimerTimeout()` (`devctl_timeout` during active RPC). As soon as `drv_pci_stage` stops responding or dies, `safety_arbiter` enters `AEGIS_AUTH_HOLD_DRIVER_RECOVERY`, revokes the active epoch, latches command authority OFF, and sets `actuator_output_confirmed=false` until replacement driver verification (never asserting confirmed `0 mW` over lost IPC). Independently, `drv_pci_stage` enforces an autonomous `100 ms` lease-expiry watchdog (`AUTONOMOUS_LEASE_INHIBIT`) even if `safety_arbiter` stalls.
 2. **Alternating CRC32 Slots (`include/authority_fsm.h`, `src/common/authority_fsm.c`)**: Writing directly over one SHM struct risks torn state if a signal lands mid-write. Store `slots[2]` each protected by IEEE CRC32 and `generation` sequence:
 ```c
 uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot) {
@@ -208,21 +208,22 @@ From the repository root, verify host invariants, daemon transitions, and fronte
 ./scripts/verify-gates.sh --mode host
 ```
 
-Inside a sourced QNX SDP 8.0 environment, build and boot QEMU, then execute all 5 live QNX gates:
+Inside a sourced QNX SDP 8.0 environment, build, rebuild the QEMU image, boot QEMU, and execute all live QNX gates (Gates 1 to 5b):
 ```bash
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
+cd /path/to/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build
 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```
 
 ### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`)
 ```text
-[PASS] Gate 1: DISARMED boot (0 mW), random boot_session=0x15B3D24B5E615, init_d=5.079 mm, init_h=+3.079 mm
-[PASS] Gate 2: CAPID_MSI enable -> err=0, BAR0 ID=0x010000ED, Liveness=0x5AA50FF0, InterruptAttachEvent(irq=259)
-[PASS] Gate 3: ai_planner --probe-once (stage_hw -> EPERM errno=1) & --probe-operator (/dev/aegis/operator -> EPERM, DCMD_AEGIS_CMD -> EPERM)
-[PASS] Gate 4: Adversarial Trans-Carotid planner_seq=565 actuated_seq=565 min_h=+0.128 mm breaches=0; stale_epochs_rejected=29
-[PASS] Gate 5: kill -11 770064 -> _PULSE_CODE_COIDDEATH MOTION_INHIBITED (0 mW) -> respawn pid=856080 -> CRC gen=100 lost_steps=0 -> rearm Epoch 4 breaches=0
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1AF0B9D607C88), PCI BAR0 ID=0x010000ED Liveness=0x5AA50FF0, InterruptAttachEvent(irq=259) verified
+[PASS] Gate 3: Negative secpol EPERM matrix verified (open(/dev/aegis/operator)->errno=1, DCMD_AEGIS_CMD->rc=1)
+[PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (breaches=0)
+[PASS] Gate 5: SIGSEGV pid 503824 -> 806928, 0 lost steps, CRC gen=19 valid, held until rearm (epoch 3, verify-qnx-2)
+[PASS] Gate 5b: Autonomous driver lease watchdog inhibited 850 mW -> 0 mW (AUTONOMOUS_LEASE_INHIBIT) while safety_arbiter pid=503827 was SIGSTOPped
 ```
 
 **Final Self-Check Rubric:**

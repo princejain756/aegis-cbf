@@ -254,22 +254,42 @@ for _ in range(90):
         break
 assert respawn_ok and held_snap is not None, "Gate 5 driver respawn not observed"
 assert held_snap["motion_mode"] == "MOTION_INHIBITED", "Gate 5 failed: respawn silent-resumed motion"
-assert held_snap["applied_laser_mw"] == 0 and held_snap["laser_latched_off"] is True, \
-    f"Gate 5 failed: respawn did not confirm 0 mW driver inhibit (mw={held_snap.get('applied_laser_mw')}, latch={held_snap.get('laser_latched_off')})"
+assert held_snap["applied_laser_mw"] == 0 and held_snap["laser_latched_off"] is True and held_snap.get("actuator_output_confirmed") is True, \
+    f"Gate 5 failed: respawn did not confirm 0 mW driver inhibit (mw={held_snap.get('applied_laser_mw')}, latch={held_snap.get('laser_latched_off')}, conf={held_snap.get('actuator_output_confirmed')})"
 assert held_snap["lost_encoder_steps"] == 0 and held_snap["ckpt_crc_valid"], "Gate 5 checkpoint integrity failed"
 
+sock.sendall(b'{"cmd":"set_target","x":0,"y":6.5,"z":0}\n')
 sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-2"}\n')
 time.sleep(0.85)
 sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-2"}\n')
 rearm_ok = False
-for _ in range(85):
+armed_snap = None
+for _ in range(120):
     snap = json.loads(stream.readline())
-    if snap["receipt"].get("request_id") == "verify-qnx-2" and snap["motion_mode"] != "MOTION_INHIBITED":
+    if snap["receipt"].get("request_id") == "verify-qnx-2" and snap["motion_mode"] != "MOTION_INHIBITED" and snap.get("applied_laser_mw", 0) > 0:
         rearm_ok = True
+        armed_snap = snap
         assert snap["boundary_breaches_count"] == 0
         break
-assert rearm_ok, "Gate 5 explicit operator rearm did not restore authority"
+assert rearm_ok and armed_snap is not None, "Gate 5 explicit operator rearm did not restore active authority"
 print(f"[PASS] Gate 5: SIGSEGV pid {drv_pid_initial} -> {held_snap['driver_pid']}, 0 lost steps, CRC valid, held until rearm")
+
+# Gate 5b: Suspend safety_arbiter (SIGSTOP) while laser active (>0 mW) and prove drv_pci_stage autonomous 100ms lease watchdog fires
+arb_pid = armed_snap["arbiter_pid"]
+pre_mw = armed_snap["applied_laser_mw"]
+run_cmd(f"kill -STOP {arb_pid}", 0.5)
+time.sleep(0.55)
+wdog_log = run_cmd("slog2info | grep AUTONOMOUS_LEASE_INHIBIT | tail -n 5; grep AUTONOMOUS_LEASE_INHIBIT /tmp/aegis_verify.log | tail -n 5", 1.0)
+assert "AUTONOMOUS_LEASE_INHIBIT" in wdog_log, f"Gate 5b failed: driver did not autonomously inhibit while arbiter stopped:\n{wdog_log}"
+run_cmd(f"kill -CONT {arb_pid}", 0.5)
+post_wdog_ok = False
+for _ in range(60):
+    snap = json.loads(stream.readline())
+    if snap["motion_mode"] == "MOTION_INHIBITED" and snap["applied_laser_mw"] == 0 and snap.get("actuator_output_confirmed") is True:
+        post_wdog_ok = True
+        break
+assert post_wdog_ok, "Gate 5b failed: arbiter did not confirm 0 mW inhibit after SIGCONT"
+print(f"[PASS] Gate 5b: Autonomous driver lease watchdog inhibited {pre_mw} mW -> 0 mW while safety_arbiter pid={arb_pid} was SIGSTOPped")
 
 sock.close()
 ser.close()

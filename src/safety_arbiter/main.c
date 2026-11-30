@@ -46,6 +46,7 @@ typedef struct {
     bool              cbf_active;
     bool              laser_latched_off;
     bool              infeasible_hold;
+    bool              actuator_output_confirmed;
     uint32_t          applied_laser_mw;
 
     aegis_planner_mode_t planner_mode;
@@ -201,6 +202,7 @@ static void sync_reply_from_drv(const aegis_hw_reply_t *rep) {
     g_arb.tip_pos_mm.z = rep->tip_pos_mm[2];
     g_arb.applied_laser_mw = rep->applied_laser_mw;
     g_arb.laser_latched_off = (rep->actuator_inhibited != 0u || rep->applied_laser_mw == 0u);
+    g_arb.actuator_output_confirmed = true;
 }
 
 static void clear_pending_rearm(void) {
@@ -228,29 +230,31 @@ static void handle_driver_disconnect(int64_t now, const char *via) {
     g_arb.raw_vel_mm_s[0] = g_arb.raw_vel_mm_s[1] = g_arb.raw_vel_mm_s[2] = 0.0;
     g_arb.safe_vel_mm_s[0] = g_arb.safe_vel_mm_s[1] = g_arb.safe_vel_mm_s[2] = 0.0;
     g_arb.laser_latched_off = true;
-    g_arb.applied_laser_mw = 0u;
+    g_arb.actuator_output_confirmed = false;
     g_arb.cbf_active = false;
 
     char d[156];
     snprintf(d, sizeof(d),
-             "Fault on driver pid=%d (%s); 0 mW latch; epoch %llu revoked (stays held)",
+             "Fault on driver pid=%d (%s); cmd latch off (output unconfirmed); epoch %llu revoked",
              g_arb.prev_driver_pid, via, (unsigned long long)g_arb.revoked_epoch);
     push_event(now, "drv_pci_stage", "SIGSEGV_FAULT", "Inhibited", d);
 }
 
 static void inhibit_driver_output(int64_t now) {
-    if (g_arb.drv_fd >= 0 && g_arb.driver_online && !g_arb.laser_latched_off) {
-        aegis_hw_devctl_t hw;
-        memset(&hw, 0, sizeof(hw));
-        int rc = drv_devctl_bounded(g_arb.drv_fd, DCMD_AEGIS_HW_INHIBIT, &hw);
-        if (rc != EOK || hw.reply.ok == 0) {
-            handle_driver_disconnect(now, rc == ETIMEDOUT ? "inhibit_timeout" : "inhibit_disconnect");
-            return;
+    if (g_arb.drv_fd >= 0 && g_arb.driver_online) {
+        if (!g_arb.laser_latched_off || !g_arb.actuator_output_confirmed) {
+            aegis_hw_devctl_t hw;
+            memset(&hw, 0, sizeof(hw));
+            int rc = drv_devctl_bounded(g_arb.drv_fd, DCMD_AEGIS_HW_INHIBIT, &hw);
+            if (rc != EOK || hw.reply.ok == 0) {
+                handle_driver_disconnect(now, rc == ETIMEDOUT ? "inhibit_timeout" : "inhibit_disconnect");
+                return;
+            }
+            sync_reply_from_drv(&hw.reply);
         }
-        sync_reply_from_drv(&hw.reply);
     } else {
         g_arb.laser_latched_off = true;
-        g_arb.applied_laser_mw = 0u;
+        g_arb.actuator_output_confirmed = false;
     }
 }
 
@@ -338,7 +342,7 @@ static void step_control(int64_t now, double dt) {
             g_arb.raw_vel_mm_s[0] = g_arb.raw_vel_mm_s[1] = g_arb.raw_vel_mm_s[2] = 0.0;
             g_arb.safe_vel_mm_s[0] = g_arb.safe_vel_mm_s[1] = g_arb.safe_vel_mm_s[2] = 0.0;
             g_arb.laser_latched_off = true;
-            g_arb.applied_laser_mw = 0u;
+            g_arb.actuator_output_confirmed = false;
             compute_wall_witness();
             return;
         }
@@ -679,6 +683,7 @@ static void populate_snapshot(aegis_full_snapshot_t *snap, int64_t now) {
     snap->base.active_branch = g_arb.active_branch;
     snap->base.cbf_active = g_arb.cbf_active ? 1u : 0u;
     snap->base.laser_latched_off = g_arb.laser_latched_off ? 1u : 0u;
+    snap->base.actuator_output_confirmed = g_arb.actuator_output_confirmed ? 1u : 0u;
     snap->base.infeasible_hold = g_arb.infeasible_hold ? 1u : 0u;
     snap->base.ckpt_crc_valid = g_arb.ckpt_crc_valid;
     snap->base.applied_laser_mw = g_arb.applied_laser_mw;

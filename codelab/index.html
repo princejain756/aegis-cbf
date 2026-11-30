@@ -454,9 +454,9 @@ g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &amp;sev, _NTO_INTR_FLAGS_
         </div>
         <details>
           <summary>Expected QNX 8.0 QEMU Output (slog2info + pidin)</summary>
-<pre><code>[drv_pci_stage pid=770064] PCI CAPID_MSI enable -&gt; err=0
-[drv_pci_stage pid=770064] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
-[drv_pci_stage pid=770064] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised</code></pre>
+<pre><code>[drv_pci_stage pid=503824] PCI CAPID_MSI enable -&gt; err=0
+[drv_pci_stage pid=503824] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+[drv_pci_stage pid=503824] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised</code></pre>
         </details>
         <label class="check-row"><input type="checkbox" data-mod="m3" /> Completed Module 3 verification</label>
       </section>
@@ -466,7 +466,7 @@ g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &amp;sev, _NTO_INTR_FLAGS_
           <h2>Module 4: Double-Buffered CRC32 SHM Recovery</h2>
           <span class="module-time">~6 min · src/common/authority_fsm.c</span>
         </div>
-        <p>When a driver crashes (<code>kill -11</code>), <code>safety_arbiter</code> receives <code>_PULSE_CODE_COIDDEATH</code> via <code>_NTO_CHF_COID_DISCONNECT</code>, revokes the active epoch, and cuts power to <code>0 mW</code>. To survive torn writes across crashes in <code>/dev/shmem/aegis_stage_shm</code>, alternate commits across two slots guarded by IEEE CRC32:</p>
+        <p>When a driver crashes (<code>kill -11</code>), <code>safety_arbiter</code> detects bounded IPC failure (<code>15 ms</code> <code>devctl_timeout</code> during active RPC or <code>_PULSE_CODE_COIDDEATH</code> on idle disconnect), revokes the active epoch, latches command authority OFF, and marks <code>actuator_output_confirmed=false</code> until replacement verification. Independently, <code>drv_pci_stage</code> enforces an autonomous <code>100 ms</code> lease-expiry watchdog (<code>AUTONOMOUS_LEASE_INHIBIT</code>). To survive torn writes across crashes in <code>/dev/shmem/aegis_stage_shm</code>, alternate commits across two slots guarded by IEEE CRC32:</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
 <pre><code>uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot) {
@@ -487,10 +487,11 @@ void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt
 }</code></pre>
         </div>
         <details>
-          <summary>Expected QNX 8.0 Output on SIGSEGV Respawn</summary>
-<pre><code>[safety_arbiter pid=770067] SIGSEGV_FAULT (Inhibited): Fault on driver pid=770064 (_PULSE_CODE_COIDDEATH); 0 mW latch; epoch 2 revoked
-[drv_pci_stage pid=856080] Recovered CRC32 /aegis_stage_shm slot=0 gen=100 prev_pid=770064 new_pid=856080 steps=77 lost=0
-[safety_arbiter pid=770067] DRIVER_RESTORED (Verified): Respawn pid=770064 -&gt; 856080; CRC gen=100 steps=77 lost=0 (authority stays held)</code></pre>
+          <summary>Expected QNX 8.0 Output on SIGSEGV Respawn &amp; Watchdog Test</summary>
+<pre><code>[safety_arbiter pid=503827] SIGSEGV_FAULT (Inhibited): Fault on driver pid=503824 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked
+[drv_pci_stage pid=806928] Recovered CRC32 /aegis_stage_shm slot=1 gen=16 prev_pid=503824 new_pid=806928 steps=9 lost=0
+[safety_arbiter pid=503827] DRIVER_RESTORED (Verified): Respawn pid=503824 -&gt; 806928; CRC gen=19 steps=9 lost=0 (authority stays held)
+[drv_pci_stage pid=806928] AUTONOMOUS_LEASE_INHIBIT: driver lease expired -&gt; 0 mW latch</code></pre>
         </details>
         <label class="check-row"><input type="checkbox" data-mod="m4" /> Completed Module 4 verification</label>
       </section>
@@ -547,24 +548,25 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
 
       <section id="m7" class="module-card">
         <div class="module-header">
-          <h2>Module 7: Reproduce All 5 Verification Gates End-to-End</h2>
+          <h2>Module 7: Reproduce Live QNX Verification Gates 1 to 5b</h2>
           <span class="module-time">~6 min · scripts/verify-gates.sh</span>
         </div>
-        <p>Run the automated verification scripts locally or against QNX 8.0 QEMU:</p>
+        <p>Run the automated verification scripts locally or against QNX 8.0 QEMU (covering secpol isolation, PCI EDU interrupts, adversarial CBF filtering, SIGSEGV CRC recovery, and Gate 5b autonomous driver watchdog inhibit under SIGSTOP):</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
 <pre><code># 1. Host C11 invariants + daemon schema v2 + UI truthContract tests
 ./scripts/verify-gates.sh --mode host
 
-# 2. Cross-compile QNX 8.0 ELF binaries + secpol policy
+# 2. Cross-compile QNX 8.0 ELF binaries + rebuild secure QEMU image
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
+cd /path/to/qemu-vm &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build
 
-# 3. Boot QEMU and run live QNX Gates 1 to 5
+# 3. Boot QEMU and run live QNX Gates 1 to 5b
 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080</code></pre>
         </div>
-        <label class="check-row"><input type="checkbox" data-mod="m7" /> Verified all 5 live QNX gates cleanly</label>
+        <label class="check-row"><input type="checkbox" data-mod="m7" /> Verified all live QNX gates (1 to 5b) cleanly</label>
       </section>
     </main>
   </div>

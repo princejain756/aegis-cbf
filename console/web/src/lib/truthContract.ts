@@ -157,3 +157,30 @@ export function formatActiveBranch(
     badge: snapshot.active_branch === 1 ? " · ext" : "",
   };
 }
+
+export function formatActuatorPowerState(
+  snapshot:
+    | Pick<
+        AegisTelemetrySnapshot,
+        "applied_laser_mw" | "laser_latched_off" | "actuator_output_confirmed"
+      >
+    | null
+    | undefined
+): { badge: string; detail: string; status: "inhibited" | "unconfirmed" | "active" } {
+  if (!snapshot) {
+    return { badge: "Not sampled", detail: "Not sampled", status: "unconfirmed" };
+  }
+  if (snapshot.actuator_output_confirmed === false) {
+    const mw = Number.isFinite(snapshot.applied_laser_mw) ? Math.round(snapshot.applied_laser_mw) : 0;
+    return {
+      badge: "Output Unconfirmed",
+      detail: mw > 0 ? `Last ${mw} mW · IPC lost (unconfirmed)` : "Inhibit requested · Output unconfirmed",
+      status: "unconfirmed",
+    };
+  }
+  if (snapshot.laser_latched_off) {
+    return { badge: "0 mW Latched", detail: "0 mW · Driver inhibited", status: "inhibited" };
+  }
+  const mw = Number.isFinite(snapshot.applied_laser_mw) ? Math.round(snapshot.applied_laser_mw) : 0;
+  return { badge: `${mw} mW`, detail: `${mw} mW · Driver active`, status: "active" };
+}
