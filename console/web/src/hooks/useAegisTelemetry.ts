@@ -4,7 +4,12 @@ import type {
   BarrierSample,
   FeedFreshness,
 } from "../types/telemetry";
-import { classifyFreshness, classifySource, REARM_TIMEOUT_MS } from "../lib/truthContract";
+import {
+  classifyFreshness,
+  classifySource,
+  isValidTelemetryPacket,
+  REARM_TIMEOUT_MS,
+} from "../lib/truthContract";
 
 const WS_URL = import.meta.env.VITE_AEGIS_WS_URL || "ws://127.0.0.1:8081";
 const MAX_HISTORY_SAMPLES = 300; // 10s @ 30Hz
@@ -47,7 +52,9 @@ export function useAegisTelemetry() {
       ws.onmessage = (ev) => {
         if (!alive) return;
         try {
-          const data = JSON.parse(String(ev.data)) as AegisTelemetrySnapshot;
+          const parsed: unknown = JSON.parse(String(ev.data));
+          if (!isValidTelemetryPacket(parsed)) return;
+          const data = parsed;
           lastPacketAtRef.current = performance.now();
           setSampleAgeMs(0);
 
@@ -144,7 +151,7 @@ export function useAegisTelemetry() {
             window.clearTimeout(rearmTimerRef.current);
           }
           rearmTimerRef.current = window.setTimeout(() => {
-            clearPendingRearm("Re-arm receipt timed out (target stayed held)");
+            clearPendingRearm("Re-arm receipt timed out (authority state unconfirmed)");
           }, REARM_TIMEOUT_MS);
         } else if (payload.cmd === "disarm" || payload.cmd === "reset_demo") {
           clearPendingRearm(null);

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
 import { STAGE_CALIBRATION, sampleVesselBoundsAtXNorm } from "../lib/stageCalibration";
-import { formatActiveBranch } from "../lib/truthContract";
+import { formatActiveBranch, formatViewportStatus } from "../lib/truthContract";
 
 interface SurgicalViewportProps {
   snapshot: AegisTelemetrySnapshot | null;
@@ -172,7 +172,7 @@ export function SurgicalViewport({
   const signedDist = snapshot?.signed_dist_mm ?? 4.4;
   const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
   const cbfActive = !!snapshot?.cbf_active && !isInhibited;
-  const tipGhost = !snapshot || !snapshot.driver_online || freshness === "unavailable" || isInhibited;
+  const tipGhost = !snapshot || !snapshot.driver_online || freshness !== "fresh" || isInhibited;
 
   /* Pause physiological vessel pulse loop whenever motion/driver is held or offline */
   useEffect(() => {
@@ -417,7 +417,13 @@ export function SurgicalViewport({
       ctx.lineWidth = 2;
       ctx.stroke();
     } else {
-      ctx.fillStyle = snapshot?.applied_laser_mw ? amberColor : verifiedColor;
+      ctx.fillStyle =
+        snapshot &&
+        freshness === "fresh" &&
+        snapshot.actuator_output_confirmed === true &&
+        snapshot.applied_laser_mw > 0
+          ? amberColor
+          : verifiedColor;
       ctx.fill();
       ctx.strokeStyle = isDark ? "#0B0E14" : "#FFFFFF";
       ctx.lineWidth = 1.5;
@@ -596,7 +602,7 @@ export function SurgicalViewport({
 
       {/* Top-left microscope provenance readout */}
       <div className="pointer-events-none absolute top-3 left-4 text-[12px] font-medium text-[var(--text-meta)] bg-[var(--bg-surface)]/85 border border-[var(--border-line)] rounded px-2.5 py-1 backdrop-blur-[2px]">
-        2-capsule bifurcation + 28 mm shaft CBF · {tipGhost ? "Hold active" : "Live 30 Hz"}
+        2-capsule bifurcation + 28 mm shaft CBF · {formatViewportStatus(snapshot, freshness)}
       </div>
 
       {/* Bottom-left dynamic physical scale bar */}

@@ -8,6 +8,9 @@ import {
   formatActiveBranch,
   formatActuatorPowerState,
   formatCheckpointStatus,
+  formatHeaderEpoch,
+  formatViewportStatus,
+  isValidTelemetryPacket,
   resolveSessionMinH,
   verifyBar0Id,
   verifyBar0Liveness,
@@ -141,11 +144,40 @@ test("formatActuatorPowerState enforces explicit confirmation and feed freshness
   );
 });
 
+test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject malformed/stale states", () => {
+  assert.equal(isValidTelemetryPacket({ error: "bad packet" }), false);
+  assert.equal(isValidTelemetryPacket({ schema: 2 }), false);
+  assert.equal(
+    isValidTelemetryPacket({
+      schema: 2,
+      boot_session: "0x1AF0",
+      motion_mode: "MOTION_INHIBITED",
+      tip_pos_mm: [0, 6.5, 0],
+      signed_dist_mm: 3.1,
+    }),
+    true
+  );
+
+  assert.equal(formatViewportStatus(null, "unavailable"), "Not sampled");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED" }, "unavailable"), "State unconfirmed");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED" }, "delayed"), "Telemetry delayed");
+  assert.equal(formatViewportStatus({ driver_online: false, motion_mode: "MOTION_ALLOWED" }, "fresh"), "Driver offline");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_INHIBITED" }, "fresh"), "Hold active");
+  assert.equal(formatViewportStatus({ driver_online: true, motion_mode: "MOTION_ALLOWED" }, "fresh"), "Live 30 Hz");
+
+  assert.equal(formatHeaderEpoch(null, "unavailable"), "EPOCH NOT SAMPLED");
+  assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_ALLOWED", revoked_epoch: 0, authority_epoch: 2 }, "delayed"), "EPOCH UNCONFIRMED");
+  assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 1, authority_epoch: 1 }, "fresh"), "EPOCH HELD (REVOKED #1)");
+  assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_ALLOWED", revoked_epoch: 1, authority_epoch: 3 }, "fresh"), "EPOCH 3 ACTIVE");
+});
+
 test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {
   const srcRoot = path.resolve(import.meta.dirname, "../src");
   const authority = fs.readFileSync(path.join(srcRoot, "components/AuthorityCard.tsx"), "utf8");
   const drawer = fs.readFileSync(path.join(srcRoot, "components/TraceDrawer.tsx"), "utf8");
   const chart = fs.readFileSync(path.join(srcRoot, "components/BarrierStripChart.tsx"), "utf8");
+  const viewport = fs.readFileSync(path.join(srcRoot, "components/SurgicalViewport.tsx"), "utf8");
+  const hook = fs.readFileSync(path.join(srcRoot, "hooks/useAegisTelemetry.ts"), "utf8");
   const app = fs.readFileSync(path.join(srcRoot, "App.tsx"), "utf8");
 
   assert.equal(authority.includes('key="disarm-cta"'), true);
@@ -153,12 +185,14 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
   assert.equal(authority.includes("lastArmedAtRef"), true);
   assert.equal(authority.includes("hold active"), false);
   assert.equal(chart.includes(': "0 mW"'), false);
+  assert.equal(viewport.includes('tipGhost ? "Hold active"'), false);
+  assert.equal(hook.includes("target stayed held"), false);
   assert.equal(authority.includes("min_clearance_mm"), false);
   assert.equal(authority.includes("0x0041"), false);
   assert.equal(drawer.includes("0x0041"), false);
   assert.equal(app.includes("0x0041"), false);
   assert.equal(drawer.includes("BAR0 0x010000ED match · checkpoint delta 0 steps"), false);
-  for (const text of [authority, drawer, chart, app]) {
+  for (const text of [authority, drawer, chart, viewport, hook, app]) {
     assert.equal(/[—–]/.test(text), false, "No em or en dashes allowed in UI copy");
   }
 });

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Download, X } from "lucide-react";
-import type { AegisTelemetrySnapshot } from "../types/telemetry";
+import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
 import {
   classifySource,
   formatCheckpointStatus,
@@ -11,6 +11,7 @@ import {
 interface TraceDrawerProps {
   open: boolean;
   snapshot: AegisTelemetrySnapshot | null;
+  freshness?: FeedFreshness;
   onClose: () => void;
   onExportTrace: () => void;
 }
@@ -30,7 +31,7 @@ function statusClass(status: "Match" | "Mismatch" | "Not sampled"): string {
   return "text-[var(--text-meta)]";
 }
 
-export function TraceDrawer({ open, snapshot, onClose, onExportTrace }: TraceDrawerProps) {
+export function TraceDrawer({ open, snapshot, freshness = "fresh", onClose, onExportTrace }: TraceDrawerProps) {
   const [tab, setTab] = useState<TabId>("event_log");
 
   useEffect(() => {
@@ -124,7 +125,7 @@ export function TraceDrawer({ open, snapshot, onClose, onExportTrace }: TraceDra
             {isInhibited && rootFault && (
               <div className="rounded-md border border-[#A72D26]/35 bg-[#A72D26]/8 dark:border-[#EE8A82]/35 dark:bg-[#EE8A82]/10 p-3 flex flex-col gap-1">
                 <div className="flex items-center justify-between text-[11px] font-semibold text-[#A72D26] dark:text-[#EE8A82]">
-                  <span>CAUSE OF INHIBIT</span>
+                  <span>{freshness === "fresh" ? "CAUSE OF INHIBIT" : "LAST OBSERVED CAUSE (STALE)"}</span>
                   <span className="numeral">{formatElapsed(rootFault.elapsed_ms)} · #{rootFault.seq}</span>
                 </div>
                 <div className="text-[13px] font-medium text-[var(--text-ink)]">
@@ -140,7 +141,13 @@ export function TraceDrawer({ open, snapshot, onClose, onExportTrace }: TraceDra
               <div>
                 <div className="text-[11px] text-[var(--text-meta)]">Active epoch</div>
                 <div className="numeral font-semibold">
-                  {isInhibited ? "None (Held)" : `Epoch ${snapshot?.authority_epoch ?? 0}`}
+                  {!snapshot
+                    ? "Not sampled"
+                    : freshness !== "fresh"
+                      ? "Unconfirmed (stale)"
+                      : isInhibited
+                        ? "None (Held)"
+                        : `Epoch ${snapshot.authority_epoch}`}
                 </div>
               </div>
               <div>

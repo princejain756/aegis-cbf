@@ -192,3 +192,42 @@ export function formatActuatorPowerState(
   const mw = Number.isFinite(snapshot.applied_laser_mw) ? Math.round(snapshot.applied_laser_mw) : 0;
   return { badge: `${mw} mW`, detail: `${mw} mW · Driver active`, status: "active" };
 }
+
+export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnapshot {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  if ("error" in obj) return false;
+  if (typeof obj.schema !== "number" || !Number.isFinite(obj.schema)) return false;
+  if (typeof obj.boot_session !== "string" || obj.boot_session.length === 0) return false;
+  if (typeof obj.motion_mode !== "string" || obj.motion_mode.length === 0) return false;
+  if (!Array.isArray(obj.tip_pos_mm) || obj.tip_pos_mm.length !== 3) return false;
+  if (typeof obj.signed_dist_mm !== "number" || !Number.isFinite(obj.signed_dist_mm)) return false;
+  return true;
+}
+
+export function formatViewportStatus(
+  snapshot: Pick<AegisTelemetrySnapshot, "driver_online" | "motion_mode"> | null | undefined,
+  freshness: FeedFreshness
+): string {
+  if (!snapshot) return "Not sampled";
+  if (freshness === "unavailable") return "State unconfirmed";
+  if (freshness === "delayed") return "Telemetry delayed";
+  if (!snapshot.driver_online) return "Driver offline";
+  if (snapshot.motion_mode === "MOTION_INHIBITED") return "Hold active";
+  return "Live 30 Hz";
+}
+
+export function formatHeaderEpoch(
+  snapshot:
+    | Pick<AegisTelemetrySnapshot, "motion_mode" | "revoked_epoch" | "authority_epoch">
+    | null
+    | undefined,
+  freshness: FeedFreshness
+): string {
+  if (!snapshot) return "EPOCH NOT SAMPLED";
+  if (freshness !== "fresh") return "EPOCH UNCONFIRMED";
+  if (snapshot.motion_mode === "MOTION_INHIBITED") {
+    return `EPOCH HELD (REVOKED #${snapshot.revoked_epoch || snapshot.authority_epoch || 0})`;
+  }
+  return `EPOCH ${snapshot.authority_epoch ?? 0} ACTIVE`;
+}

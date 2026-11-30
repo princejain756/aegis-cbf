@@ -44,6 +44,8 @@ export function AuthorityCard({
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const firedRef = useRef<boolean>(false);
+  const freshnessRef = useRef<FeedFreshness>(freshness);
+  freshnessRef.current = freshness;
 
   const cancelHold = useCallback(() => {
     holdStartRef.current = null;
@@ -81,7 +83,7 @@ export function AuthorityCard({
 
   useEffect(() => {
     const hardInvalid =
-      freshness === "unavailable" ||
+      freshness !== "fresh" ||
       !snapshot ||
       !isInhibited ||
       !snapshot.rearm_eligible ||
@@ -114,6 +116,10 @@ export function AuthorityCard({
 
     const completeHold = () => {
       if (firedRef.current) return;
+      if (freshnessRef.current !== "fresh") {
+        cancelHold();
+        return;
+      }
       firedRef.current = true;
       holdStartRef.current = null;
       const issuedReqId = pendingReqIdRef.current || reqId;

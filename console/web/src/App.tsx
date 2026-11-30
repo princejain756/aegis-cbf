@@ -7,7 +7,7 @@ import { AuthorityCard } from "./components/AuthorityCard";
 import { ChaosDock } from "./components/ChaosDock";
 import { TraceDrawer } from "./components/TraceDrawer";
 import { applyThemeWithoutFreeze } from "./lib/displayLabels";
-import { classifySource } from "./lib/truthContract";
+import { classifySource, formatHeaderEpoch } from "./lib/truthContract";
 
 export function App() {
   const {
@@ -89,11 +89,7 @@ export function App() {
         <div className="flex items-center gap-4">
           <div className="hidden lg:flex items-center gap-4 numeral text-[12px] text-[var(--text-muted)]">
             <span>BOOT {snapshot?.boot_session || "offline"}</span>
-            <span>
-              {snapshot?.motion_mode === "MOTION_INHIBITED"
-                ? `EPOCH HELD (REVOKED #${snapshot?.revoked_epoch || snapshot?.authority_epoch || 0})`
-                : `EPOCH ${snapshot?.authority_epoch ?? 0} ACTIVE`}
-            </span>
+            <span>{formatHeaderEpoch(snapshot, freshness)}</span>
             <span>EVT #{snapshot?.event_seq ?? 0}</span>
           </div>
           <button
@@ -143,6 +139,7 @@ export function App() {
         <TraceDrawer
           open={drawerOpen}
           snapshot={snapshot}
+          freshness={freshness}
           onClose={() => setDrawerOpen(false)}
           onExportTrace={exportTraceJson}
         />
