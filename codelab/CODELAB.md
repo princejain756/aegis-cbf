@@ -267,16 +267,16 @@ QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_POR
 ./scripts/verify-evidence.sh && ./scripts/verify-evidence.sh --self-test
 ```
 
-### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1B222FECBE565`)
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x18A16B86D8FF6`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1B222FECBE565), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x18A16B86D8FF6), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=2063 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=2067 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=2066 < 2067, +2 post-ack mode_stale_rejections[3]) verified
-[PASS] Gate 4b: Frame receipt (pre_seq=2071 final_seq=2072 mode=0 epoch=5, lease=185ms) -> OS SIGSTOP (pid=393237, rc=0) -> LEASE_EXPIRED hold (+205ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +24 resumed mode=0 proposals rejected while held)
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=1844 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=1848 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=1847 < 1848, +1 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (pre_seq=1851 final_seq=1852 mode=0 epoch=5, lease=168ms) -> OS SIGSTOP (pid=352271, rc=0) -> LEASE_EXPIRED hold (+211ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +24 resumed mode=0 proposals rejected while held)
 [PASS] Gate 5: SIGSEGV pid 757762 -> 831490, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=376852 was SIGSTOPped
-[PASS] verify-evidence: 22/22 public SHA-256 + 30/30 receipt path->digest bindings + 3 exact-frame telemetry snapshots matched unified boot_session=0x1B222FECBE565
-[PASS] verify-evidence --self-test: 4/4 negative tamper tests rejected fail-closed
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=348179 was SIGSTOPped
+[PASS] verify-evidence: 27/27 public SHA-256 + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 7/7 parsed QNX gates matched unified boot_session=0x18A16B86D8FF6
+[PASS] verify-evidence --self-test: 8/8 negative tamper tests rejected fail-closed
 ```
 
 **Final Self-Check Rubric:**
