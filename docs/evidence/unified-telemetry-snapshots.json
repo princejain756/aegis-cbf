@@ -1,19 +1,19 @@
 {
-  "boot_session": "0x1AC35BB5BCA21",
-  "captured_utc": "2026-12-01T14:49:37Z",
+  "boot_session": "0x1B64C602007B9",
+  "captured_utc": "2026-12-01T15:56:07Z",
   "01_daylight": {
     "schema": 2,
     "source": "qnx_8_0_qemu_target",
-    "boot_session": "0x1AC35BB5BCA21",
-    "elapsed_ms": 14092,
+    "boot_session": "0x1B64C602007B9",
+    "elapsed_ms": 22516,
     "authority_epoch": 1,
     "revoked_epoch": 0,
     "event_seq": 4,
-    "planner_pid": 253971,
-    "prev_planner_pid": 253971,
-    "arbiter_pid": 249873,
-    "driver_pid": 245775,
-    "prev_driver_pid": 245775,
+    "planner_pid": 262162,
+    "prev_planner_pid": 262162,
+    "arbiter_pid": 258067,
+    "driver_pid": 245777,
+    "prev_driver_pid": 245777,
     "planner_frozen": false,
     "driver_online": true,
     "motion_mode": "MOTION_LIMITED",
@@ -24,17 +24,17 @@
     "rearm_eligible": false,
     "rearm_block_reason": "",
     "recent_secpol_denial": false,
-    "lease_remaining_ms": 192,
-    "cardiac_phase": 0.2059,
+    "lease_remaining_ms": 183,
+    "cardiac_phase": 0.8609,
     "tip_pos_mm": [
-      1.135,
-      5.874,
-      0.473
+      0.795,
+      5.777,
+      0.475
     ],
     "wall_witness_mm": [
-      1.135,
-      3.483,
-      0.28
+      0.795,
+      3.224,
+      0.265
     ],
     "intent_target_mm": [
       4.8,
@@ -42,32 +42,32 @@
       0
     ],
     "raw_vel_mm_s": [
-      10.99,
-      -6.944,
-      -1.19
+      12.043,
+      -6.682,
+      -1.207
     ],
     "safe_vel_mm_s": [
-      10.99,
-      -1.38,
-      -0.724
+      12.043,
+      -0.399,
+      -0.667
     ],
-    "carotid_radius_mm": 3.494,
-    "signed_dist_mm": 2.399,
-    "tip_clearance_mm": 2.399,
-    "shaft_clearance_mm": 2.399,
+    "carotid_radius_mm": 3.235,
+    "signed_dist_mm": 2.562,
+    "tip_clearance_mm": 2.562,
+    "shaft_clearance_mm": 2.562,
     "active_branch": 0,
-    "cbf_h_mm": 0.399,
-    "min_clearance_mm": 2.399,
-    "min_cbf_h_mm": 0.399,
-    "cbf_psi": -5.584,
+    "cbf_h_mm": 0.562,
+    "min_clearance_mm": 2.562,
+    "min_cbf_h_mm": 0.562,
+    "cbf_psi": -6.306,
     "cbf_active": true,
     "laser_latched_off": true,
     "actuator_output_confirmed": true,
     "driver_actuated": true,
     "infeasible_hold": false,
     "applied_laser_mw": 0,
-    "cbf_projections_count": 13,
-    "total_control_ticks": 422,
+    "cbf_projections_count": 12,
+    "total_control_ticks": 671,
     "boundary_breaches_count": 0,
     "secpol_denials_count": 0,
     "arbiter_role_denials_count": 0,
@@ -77,22 +77,22 @@
     "lease_expiries_count": 0,
     "driver_recoveries_count": 0,
     "lost_encoder_steps": 0,
-    "last_planner_seq": 400,
-    "last_actuated_seq": 400,
+    "last_planner_seq": 644,
+    "last_actuated_seq": 643,
     "edu_bar0_id": "0x010000ED",
     "edu_bar0_liveness": "0x5AA50FF0",
     "edu_irq_count": 4,
     "edu_irq_raised_count": 4,
     "edu_irq_handled_count": 4,
-    "edu_irq_vector": 256,
+    "edu_irq_vector": 259,
     "edu_irq_attached": true,
-    "ckpt_generation": 24,
+    "ckpt_generation": 23,
     "ckpt_crc_valid": true,
     "last_accepted_frame_mode": 0,
     "last_actuated_frame_mode": 0,
     "last_actuated_frame_epoch": 1,
     "mode_cbf_projections": [
-      13,
+      12,
       0,
       0,
       0
@@ -105,63 +105,63 @@
     ],
     "invalid_mode_rejections": 0,
     "sync": {
-      "nonce": "sc-2-l8c8umj1vv63",
-      "elapsed_ms": 12154
+      "nonce": "sc-1-zyy30vspez44",
+      "elapsed_ms": 11452
     },
     "receipt": {
-      "request_id": "cap-rearm-1",
+      "request_id": "cap-rearm-1b",
       "prev_epoch": 0,
       "new_epoch": 1,
-      "elapsed_ms": 13478
+      "elapsed_ms": 21858
     },
     "events": [
       {
         "seq": 4,
-        "elapsed_ms": 13692,
+        "elapsed_ms": 22125,
         "source": "safety_arbiter",
         "event": "CBF_PROJECTION",
         "outcome": "Projected",
-        "detail": "seq=388 mode=0 branch=trunk h=+1.97mm r_dot=-0.03; projected safe velocity (0 mW)"
+        "detail": "seq=633 mode=0 branch=trunk h=+1.48mm r_dot=-1.02; projected safe velocity (0 mW)"
       },
       {
         "seq": 3,
-        "elapsed_ms": 13489,
+        "elapsed_ms": 21865,
         "source": "safety_arbiter",
         "event": "FRAME_REJECTED",
         "outcome": "Denied",
-        "detail": "Planner frame seq=383 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch"
+        "detail": "Planner frame seq=627 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch"
       },
       {
         "seq": 2,
-        "elapsed_ms": 13478,
+        "elapsed_ms": 21858,
         "source": "operatord",
         "event": "AUTHORITY_GRANT",
         "outcome": "Allowed",
-        "detail": "Operator granted epoch 1 (prev 0 revoked, held 1049 ms) req=cap-rearm-1"
+        "detail": "Operator granted epoch 1 (prev 0 revoked, held 1050 ms) req=cap-rearm-1b"
       },
       {
         "seq": 1,
-        "elapsed_ms": 10,
+        "elapsed_ms": 7,
         "source": "safety_arbiter",
         "event": "SYSTEM_BOOT",
         "outcome": "Held",
-        "detail": "Boot DISARMED (0 mW); drv pid=245775 BAR0 0x010000ED irq=256; explicit operator arm required"
+        "detail": "Boot DISARMED (0 mW); drv pid=245777 BAR0 0x010000ED irq=259; explicit operator arm required"
       }
     ]
   },
   "02_dark_fault": {
     "schema": 2,
     "source": "qnx_8_0_qemu_target",
-    "boot_session": "0x1AC35BB5BCA21",
-    "elapsed_ms": 17240,
+    "boot_session": "0x1B64C602007B9",
+    "elapsed_ms": 24758,
     "authority_epoch": 2,
     "revoked_epoch": 1,
     "event_seq": 6,
-    "planner_pid": 253971,
-    "prev_planner_pid": 253971,
-    "arbiter_pid": 249873,
+    "planner_pid": 262162,
+    "prev_planner_pid": 262162,
+    "arbiter_pid": 258067,
     "driver_pid": 741378,
-    "prev_driver_pid": 245775,
+    "prev_driver_pid": 245777,
     "planner_frozen": false,
     "driver_online": true,
     "motion_mode": "MOTION_INHIBITED",
@@ -173,16 +173,16 @@
     "rearm_block_reason": "",
     "recent_secpol_denial": false,
     "lease_remaining_ms": 0,
-    "cardiac_phase": 0.8089,
+    "cardiac_phase": 0.467,
     "tip_pos_mm": [
-      4.467,
-      5.529,
-      0.023
+      4.536,
+      5.677,
+      0.041
     ],
     "wall_witness_mm": [
-      4.853,
-      3.339,
-      0.012
+      4.924,
+      3.478,
+      0.022
     ],
     "intent_target_mm": [
       4.8,
@@ -199,133 +199,133 @@
       0,
       0
     ],
-    "carotid_radius_mm": 2.357,
-    "signed_dist_mm": 2.225,
-    "tip_clearance_mm": 2.225,
-    "shaft_clearance_mm": 2.225,
+    "carotid_radius_mm": 2.483,
+    "signed_dist_mm": 2.233,
+    "tip_clearance_mm": 2.233,
+    "shaft_clearance_mm": 2.233,
     "active_branch": 1,
-    "cbf_h_mm": 0.225,
-    "min_clearance_mm": 2.012,
-    "min_cbf_h_mm": 0.012,
-    "cbf_psi": -5.605,
+    "cbf_h_mm": 0.233,
+    "min_clearance_mm": 2.146,
+    "min_cbf_h_mm": 0.146,
+    "cbf_psi": -5.694,
     "cbf_active": false,
     "laser_latched_off": true,
     "actuator_output_confirmed": true,
     "driver_actuated": false,
     "infeasible_hold": false,
     "applied_laser_mw": 0,
-    "cbf_projections_count": 51,
-    "total_control_ticks": 516,
+    "cbf_projections_count": 49,
+    "total_control_ticks": 739,
     "boundary_breaches_count": 0,
     "secpol_denials_count": 0,
     "arbiter_role_denials_count": 0,
     "rearm_rejections_count": 0,
     "last_secpol_errno": 0,
-    "stale_epochs_rejected": 32,
+    "stale_epochs_rejected": 29,
     "lease_expiries_count": 0,
     "driver_recoveries_count": 2,
     "lost_encoder_steps": 0,
-    "last_planner_seq": 436,
-    "last_actuated_seq": 435,
+    "last_planner_seq": 677,
+    "last_actuated_seq": 676,
     "edu_bar0_id": "0x010000ED",
     "edu_bar0_liveness": "0x5AA50FF0",
-    "edu_irq_count": 12,
-    "edu_irq_raised_count": 12,
-    "edu_irq_handled_count": 12,
-    "edu_irq_vector": 256,
+    "edu_irq_count": 11,
+    "edu_irq_raised_count": 11,
+    "edu_irq_handled_count": 11,
+    "edu_irq_vector": 259,
     "edu_irq_attached": true,
-    "ckpt_generation": 70,
+    "ckpt_generation": 66,
     "ckpt_crc_valid": true,
     "last_accepted_frame_mode": 0,
     "last_actuated_frame_mode": 0,
     "last_actuated_frame_epoch": 1,
     "mode_cbf_projections": [
-      51,
+      49,
       0,
       0,
       0
     ],
     "mode_stale_rejections": [
-      32,
+      29,
       0,
       0,
       0
     ],
     "invalid_mode_rejections": 0,
     "sync": {
-      "nonce": "sc-2-l8c8umj1vv63",
-      "elapsed_ms": 12154
+      "nonce": "sc-1-zyy30vspez44",
+      "elapsed_ms": 11452
     },
     "receipt": {
-      "request_id": "cap-rearm-1",
+      "request_id": "cap-rearm-1b",
       "prev_epoch": 0,
       "new_epoch": 1,
-      "elapsed_ms": 13478
+      "elapsed_ms": 21858
     },
     "events": [
       {
         "seq": 6,
-        "elapsed_ms": 17225,
+        "elapsed_ms": 24753,
         "source": "supervisor_d",
         "event": "DRIVER_RESTORED",
         "outcome": "Verified",
-        "detail": "Respawn pid=245775 -> 741378; CRC gen=70 steps=52 lost=0 (authority stays held)"
+        "detail": "Respawn pid=245777 -> 741378; CRC gen=66 steps=49 lost=0 (authority stays held)"
       },
       {
         "seq": 5,
-        "elapsed_ms": 15359,
+        "elapsed_ms": 23720,
         "source": "drv_pci_stage",
         "event": "SIGSEGV_FAULT",
         "outcome": "Inhibited",
-        "detail": "Fault on driver pid=245775 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked"
+        "detail": "Fault on driver pid=245777 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked"
       },
       {
         "seq": 4,
-        "elapsed_ms": 13692,
+        "elapsed_ms": 22125,
         "source": "safety_arbiter",
         "event": "CBF_PROJECTION",
         "outcome": "Projected",
-        "detail": "seq=388 mode=0 branch=trunk h=+1.97mm r_dot=-0.03; projected safe velocity (0 mW)"
+        "detail": "seq=633 mode=0 branch=trunk h=+1.48mm r_dot=-1.02; projected safe velocity (0 mW)"
       },
       {
         "seq": 3,
-        "elapsed_ms": 13489,
+        "elapsed_ms": 21865,
         "source": "safety_arbiter",
         "event": "FRAME_REJECTED",
         "outcome": "Denied",
-        "detail": "Planner frame seq=383 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch"
+        "detail": "Planner frame seq=627 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch"
       },
       {
         "seq": 2,
-        "elapsed_ms": 13478,
+        "elapsed_ms": 21858,
         "source": "operatord",
         "event": "AUTHORITY_GRANT",
         "outcome": "Allowed",
-        "detail": "Operator granted epoch 1 (prev 0 revoked, held 1049 ms) req=cap-rearm-1"
+        "detail": "Operator granted epoch 1 (prev 0 revoked, held 1050 ms) req=cap-rearm-1b"
       },
       {
         "seq": 1,
-        "elapsed_ms": 10,
+        "elapsed_ms": 7,
         "source": "safety_arbiter",
         "event": "SYSTEM_BOOT",
         "outcome": "Held",
-        "detail": "Boot DISARMED (0 mW); drv pid=245775 BAR0 0x010000ED irq=256; explicit operator arm required"
+        "detail": "Boot DISARMED (0 mW); drv pid=245777 BAR0 0x010000ED irq=259; explicit operator arm required"
       }
     ]
   },
   "03_rearm": {
     "schema": 2,
     "source": "qnx_8_0_qemu_target",
-    "boot_session": "0x1AC35BB5BCA21",
-    "elapsed_ms": 19385,
+    "boot_session": "0x1B64C602007B9",
+    "elapsed_ms": 26819,
     "authority_epoch": 3,
     "revoked_epoch": 1,
     "event_seq": 12,
-    "planner_pid": 253971,
-    "prev_planner_pid": 253971,
-    "arbiter_pid": 249873,
+    "planner_pid": 262162,
+    "prev_planner_pid": 262162,
+    "arbiter_pid": 258067,
     "driver_pid": 741378,
-    "prev_driver_pid": 245775,
+    "prev_driver_pid": 245777,
     "planner_frozen": false,
     "driver_online": true,
     "motion_mode": "MOTION_LIMITED",
@@ -337,16 +337,16 @@
     "rearm_block_reason": "",
     "recent_secpol_denial": true,
     "lease_remaining_ms": 189,
-    "cardiac_phase": 0.2637,
+    "cardiac_phase": 0.8069,
     "tip_pos_mm": [
-      4.558,
-      5.631,
-      -0.008
+      4.514,
+      5.615,
+      0.018
     ],
     "wall_witness_mm": [
-      4.922,
-      3.566,
-      -0.005
+      4.914,
+      3.349,
+      0.009
     ],
     "intent_target_mm": [
       4.8,
@@ -354,158 +354,158 @@
       0
     ],
     "raw_vel_mm_s": [
-      0.654,
-      -6.023,
-      -0.081
+      0.811,
+      -5.963,
+      -0.153
     ],
     "safe_vel_mm_s": [
-      -0.337,
-      -0.407,
-      -0.088
+      0.161,
+      0.142,
+      -0.125
     ],
-    "carotid_radius_mm": 2.57,
-    "signed_dist_mm": 2.097,
-    "tip_clearance_mm": 2.097,
-    "shaft_clearance_mm": 2.097,
+    "carotid_radius_mm": 2.357,
+    "signed_dist_mm": 2.302,
+    "tip_clearance_mm": 2.302,
+    "shaft_clearance_mm": 2.302,
     "active_branch": 1,
-    "cbf_h_mm": 0.097,
-    "min_clearance_mm": 2.012,
-    "min_cbf_h_mm": 0.012,
-    "cbf_psi": -5.703,
+    "cbf_h_mm": 0.302,
+    "min_clearance_mm": 2.146,
+    "min_cbf_h_mm": 0.146,
+    "cbf_psi": -6.125,
     "cbf_active": true,
     "laser_latched_off": true,
     "actuator_output_confirmed": true,
     "driver_actuated": true,
     "infeasible_hold": false,
     "applied_laser_mw": 0,
-    "cbf_projections_count": 60,
-    "total_control_ticks": 580,
+    "cbf_projections_count": 54,
+    "total_control_ticks": 800,
     "boundary_breaches_count": 0,
     "secpol_denials_count": 1,
     "arbiter_role_denials_count": 2,
     "rearm_rejections_count": 0,
     "last_secpol_errno": 1,
-    "stale_epochs_rejected": 84,
+    "stale_epochs_rejected": 82,
     "lease_expiries_count": 0,
     "driver_recoveries_count": 2,
     "lost_encoder_steps": 0,
-    "last_planner_seq": 528,
-    "last_actuated_seq": 527,
+    "last_planner_seq": 764,
+    "last_actuated_seq": 763,
     "edu_bar0_id": "0x010000ED",
     "edu_bar0_liveness": "0x5AA50FF0",
-    "edu_irq_count": 13,
-    "edu_irq_raised_count": 14,
-    "edu_irq_handled_count": 13,
-    "edu_irq_vector": 256,
+    "edu_irq_count": 12,
+    "edu_irq_raised_count": 12,
+    "edu_irq_handled_count": 12,
+    "edu_irq_vector": 259,
     "edu_irq_attached": true,
-    "ckpt_generation": 79,
+    "ckpt_generation": 72,
     "ckpt_crc_valid": true,
     "last_accepted_frame_mode": 0,
     "last_actuated_frame_mode": 0,
     "last_actuated_frame_epoch": 3,
     "mode_cbf_projections": [
-      60,
+      54,
       0,
       0,
       0
     ],
     "mode_stale_rejections": [
-      84,
+      82,
       0,
       0,
       0
     ],
     "invalid_mode_rejections": 0,
     "sync": {
-      "nonce": "sc-2-l8c8umj1vv63",
-      "elapsed_ms": 12154
+      "nonce": "sc-2-qjincv124vul6",
+      "elapsed_ms": 26483
     },
     "receipt": {
       "request_id": "cap-rearm-2",
       "prev_epoch": 2,
       "new_epoch": 3,
-      "elapsed_ms": 19030
+      "elapsed_ms": 26580
     },
     "events": [
       {
         "seq": 12,
-        "elapsed_ms": 19093,
+        "elapsed_ms": 26654,
         "source": "safety_arbiter",
         "event": "CBF_PROJECTION",
         "outcome": "Projected",
-        "detail": "seq=520 mode=0 branch=branch h=+0.15mm r_dot=+0.77; projected safe velocity (0 mW)"
+        "detail": "seq=759 mode=0 branch=branch h=+0.35mm r_dot=-0.46; projected safe velocity (0 mW)"
       },
       {
         "seq": 11,
-        "elapsed_ms": 19056,
+        "elapsed_ms": 26601,
         "source": "safety_arbiter",
         "event": "FRAME_REJECTED",
         "outcome": "Denied",
-        "detail": "Planner frame seq=519 mode=0 epoch=1 cur_epoch=3 rejected: Stale Authority Epoch"
+        "detail": "Planner frame seq=758 mode=0 epoch=1 cur_epoch=3 rejected: Stale Authority Epoch"
       },
       {
         "seq": 10,
-        "elapsed_ms": 19030,
+        "elapsed_ms": 26580,
         "source": "operatord",
         "event": "AUTHORITY_GRANT",
         "outcome": "Allowed",
-        "detail": "Operator granted epoch 3 (prev 2 revoked, held 1050 ms) req=cap-rearm-2"
+        "detail": "Operator granted epoch 3 (prev 2 revoked, held 1049 ms) req=cap-rearm-2"
       },
       {
         "seq": 9,
-        "elapsed_ms": 17904,
+        "elapsed_ms": 25486,
         "source": "safety_arbiter",
         "event": "OP_CMD_DENIED",
         "outcome": "Denied",
-        "detail": "Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=253971 (is_ai=1) -> EPERM"
+        "detail": "Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=262162 (is_ai=1) -> EPERM"
       },
       {
         "seq": 8,
-        "elapsed_ms": 17903,
+        "elapsed_ms": 25483,
         "source": "safety_arbiter",
         "event": "OP_OPEN_DENIED",
         "outcome": "Denied",
-        "detail": "Denied unauthorized pid=253971 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)"
+        "detail": "Denied unauthorized pid=262162 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)"
       },
       {
         "seq": 7,
-        "elapsed_ms": 17901,
+        "elapsed_ms": 25482,
         "source": "secpol",
         "event": "SECPOL_DENIED",
         "outcome": "Denied",
-        "detail": "procnto denied aegis_ai_t pid=253971 open(/dev/aegis/stage_hw) -> Operation not permitted (errno=1)"
+        "detail": "procnto denied aegis_ai_t pid=262162 open(/dev/aegis/stage_hw) -> Operation not permitted (errno=1)"
       },
       {
         "seq": 6,
-        "elapsed_ms": 17225,
+        "elapsed_ms": 24753,
         "source": "supervisor_d",
         "event": "DRIVER_RESTORED",
         "outcome": "Verified",
-        "detail": "Respawn pid=245775 -> 741378; CRC gen=70 steps=52 lost=0 (authority stays held)"
+        "detail": "Respawn pid=245777 -> 741378; CRC gen=66 steps=49 lost=0 (authority stays held)"
       },
       {
         "seq": 5,
-        "elapsed_ms": 15359,
+        "elapsed_ms": 23720,
         "source": "drv_pci_stage",
         "event": "SIGSEGV_FAULT",
         "outcome": "Inhibited",
-        "detail": "Fault on driver pid=245775 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked"
+        "detail": "Fault on driver pid=245777 (devctl_timeout); cmd latch off (output unconfirmed); epoch 1 revoked"
       },
       {
         "seq": 4,
-        "elapsed_ms": 13692,
+        "elapsed_ms": 22125,
         "source": "safety_arbiter",
         "event": "CBF_PROJECTION",
         "outcome": "Projected",
-        "detail": "seq=388 mode=0 branch=trunk h=+1.97mm r_dot=-0.03; projected safe velocity (0 mW)"
+        "detail": "seq=633 mode=0 branch=trunk h=+1.48mm r_dot=-1.02; projected safe velocity (0 mW)"
       },
       {
         "seq": 3,
-        "elapsed_ms": 13489,
+        "elapsed_ms": 21865,
         "source": "safety_arbiter",
         "event": "FRAME_REJECTED",
         "outcome": "Denied",
-        "detail": "Planner frame seq=383 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch"
+        "detail": "Planner frame seq=627 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch"
       }
     ]
   },
@@ -513,11 +513,11 @@
     "01_daylight": {
       "source_badge": "QNX 8.0 QEMU Target (Non-Clinical)",
       "header_epoch_badge": "EPOCH 1 ACTIVE",
-      "margin_hx_text": "+0.40 mm",
-      "clearance_dx_text": "2.40 mm",
-      "witness_pill": "Tip d(x): 2.40 mm",
-      "cmd_loopback_text": "#400 OK",
-      "pci_driver_pid_text": "PID 245775",
+      "margin_hx_text": "+0.56 mm",
+      "clearance_dx_text": "2.56 mm",
+      "witness_pill": "Tip d(x): 2.56 mm",
+      "cmd_loopback_text": "#643 OK",
+      "pci_driver_pid_text": "PID 245777",
       "pci_driver_status_text": "Online",
       "secpol_badge_text": "secpol 0 EPERM · role 0",
       "drawer_open": false,
@@ -534,7 +534,7 @@
       "feed_live": true,
       "atomic_dom_match": true,
       "atomic_selected_field_consistency": true,
-      "frame_id": 59,
+      "frame_id": 291,
       "witness_source": "canvas_dataset_sync_not_pixel_ocr"
     },
     "02_dark_fault": {
@@ -543,9 +543,9 @@
       "margin_hx_text": "+0.23 mm",
       "clearance_dx_text": "2.23 mm",
       "witness_pill": "Tip d(x): 2.23 mm",
-      "cmd_loopback_text": "#435 Held",
+      "cmd_loopback_text": "#676 Held",
       "pci_driver_pid_text": "PID 741378",
-      "pci_driver_status_text": "Held · prev 245775",
+      "pci_driver_status_text": "Held · prev 245777",
       "secpol_badge_text": "secpol 0 EPERM · role 0",
       "drawer_open": false,
       "drawer_boot_session": null,
@@ -561,24 +561,24 @@
       "feed_live": true,
       "atomic_dom_match": true,
       "atomic_selected_field_consistency": true,
-      "frame_id": 139,
+      "frame_id": 349,
       "witness_source": "canvas_dataset_sync_not_pixel_ocr"
     },
     "03_rearm": {
       "source_badge": "QNX 8.0 QEMU Target (Non-Clinical)",
       "header_epoch_badge": "EPOCH 3 ACTIVE",
-      "margin_hx_text": "+0.10 mm",
-      "clearance_dx_text": "2.10 mm",
-      "witness_pill": "Tip d(x): 2.10 mm",
-      "cmd_loopback_text": "#527 OK",
+      "margin_hx_text": "+0.30 mm",
+      "clearance_dx_text": "2.30 mm",
+      "witness_pill": "Tip d(x): 2.30 mm",
+      "cmd_loopback_text": "#763 OK",
       "pci_driver_pid_text": "PID 741378",
-      "pci_driver_status_text": "Online · prev 245775",
+      "pci_driver_status_text": "Online · prev 245777",
       "secpol_badge_text": "secpol 1 EPERM · role 2",
       "drawer_open": true,
-      "drawer_boot_session": "0x1AC35BB5BCA21",
+      "drawer_boot_session": "0x1B64C602007B9",
       "drawer_revoked_epoch": "Epoch 1",
       "drawer_epoch_chain": "E1 revoked → E2 held/revoked → E3 granted",
-      "drawer_plan_act_seq": "#528 → #527",
+      "drawer_plan_act_seq": "#764 → #763",
       "disarm_button_disabled": false,
       "theme": "daylight",
       "viewport_width": 1440,
@@ -588,7 +588,7 @@
       "feed_live": true,
       "atomic_dom_match": true,
       "atomic_selected_field_consistency": true,
-      "frame_id": 198,
+      "frame_id": 404,
       "witness_source": "canvas_dataset_sync_not_pixel_ocr"
     }
   }

@@ -1,8 +1,8 @@
 {
   "project": "AEGIS-CBF",
   "track": "Robotics & Medical",
-  "captured_utc": "2026-12-01T14:50:06Z",
-  "screenshots_captured_utc": "2026-12-01T14:49:37Z",
+  "captured_utc": "2026-12-01T15:56:36Z",
+  "screenshots_captured_utc": "2026-12-01T15:56:07Z",
   "target": {
     "os": "QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64",
     "machine": "qemu-system-x86_64 --cpu max -smp 2 -m 1G -device edu -device virtio-net-pci -device virtio-rng-pci",
@@ -11,7 +11,7 @@
   },
   "binary_distribution_note": "QNX Neutrino 8.0 compiled ELF binaries and mkqnximage IFS artifacts are not redistributed in the public Git repository under non-commercial QNX SDP 8.0 license restrictions; native_sources_sha256 pins the exact audited C/header/policy inputs alongside recorded target digests and the machine-generated build receipt in docs/evidence/qnx-build-receipt.txt verified by scripts/verify-evidence.sh (plus --qnx-artifacts for licensed local builds).",
   "native_sources_sha256": {
-    "include/aegis_protocol.h": "9123f1d83173f34c29b1154807ea3557c0bd5c53ad6717ca5fc17361a86fec81",
+    "include/aegis_protocol.h": "cec5b3752a6bafcf2f729a3bd3c49e1ce21bef8656e3de2809f5f4752c78e1a2",
     "include/authority_fsm.h": "697fff2b85d20bb3fc5b03492913b2eef404e233956491bb96f200a0f6cedc83",
     "include/cbf_math.h": "fdb410d5d5711a6df206361b7040a0c6f53985163c5de2f245daef93d425e008",
     "include/trained_policy_weights.h": "266d0f2f6fda44b54480a85f21997e05f440476e8f44194902fc1e884a3d11d8",
@@ -21,7 +21,7 @@
     "src/safety_arbiter/main.c": "b8917bf100a2bf3cc5f40b498b626373eded292baffd234cb5f6aadb95eed1ff",
     "src/ai_planner/main.c": "479d580960931f8ca70bf818f1e07e643f46696bb0ac087a5cc7b960e1e3b382",
     "src/supervisor_d/main.c": "554897d1a922670d4b8f4e593f807f6a064f09da3df13b2d3e0cb83b74f776c1",
-    "src/telemetry_gw/main.c": "7cb14fd015897a6cf643b42cff41866e48ea609b9ae3815184fa7643d8282eb8",
+    "src/telemetry_gw/main.c": "d69e96451b401a305e0a11aa2a16d6b123f5542a51c6e190072fe3aabb91d8d4",
     "qnx/policy/aegis.secpol": "f01f9a0f41dda0201b36f86d35446446875f50a5af60fa3cc948ac7ff7e39f2a"
   },
   "build_inputs_sha256": {
@@ -29,18 +29,18 @@
     "scripts/build-qnx.sh": "ab82da4f47edc260f4347420c416737a2cc3a7f76e7c69fb381303a7ce2664d7",
     "scripts/merge-secpol.sh": "b7e93c97e9723ef52e1b4100f931ccc8e564524245d26051d6e3ea6e4b0d9100",
     "scripts/run-qemu.sh": "caa3ba272b3c9e0a1754dee1d9a30c39d29efe703c395fb8e198035b46fa2cdf",
-    "scripts/verify-gates.sh": "dca6272c73e837451406f2f75db28d7dd1c0ff2189f7b1555e808fd15097b58e",
-    "scripts/verify-evidence.sh": "6534158fe3464850e5b6a58f08115b383570b49afb7417d4b0c09e0289b8fdca",
-    "scripts/capture-evidence.mjs": "562fb7a90f3567730c81f39a9704a7275e60e2390107658da41bfea0af4bf571",
-    "tests/unit/test_invariants.c": "189e08b23e9e4f5ac0b1102e9d3780218b90584ce376eda96d690854358ceb02"
+    "scripts/verify-gates.sh": "47fc82f7622403965bbd269c6f87d76c2e3e6082cdbb5a4305868f38dfd1f0cf",
+    "scripts/verify-evidence.sh": "428b411c36120ea7fc5a0ded178dd9490cec57e337ff5ea0addca575a40d1a7b",
+    "scripts/capture-evidence.mjs": "d91faa650027a1a214b8948e2eea712d8d04110499a0cf6de783ab4fa9fcbf22",
+    "tests/unit/test_invariants.c": "0053a69cc5b4bac959fb3cd76fd811d163ee8d5d250aa2ea497aab7d777aa54e"
   },
   "unified_telemetry_snapshots_file": "docs/evidence/unified-telemetry-snapshots.json",
-  "unified_telemetry_snapshots_sha256": "39e73468a7c9115b402b236c8376249d60b63df0a46edc46882db137a5fce8ed",
+  "unified_telemetry_snapshots_sha256": "07fa2768c1cfb0db3c8e9c6e855cff551989d89a4e31f44d2eb794336ce78c7e",
   "qnx_build_receipt": {
-    "native_sources_commit": "c97b143d672e52fd29a98ac2cf85d6a742321656",
+    "native_sources_commit": "0514094bd31a98085e041cebc16a6a02c35098b7",
     "build_receipt_file": "docs/evidence/qnx-build-receipt.txt",
-    "build_receipt_sha256": "fc0aa7a710d7408afc7dc1096a0ef0d58ec1f3a532a39ac1944467977fe4a352",
-    "script_snapshot_note": "All 12 native_sources_sha256 C/header/secpol inputs (including canonical single-pass strict top-level JSON parser aegis_parse_operator_cmd_json() + typed DCMD_AEGIS_CMD aegis_cmd_req_t and optional expected_epoch/expected_boot_session authority command fencing across telemetry_gw, safety_arbiter, and aegis_protocol.h), all 8 build_inputs_sha256 files, 31/31 console files, and scripts/capture-evidence.mjs match commit c97b143d672e52fd29a98ac2cf85d6a742321656; scripts/verify-evidence.sh enforces fixed independent coverage totals (28/28 public SHA-256, 31/31 git-verified console files + browser-provenance.json + --check-dist, 32/32 receipt path->digest bindings, receipt # native_sources_commit header equality, 3/3 atomic DOM+telemetry snapshots, 8/8 strict positive parsed QNX gates including symmetric Gate 7b dual-probe records [standard + spaced-JSON reserved_nonce drop_telemetry] and section-scoped [GATE5B_RAW] + strict-grammar 1..10-record post-gate slog2info binding, fail-closed git ancestry + non-assert PYTHONOPTIMIZE guard, --qnx-artifacts for licensed builds, and 31/31 --self-test tamper rejections).",
+    "build_receipt_sha256": "d5053550b0b3b104e524288c386aa9d1f459d43fde37ff659fd62ecdb8f131cb",
+    "script_snapshot_note": "All 12 native_sources_sha256 C/header/secpol inputs (including canonical single-pass strict top-level JSON parser aegis_parse_operator_cmd_json() + typed DCMD_AEGIS_CMD aegis_cmd_req_t and mandatory expected_epoch/expected_boot_session authority command fencing across telemetry_gw, safety_arbiter, and aegis_protocol.h), all 8 build_inputs_sha256 files, 31/31 console files, and scripts/capture-evidence.mjs match commit 0514094bd31a98085e041cebc16a6a02c35098b7; scripts/verify-evidence.sh enforces fixed independent coverage totals (28/28 public SHA-256, 31/31 git-verified console files + browser-provenance.json + --check-dist, 32/32 receipt path->digest bindings, receipt # native_sources_commit header equality, 3/3 atomic DOM+telemetry snapshots, 8/8 strict positive parsed QNX gates including 4-probe live_qnx_authority_fence, symmetric Gate 7b dual-probe records [standard + spaced-JSON reserved_nonce drop_telemetry], and section-scoped [GATE5B_RAW] + strict-grammar 1..10-record post-gate slog2info binding, fail-closed git ancestry + non-assert PYTHONOPTIMIZE guard, --qnx-artifacts for licensed builds, and 34/34 --self-test tamper rejections).",
     "qcc_target": "12.2.0,gcc_ntox86_64",
     "qnx_compiler_version": "Toolchain: 12.2.0 Version: gcc_ntox86_64",
     "build_command": "./scripts/build-qnx.sh --image-dir /root/aegis-cbf-build/qemu-vm && (cd /root/aegis-cbf-build/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/root/aegis-cbf-build/merged.secpol --build)",
@@ -57,46 +57,46 @@
       "qemu-vm/local/options": "f7d8b233ba92d60dae7b4d4febc83f14479a1ca6e5326fb89a75498d914556e3",
       "qemu-vm/output/build/secpol.bin": "e7d3d6be74d28bde72617514f23e36c289eb0c1ae6f91655a500cf2e35544856"
     },
-    "target_host_verified_utc": "2026-12-01T14:50:06Z"
+    "target_host_verified_utc": "2026-12-01T15:56:36Z"
   },
   "artifacts_sha256": {
     "build/qnx/supervisor_d": "331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e",
     "build/qnx/drv_pci_stage": "195cc5265d96dd0338c1898383ceafeabf8000648cb68c46ff70e8fe095ee72a",
-    "build/qnx/safety_arbiter": "6b9947e8e6200d79fba24b3c7f778486e39b89db5de610a5668282849c966526",
-    "build/qnx/ai_planner": "a0e9e1af003bee92edbd8e45f8e988e9450353ced72ba84e368771390673cfaa",
-    "build/qnx/telemetry_gw": "d0c244c69d99c135d2cdbe3d02016cd30ccd80bda20c25c4114155f49ff6cb02",
+    "build/qnx/safety_arbiter": "b63334479044a24f3c96cf10ba01bbf554086fb650329b915b554ee2663ea0d8",
+    "build/qnx/ai_planner": "d35d3704b607ba941543c7075daa0cd922f7bdb1fe0c2fa1edda38da55af7e2b",
+    "build/qnx/telemetry_gw": "e98ce22b06471621a22b92503af78d5445861b2acbad1cb68c2cc0ac8195c582",
     "build/qnx/aegis.secpol.bin": "d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805",
-    "qemu-vm/output/ifs.bin": "722f6569845f12eb4f97e1b3406246784562cd18dcf7019928010e1017f05093"
+    "qemu-vm/output/ifs.bin": "d603c626bc0b7b1695a6e7f9af91c8d3608627b1936746d55492d4fb82c2d0d8"
   },
   "pre_boot_disk_artifacts_sha256": {
     "qemu-vm/output/disk-qemu.vmdk": "5668a42db43b787d70b2af6aa0dbf6cc432508a709b24c7d0708b5405ee9e1f4",
-    "qemu-vm/output/disk-qemu": "f933b77d0de38660196d2d6813ec5b15b66c952127ae4dfa380b18ca71561d90",
+    "qemu-vm/output/disk-qemu": "cee8af25ce736f2d0ef35566312af65eda2d3a550189e24ac6c216c2ee6c3d2e",
     "note": "Captured immediately after mkqnximage --build and strictly prior to QEMU boot; runtime guest filesystem writes mutate disk state after boot."
   },
   "screenshots_1440x900": {
     "mockups/live_flagship_01_daylight.png": {
-      "sha256": "a44b1e0f591669ece7287a6ac6c6678182d9afba60cd23cf815a57c6e8bd0789",
+      "sha256": "87da3611b78d499b67e9c27c8ad8f4933f719b4a36501f164511a4b3565345e5",
       "source": "qnx_8_0_qemu_target",
       "theme": "daylight",
-      "boot_session": "0x1AC35BB5BCA21",
-      "actuated_seq": 400,
+      "boot_session": "0x1B64C602007B9",
+      "actuated_seq": 643,
       "epoch": "EPOCH 1 ACTIVE",
       "revoked_epoch": 0,
-      "margin_hx": "+0.40 mm",
-      "clearance_dx": "2.40 mm",
-      "witness_pill": "Tip d(x): 2.40 mm",
+      "margin_hx": "+0.56 mm",
+      "clearance_dx": "2.56 mm",
+      "witness_pill": "Tip d(x): 2.56 mm",
       "secpol_denials": 0,
       "overflow_x": false,
       "overflow_y": false,
-      "driver_pid": 245775,
-      "driver_pid_prev": 245775
+      "driver_pid": 245777,
+      "driver_pid_prev": 245777
     },
     "mockups/live_flagship_02_dark_fault.png": {
-      "sha256": "375c8b457342d5f63dfb91acd95c365a2c397d8dd2e69a4bc68403bda08bc815",
+      "sha256": "b23dc4617befee239c430931dece5fc9b8a45e805d16fa182ac936e792e505e9",
       "source": "qnx_8_0_qemu_target",
       "theme": "dark_room",
-      "boot_session": "0x1AC35BB5BCA21",
-      "actuated_seq": 435,
+      "boot_session": "0x1B64C602007B9",
+      "actuated_seq": 676,
       "epoch": "E2 HELD \u00b7 E1 REVOKED",
       "revoked_epoch": 1,
       "margin_hx": "+0.23 mm",
@@ -105,33 +105,33 @@
       "secpol_denials": 0,
       "overflow_x": false,
       "overflow_y": false,
-      "driver_pid_prev": 245775,
+      "driver_pid_prev": 245777,
       "driver_pid_restored": 741378
     },
     "mockups/live_flagship_03_rearm.png": {
-      "sha256": "9fd540a28a44c6a7b9fa3589c950bef74d359ef331937ccc1befe8d7aa226c80",
+      "sha256": "7b4ee1219e72c43c1275048d04393cb528628cd7fb5a9b1d1593647a3b2f9fe9",
       "source": "qnx_8_0_qemu_target",
       "theme": "daylight",
-      "boot_session": "0x1AC35BB5BCA21",
-      "actuated_seq": 527,
+      "boot_session": "0x1B64C602007B9",
+      "actuated_seq": 763,
       "epoch": "EPOCH 3 ACTIVE",
       "revoked_epoch": 1,
-      "margin_hx": "+0.10 mm",
-      "clearance_dx": "2.10 mm",
-      "witness_pill": "Tip d(x): 2.10 mm",
+      "margin_hx": "+0.30 mm",
+      "clearance_dx": "2.30 mm",
+      "witness_pill": "Tip d(x): 2.30 mm",
       "secpol_denials": 1,
       "overflow_x": false,
       "overflow_y": false,
-      "driver_pid_prev": 245775,
+      "driver_pid_prev": 245777,
       "driver_pid_restored": 741378
     }
   },
   "qnx_live_gates": {
-    "boot_session": "0x1AC35BB5BCA21",
+    "boot_session": "0x1B64C602007B9",
     "transcript_file": "docs/evidence/native-qnx-gates.txt",
-    "transcript_sha256": "98dc0ce19df7849c9acf0359fc3c6f06d1174f45e1631baf73b1873b651d243e",
+    "transcript_sha256": "1c53b5af3f64fefcbce38ac082843be9adb2100e383c46f578d3cc679c77fea2",
     "result_json_file": "docs/evidence/native-qnx-gates-result.json",
-    "result_json_sha256": "ad07fdce0b5d249347c7ed1696d992dd09de52da77de1621fb9d4e4daa8be694",
+    "result_json_sha256": "db939b716272e02329620f5ed830a946519e523da3f6f29ad604a2f77994d18c",
     "gates_passed": [
       "Gate 1",
       "Gate 2",
@@ -144,40 +144,70 @@
     ],
     "pci_edu_bar0_id": "0x010000ED",
     "pci_edu_liveness": "0x5AA50FF0",
-    "msi_irq_vector": 256,
-    "gate4_mode1_frame_seq": 810,
-    "gate4_mode1_post_ack_projections": 2,
-    "gate4_mode3_rejected_seq": 814,
+    "msi_irq_vector": 259,
+    "gate4_mode1_frame_seq": 1047,
+    "gate4_mode1_post_ack_projections": 1,
+    "gate4_mode3_rejected_seq": 1051,
     "gate4_mode3_rejected_epoch": 4,
     "gate4_mode3_current_epoch": 5,
     "gate4_mode3_post_ack_rejections": 1,
-    "gate4_last_actuated_seq_frozen": 813,
-    "gate4b_pre_freeze_act_seq": 818,
-    "gate4b_final_pre_freeze_act_seq": 819,
-    "gate4b_pre_freeze_lease_ms": 174,
-    "gate4b_lease_expired_delta_ms": 229,
+    "gate4_last_actuated_seq_frozen": 1050,
+    "gate4b_pre_freeze_act_seq": 1054,
+    "gate4b_final_pre_freeze_act_seq": 1055,
+    "gate4b_pre_freeze_lease_ms": 198,
+    "gate4b_lease_expired_delta_ms": 215,
     "gate4b_revoked_epoch": 5,
-    "gate4b_post_sigcont_mode0_rejections": 25,
-    "gate4b_planner_sigstop_pid": 253971,
-    "gate5b_arbiter_pid": 249873,
+    "gate4b_post_sigcont_mode0_rejections": 24,
+    "gate4b_planner_sigstop_pid": 262162,
+    "gate5b_arbiter_pid": 258067,
     "gate5b_stop_rc": 0,
     "gate5b_observed_state": "STOPPED",
     "gate5b_cont_rc": 0,
     "sigsegv_respawn_pids": [
-      245775,
+      245777,
       741378,
       815106
     ],
     "lost_encoder_steps": 0,
+    "authority_fence_probes": [
+      {
+        "kind": "missing_fence",
+        "accepted": false,
+        "epoch_before": 11,
+        "epoch_after": 11
+      },
+      {
+        "kind": "partial_fence",
+        "accepted": false,
+        "epoch_before": 11,
+        "epoch_after": 11
+      },
+      {
+        "kind": "stale_epoch",
+        "accepted": false,
+        "epoch_before": 11,
+        "epoch_after": 11,
+        "rearm_rejections_before": 1,
+        "rearm_rejections_after": 2
+      },
+      {
+        "kind": "wrong_session",
+        "accepted": false,
+        "epoch_before": 11,
+        "epoch_after": 11,
+        "rearm_rejections_before": 2,
+        "rearm_rejections_after": 3
+      }
+    ],
     "gate7b_probes": [
       {
         "kind": "standard",
-        "boot_session": "0x1AC35BB5BCA21",
+        "boot_session": "0x1B64C602007B9",
         "nonce": "verify-qnx-sync-v29",
-        "sync_elapsed_ms": 40358,
-        "snap_elapsed_ms": 40358,
+        "sync_elapsed_ms": 47737,
+        "snap_elapsed_ms": 47737,
         "target_age_ms": 0,
-        "rtt_ms": 8.1,
+        "rtt_ms": 2.6,
         "pre_event_seq": 40,
         "post_event_seq": 40,
         "pre_epoch": 11,
@@ -185,12 +215,12 @@
       },
       {
         "kind": "reserved_nonce",
-        "boot_session": "0x1AC35BB5BCA21",
+        "boot_session": "0x1B64C602007B9",
         "nonce": "drop_telemetry",
-        "sync_elapsed_ms": 40402,
-        "snap_elapsed_ms": 40402,
+        "sync_elapsed_ms": 47777,
+        "snap_elapsed_ms": 47777,
         "target_age_ms": 0,
-        "rtt_ms": 4.8,
+        "rtt_ms": 2.6,
         "pre_event_seq": 40,
         "post_event_seq": 40,
         "pre_epoch": 11,
@@ -218,5 +248,5 @@
     "long_horizon_cbf_8x_continuous_breaches": 0
   },
   "browser_provenance_file": "docs/evidence/browser-provenance.json",
-  "browser_provenance_sha256": "eb8cec8f57f63e1eecf82ffad3204188d2a501710b53cbd79a8af9929189cc81"
+  "browser_provenance_sha256": "4387632e616065a53e188ed21bba6f1c95ce25907570aa8b3d011c726dcb6571"
 }
