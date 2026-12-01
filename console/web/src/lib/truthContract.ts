@@ -282,22 +282,27 @@ export function resolveCanonicalClearance(
 }
 
 export function formatMarginMm(h: number | null | undefined): string {
+  if (h === null || h === undefined) return "Not sampled";
   const n = Number(h);
   if (!Number.isFinite(n)) return "Not sampled";
   if (n < 0) {
     const absVal = Math.abs(n);
+    if (absVal < 0.0005) return "<0.000 mm";
     return absVal < 0.05 ? `-${absVal.toFixed(3)} mm` : `-${absVal.toFixed(2)} mm`;
   }
-  if (n > 0 && n < 0.05) {
-    return `+${n.toFixed(3)} mm`;
+  if (n > 0) {
+    if (n < 0.0005) return ">0.000 mm";
+    return n < 0.05 ? `+${n.toFixed(3)} mm` : `+${n.toFixed(2)} mm`;
   }
-  if (n === 0) return "+0.00 mm";
-  return `+${n.toFixed(2)} mm`;
+  return "+0.00 mm";
 }
 
 export function formatClearanceMm(d: number | null | undefined): string {
+  if (d === null || d === undefined) return "Not sampled";
   const n = Number(d);
   if (!Number.isFinite(n)) return "Not sampled";
+  if (n < 2.0 && n > 1.9995) return "<2.000 mm";
+  if (n > 2.0 && n < 2.0005) return ">2.000 mm";
   return Math.abs(n - 2.0) < 0.05 ? `${n.toFixed(3)} mm` : `${n.toFixed(2)} mm`;
 }
 

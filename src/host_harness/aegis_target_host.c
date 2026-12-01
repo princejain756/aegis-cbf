@@ -394,8 +394,8 @@ static void sim_step(int64_t now, double dt) {
             g_sim.infeasible_hold = cbf.infeasible_hold;
             g_sim.cbf_active = cbf.cbf_active;
             if (cbf.cbf_active) g_sim.cbf_projections_count += 1u;
-            bool bounds_ok = !cbf.infeasible_hold && aegis_validate_actuation_bounds(cbf.safe_vel_mm_s, dt);
-            if (bounds_ok) {
+            bool bounds_ok = aegis_validate_actuation_bounds(cbf.safe_vel_mm_s, dt);
+            if (!cbf.infeasible_hold && bounds_ok) {
                 g_sim.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
                 g_sim.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
                 g_sim.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
@@ -413,6 +413,15 @@ static void sim_step(int64_t now, double dt) {
                 g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
                 g_sim.laser_latched_off = true;
                 g_sim.applied_laser_mw = 0u;
+                if (!cbf.infeasible_hold && !bounds_ok) {
+                    g_sim.revoked_epoch = pre_epoch;
+                    aegis_authority_on_fault(&g_sim.auth, AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
+                    memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
+                    g_sim.pending_rearm_start_ns = 0;
+                    g_sim.cbf_active = false;
+                    push_event(now, "drv_pci_stage", "BOUNDS_REJECTED", "Inhibited",
+                               "Actuation bounds exceeded; authority revoked and 0 mW hold");
+                }
             }
             g_sim.actuator_output_confirmed = true;
             compute_wall_witness();

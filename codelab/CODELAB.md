@@ -13,23 +13,21 @@ This standalone tutorial teaches you how to isolate an untrusted AI motion plann
 Starting from a clean QNX SDP 8.0 workstation without an existing `merged.secpol`, bootstrap the QEMU workspace, export the generated base policy from the running guest once, transfer it back to your host, and merge `qnx/policy/aegis.secpol`:
 
 ```bash
-# 1. Source QNX SDP 8.0 and generate a base --secpol=generate QEMU image
+# 1. Source QNX SDP 8.0 and generate a base --secpol=open QEMU image
 source ~/qnx800/qnxsdp-env.sh
 mkdir -p /tmp/aegis-qemu && cd /tmp/aegis-qemu
-mkqnximage --type=qemu --arch=x86_64 --secpol=generate --build
+mkqnximage --type=qemu --arch=x86_64 --secpol=open --build
 
-# 2. Boot the generated guest once and export its full base security policy
+# 2. Boot the generated --secpol=open guest once (secpolgenerate runs automatically and publishes /dev/secpolgenerate/policy)
 qemu-system-x86_64 -m 1G -smp 2 -nographic \
   -kernel /tmp/aegis-qemu/output/ifs.bin \
   -drive file=/tmp/aegis-qemu/output/disk-qemu.vmdk,if=ide,id=drv0 \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:22222-:22 \
   -device virtio-net-pci,netdev=n0
 
-# Inside the booted QNX 8.0 guest shell:
-#   secpolgenerate -u -S /tmp/secpol.bin -c /tmp/base.secpol
-# From a second host terminal, copy the exported base policy back to host:
-scp -P 22222 root@127.0.0.1:/tmp/base.secpol /tmp/aegis-qemu/base.secpol
-# Stop the temporary generate guest before rebuilding in enforcing mode.
+# Once the guest finishes booting (you can verify base services inside the guest shell with `cat /dev/secpolgenerate/policy`),
+# export the generated plain-text base policy from a second host terminal and stop the temporary open-mode VM:
+ssh -p 22222 root@127.0.0.1 'cat /dev/secpolgenerate/policy' > /tmp/aegis-qemu/base.secpol
 
 # 3. Cross-compile AEGIS-CBF binaries and merge base.secpol + aegis.secpol
 cd /path/to/aegis-cbf
@@ -257,13 +255,14 @@ From the repository root, verify all host invariants (12/12 C11 suites + 4-basel
 ./scripts/verify-gates.sh --mode host
 ```
 
-Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the QEMU image, boot QEMU, and execute all live QNX gates (Gates 1 to 5b):
+Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the `/tmp/aegis-qemu` image, boot QEMU against `/tmp/aegis-qemu/output`, wait ~10 seconds for the guest shell prompt, and execute all live QNX gates (Gates 1 to 5b):
 ```bash
 source ~/qnx800/qnxsdp-env.sh
-./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
-./scripts/merge-secpol.sh --base /path/to/base.secpol --out /path/to/qemu-vm/merged.secpol
-(cd /path/to/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/qemu-vm/merged.secpol --build)
-./scripts/run-qemu.sh --background
+./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
+./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
+(cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
+QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
+sleep 10
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```
 
@@ -272,8 +271,8 @@ source ~/qnx800/qnxsdp-env.sh
 [PASS] Gate 1 & Gate 2: QNX 8.0 processes, SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
 [PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (breaches=0)
-[PASS] Gate 5: SIGSEGV pid 753680 -> 819216, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=753682 was SIGSTOPped
+[PASS] Gate 5: SIGSEGV pid 790544 -> 856080, 0 lost steps, CRC valid, held until rearm
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=856080) inhibited 850 mW -> 0 mW while safety_arbiter pid=790547 was SIGSTOPped
 ```
 
 **Final Self-Check Rubric:**

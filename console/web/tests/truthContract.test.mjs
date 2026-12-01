@@ -252,6 +252,16 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(formatViewportWitnessLabel(1.999, false), "Tip d(x): 1.999 mm");
   assert.equal(formatViewportWitnessLabel(1.999, true), "Shaft d(x): 1.999 mm");
   assert.equal(formatViewportWitnessLabel(2.15, false), "Tip d(x): 2.15 mm");
+  assert.equal(formatClearanceMm(1.9996), "<2.000 mm");
+  assert.equal(formatMarginMm(-0.0004), "<0.000 mm");
+  assert.equal(formatClearanceMm(2.0004), ">2.000 mm");
+  assert.equal(formatMarginMm(0.0004), ">0.000 mm");
+  assert.equal(formatClearanceMm(2.0), "2.000 mm");
+  assert.equal(formatMarginMm(0), "+0.00 mm");
+  assert.equal(formatViewportWitnessLabel(1.9996, false), "Tip d(x): <2.000 mm");
+  assert.equal(formatViewportWitnessLabel(null, false), "Tip d(x): Not sampled");
+  assert.equal(formatClearanceMm(Number.NaN), "Not sampled");
+  assert.equal(formatMarginMm(undefined), "Not sampled");
   assert.equal(formatMarginMm(0.004), "+0.004 mm");
   assert.equal(formatMarginMm(0.34), "+0.34 mm");
 

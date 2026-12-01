@@ -445,7 +445,14 @@ static void test_driver_actuation_bounds_defense_in_depth(void) {
     assert(aegis_validate_actuation_bounds(v_ok, 0.0) == false);
     assert(aegis_validate_actuation_bounds(v_ok, -0.01) == false);
     assert(aegis_validate_actuation_bounds(v_nan, 0.033) == false);
-    printf("[PASS] test_driver_actuation_bounds_defense_in_depth: rejected excessive speed/disp/NaN/dt\n");
+
+    authority_ctx_t auth;
+    aegis_authority_init(&auth, 0x00010000CAFEBABEULL);
+    uint64_t granted = aegis_authority_rearm(&auth, 1000000000LL, 250000000LL);
+    assert(auth.state == AEGIS_AUTH_ARMED && auth.authority_epoch == granted);
+    aegis_authority_on_fault(&auth, AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
+    assert(auth.state == AEGIS_AUTH_HOLD_DRIVER_RECOVERY && auth.authority_epoch == granted + 1u);
+    printf("[PASS] test_driver_actuation_bounds_defense_in_depth: rejected excessive speed/disp/NaN/dt and revoked authority cleanly\n");
 }
 
 /* Suite 12: Continuous 64-substep inter-sample audit along high-speed bifurcation grazing + hold */
@@ -512,8 +519,8 @@ static void test_continuous_swept_clearance_dense_audit(void) {
         }
         phase = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
     }
-    assert(motion_steps + hold_steps == 1100u);
-    assert(motion_probes + hold_probes == 70400u && hold_probes >= 6400u);
+    assert(motion_steps == 1000u && hold_steps == 100u);
+    assert(motion_probes == 64000u && hold_probes == 6400u);
     assert(breaches == 0 && min_continuous_d >= AEGIS_MIN_SAFETY_MARGIN_MM);
     printf("[PASS] test_continuous_swept_clearance_dense_audit: total_probes=%llu motion_probes=%llu hold_probes=%llu min_d=%.4fmm breaches=%d\n",
            (unsigned long long)(motion_probes + hold_probes),

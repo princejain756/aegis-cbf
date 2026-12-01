@@ -15,7 +15,7 @@ into a merged plain-text policy ready for:
   mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=<out> --build
 
 Options:
-  --base <path>       Path to base QNX secpol text file (from --secpol=generate export)
+  --base <path>       Path to base QNX secpol text file (from --secpol=open export)
   --image-dir <path>  Optional mkqnximage working dir to search for base secpol.txt
   --out <path>        Output merged policy path (default: build/qnx/merged.secpol)
   -h, --help          Show this help message
@@ -73,9 +73,9 @@ fi
 
 if [[ -z "$BASE_POLICY" || ! -f "$BASE_POLICY" ]]; then
   echo "Error: base QNX QEMU policy text file not found." >&2
-  echo "Generate one once from a booted --secpol=generate QEMU VM or pass --base <path>." >&2
-  echo "Hint: inside a --secpol=generate guest, run:" >&2
-  echo "  secpolgenerate -u -S /tmp/secpol.bin -c /tmp/base.secpol" >&2
+  echo "Generate one once from a booted --secpol=open QEMU VM or pass --base <path>." >&2
+  echo "Hint: after booting a --secpol=open guest with SSH forwarded on 127.0.0.1:22222, run:" >&2
+  echo "  ssh -p 22222 root@127.0.0.1 'cat /dev/secpolgenerate/policy' > /tmp/aegis-qemu/base.secpol" >&2
   exit 1
 fi
 

@@ -371,22 +371,21 @@
         <p>Bootstrap a clean QEMU VM workspace, boot the generated guest once to export its base QNX 8.0 security policy, transfer it back to your host, and merge <code>qnx/policy/aegis.secpol</code> deterministically before building <code>ifs.bin</code>:</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
-<pre><code># 1. Source QNX SDP 8.0 &amp; build a base --secpol=generate QEMU workspace
+<pre><code># 1. Source QNX SDP 8.0 &amp; build a base --secpol=open QEMU workspace
 source ~/qnx800/qnxsdp-env.sh
 mkdir -p /tmp/aegis-qemu &amp;&amp; cd /tmp/aegis-qemu
-mkqnximage --type=qemu --arch=x86_64 --secpol=generate --build
+mkqnximage --type=qemu --arch=x86_64 --secpol=open --build
 
-# 2. Boot the generated guest once to export base system policy
+# 2. Boot the --secpol=open guest once (secpolgenerate exposes /dev/secpolgenerate/policy)
 qemu-system-x86_64 -m 1G -smp 2 -nographic \
   -kernel /tmp/aegis-qemu/output/ifs.bin \
   -drive file=/tmp/aegis-qemu/output/disk-qemu.vmdk,if=ide,id=drv0 \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:22222-:22 \
   -device virtio-net-pci,netdev=n0
 
-# Inside booted QNX 8.0 guest:
-#   secpolgenerate -u -S /tmp/secpol.bin -c /tmp/base.secpol
-# From a second host shell, copy base.secpol to host &amp; stop generate VM:
-scp -P 22222 root@127.0.0.1:/tmp/base.secpol /tmp/aegis-qemu/base.secpol
+# After guest boot completes (inside guest shell, `cat /dev/secpolgenerate/policy` prints base rules),
+# export the generated base policy from a second host terminal and stop the temporary open-mode VM:
+ssh -p 22222 root@127.0.0.1 'cat /dev/secpolgenerate/policy' &gt; /tmp/aegis-qemu/base.secpol
 
 # 3. Cross-compile AEGIS-CBF, merge base + aegis.secpol &amp; rebuild secure IFS
 cd /path/to/aegis-cbf
@@ -601,8 +600,9 @@ source ~/qnx800/qnxsdp-env.sh
 ./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
 (cd /tmp/aegis-qemu &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
 
-# 3. Boot QEMU and run live QNX Gates 1 to 5b
-./scripts/run-qemu.sh --background
+# 3. Boot QEMU from /tmp/aegis-qemu/output, wait for guest boot, and run live QNX Gates 1 to 5b
+QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
+sleep 10
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080</code></pre>
         </div>
         <div class="callout-fault">
