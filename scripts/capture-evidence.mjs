@@ -410,8 +410,27 @@ const READ_DOM_AND_PACKET_FN = () => {
 
 async function captureAtomicFrame(page, pngRel, label, predCfg) {
   const pngAbs = path.join(REPO_ROOT, pngRel);
+  const expectedPhase = predCfg.kind === "shot2" ? "HELD_CONFIRMED" : "ACTIVE_CONFIRMED";
   let lastErr = null;
   for (let attempt = 1; attempt <= 6; attempt += 1) {
+    const phaseReady = await page
+      .waitForFunction(
+        (exp) => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === exp,
+        expectedPhase,
+        { timeout: 3000 }
+      )
+      .then(() => true)
+      .catch(() => false);
+    if (!phaseReady && predCfg.kind === "shot1") {
+      await page.reload();
+      await page.waitForSelector('[data-testid="authority-card"]', { timeout: 15000 });
+      await ensureDark(page, false);
+      await page.waitForFunction(
+        (exp) => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === exp,
+        expectedPhase,
+        { timeout: 12000 }
+      );
+    }
     // Synchronously verify predicate + age (< 120 ms) and enable hold in one JS turn so zero packets can slip in between.
     await page.waitForFunction(
       ({ kind, maxAgeMs }) => Boolean(window.__aegisTryLockMatchingFrame && window.__aegisTryLockMatchingFrame(kind, maxAgeMs).locked),
@@ -545,6 +564,11 @@ try {
     await page.waitForSelector('[data-testid="authority-card"]', { timeout: 15000 });
   }
   await page.waitForFunction(() => Boolean(window.__aegisLastPacket), undefined, { timeout: 12000 });
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "HELD_CONFIRMED",
+    undefined,
+    { timeout: 12000 }
+  );
 
   const rearmWithRetry = async (reqIds, pred, desc) => {
     let lastErr = null;

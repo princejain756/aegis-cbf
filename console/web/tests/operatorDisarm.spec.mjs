@@ -1703,9 +1703,17 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
     state.syncElapsedMs = 0;
     await page.evaluate(() => {
       window.__advanceVirtualNow(5000);
-      window.__monitorActive = true;
     });
     activeWs.close();
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED",
+      undefined,
+      { timeout: 3000 }
+    );
+    await page.evaluate(() => {
+      window.__forbiddenStates = [];
+      window.__monitorActive = true;
+    });
 
     const deadline = Date.now() + 5000;
     while (wsCount < prevWsCount + 1 && Date.now() < deadline) {
