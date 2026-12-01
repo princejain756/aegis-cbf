@@ -1,7 +1,7 @@
 {
   "project": "AEGIS-CBF",
   "track": "Robotics & Medical",
-  "captured_utc": "2026-12-01T01:22:49Z",
+  "captured_utc": "2026-12-01T01:48:47Z",
   "screenshots_captured_utc": "2026-12-01T00:34:00Z",
   "target": {
     "os": "QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64",
@@ -18,7 +18,7 @@
     "src/common/authority_fsm.c": "b77acb3274b4c8f0c66b6552941f5fa385c63b73facd5ac520a9a71e19b6153f",
     "src/common/cbf_math.c": "e62d4aa7e95d5eafca9f98053b2e2529a115b9db48fd2badc42d003a62f9fd89",
     "src/drv_pci_stage/main.c": "1c678075fde0b5a3bda2bb189adc523bf1995a6a75d550175a73ac40225f43ed",
-    "src/safety_arbiter/main.c": "087599c82a4b2025495ef0e6fd155100a0f3a30240b1a50e3e97d9ae8cf8f8ae",
+    "src/safety_arbiter/main.c": "87c6eb145f0ef8c27c2a5f5b9921cb651c034e4191b56534d9cfa8fdc7b6ae63",
     "src/ai_planner/main.c": "0f384bb6bb31b7932c4f9dc5dce9979022ea4cb4a365639caed4ee7c17f31261",
     "src/supervisor_d/main.c": "554897d1a922670d4b8f4e593f807f6a064f09da3df13b2d3e0cb83b74f776c1",
     "src/telemetry_gw/main.c": "437ab3ba77532893bec950316a5f502d4361d01e39a15f0d743aabd40e7a3008",
@@ -29,11 +29,11 @@
     "scripts/build-qnx.sh": "ab82da4f47edc260f4347420c416737a2cc3a7f76e7c69fb381303a7ce2664d7",
     "scripts/merge-secpol.sh": "b7e93c97e9723ef52e1b4100f931ccc8e564524245d26051d6e3ea6e4b0d9100",
     "scripts/run-qemu.sh": "caa3ba272b3c9e0a1754dee1d9a30c39d29efe703c395fb8e198035b46fa2cdf",
-    "scripts/verify-gates.sh": "be28226df1d08d67f05a676fd3f412f0b7f4af6e44f1073731192497d3ea3046"
+    "scripts/verify-gates.sh": "ed7996413542827bd8f06667243635dddd1f6c05f11f38ebd0a68c9d727b6efb"
   },
   "qnx_build_receipt": {
-    "native_sources_commit": "1abd7778690a33e1d1b83d067ff17a811010522c",
-    "script_snapshot_note": "All 12 native_sources_sha256 C/header/secpol inputs remain byte-identical since 1abd7778690a33e1d1b83d067ff17a811010522c; build_inputs_sha256 reflects current verification scripts including --mode qnx Gate 4 delta assertions.",
+    "native_sources_commit": "61f7848a073d460fe8ce890800bd3ee1c0aa47d2",
+    "script_snapshot_note": "All 12 native_sources_sha256 C/header/secpol inputs and all 5 build_inputs_sha256 scripts match commit 61f7848a073d460fe8ce890800bd3ee1c0aa47d2 byte-for-byte.",
     "qcc_target": "12.2.0,gcc_ntox86_64",
     "qnx_compiler_version": "Toolchain: 12.2.0 Version: gcc_ntox86_64",
     "build_command": "./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu && ./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol && (cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)",
@@ -50,16 +50,21 @@
       "qemu-vm/local/options": "f7d8b233ba92d60dae7b4d4febc83f14479a1ca6e5326fb89a75498d914556e3",
       "qemu-vm/output/build/secpol.bin": "e7d3d6be74d28bde72617514f23e36c289eb0c1ae6f91655a500cf2e35544856"
     },
-    "target_host_verified_utc": "2026-12-01T01:22:49Z"
+    "target_host_verified_utc": "2026-12-01T01:48:47Z"
   },
   "artifacts_sha256": {
     "build/qnx/supervisor_d": "331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e",
     "build/qnx/drv_pci_stage": "f1f1c18425a8636a4f340bc825c4f9ec230430e87f3cbbf5e30b63bbd24830dc",
-    "build/qnx/safety_arbiter": "b8b9729fd2cff73caf61c683106da0612ccc5b267eb8efd575387817cf8c667b",
+    "build/qnx/safety_arbiter": "b0bfe7f3ef4b51f04f0eeeffea25eb8ecc4c35d5a52ceb1cf59ba87e21c4ad60",
     "build/qnx/ai_planner": "c9e24df8e539cb7238abe6284402555925ef3373584d09df4764edf1055dc811",
     "build/qnx/telemetry_gw": "c29413ed5db28666be63e6ea68982d47b13b56773f25f949ab77741c4b7e8f5c",
     "build/qnx/aegis.secpol.bin": "d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805",
-    "qemu-vm/output/ifs.bin": "a5f6e115b26658c11eb7a3f6d5ad68de80255eaf44e6b7627a51646cf68a74d5"
+    "qemu-vm/output/ifs.bin": "c2c0c7326fea202150b11a09439cac53ee57a68d372282a53efff15912eb7dd4"
+  },
+  "pre_boot_disk_artifacts_sha256": {
+    "qemu-vm/output/disk-qemu.vmdk": "7c64601b880ec45742be917ea32f77707ac3ddd59e3dab59909919e30fe81bbc",
+    "qemu-vm/output/disk-qemu": "5dd563db4aef91c4bdbe34ac40a289457594cdfb03a76e82f6ab4879eafe4523",
+    "note": "Captured immediately after mkqnximage --build and strictly prior to QEMU boot; runtime guest filesystem writes mutate disk state after boot."
   },
   "screenshots_1440x900": {
     "mockups/live_flagship_01_daylight.png": {
@@ -103,14 +108,17 @@
   },
   "qnx_live_gates": {
     "transcript_file": "docs/evidence/native-qnx-gates.txt",
-    "gates_passed": ["Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 5", "Gate 5b"],
+    "gates_passed": ["Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 4b", "Gate 5", "Gate 5b"],
     "pci_edu_bar0_id": "0x010000ED",
     "pci_edu_liveness": "0x5AA50FF0",
     "msi_irq_vector": 259,
-    "sigsegv_respawn_pids": [438288, 835586],
-    "lost_encoder_steps": 0,
-    "gate4_delta_projections": 1,
-    "gate4_delta_stale_rejections": 2
+    "gate4_mode1_frame_seq": 295,
+    "gate4_mode1_post_ack_projections": 2,
+    "gate4_mode3_rejected_seq": 299,
+    "gate4_mode3_post_ack_rejections": 2,
+    "gate4b_planner_sigstop_pid": 446483,
+    "sigsegv_respawn_pids": [442384, 819216],
+    "lost_encoder_steps": 0
   },
   "host_verification": {
     "c11_invariant_suites_passed": 12,
