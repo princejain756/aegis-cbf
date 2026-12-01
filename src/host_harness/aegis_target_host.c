@@ -317,6 +317,40 @@ static void handle_command(const char *line, int64_t now) {
     }
 }
 
+static void commit_actuation_decision(
+    int64_t now, double dt, uint64_t pre_epoch, uint64_t frame_seq, const cbf_result_t *cbf
+) {
+    bool bounds_ok = aegis_validate_actuation_bounds(cbf->safe_vel_mm_s, dt);
+    if (!cbf->infeasible_hold && bounds_ok) {
+        g_sim.safe_vel_mm_s[0] = cbf->safe_vel_mm_s[0];
+        g_sim.safe_vel_mm_s[1] = cbf->safe_vel_mm_s[1];
+        g_sim.safe_vel_mm_s[2] = cbf->safe_vel_mm_s[2];
+        g_sim.tip_pos_mm = aegis_clamp_workspace_pos((aegis_vec3_t){
+            g_sim.tip_pos_mm.x + g_sim.safe_vel_mm_s[0] * dt,
+            g_sim.tip_pos_mm.y + g_sim.safe_vel_mm_s[1] * dt,
+            g_sim.tip_pos_mm.z + g_sim.safe_vel_mm_s[2] * dt
+        });
+        g_sim.actuated_seq = frame_seq;
+        g_sim.ckpt_gen += 1u;
+        g_sim.driver_actuated_tick = true;
+        g_sim.laser_latched_off = cbf->laser_latched_off;
+        g_sim.applied_laser_mw = cbf->applied_laser_mw;
+    } else {
+        g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
+        g_sim.laser_latched_off = true;
+        g_sim.applied_laser_mw = 0u;
+        if (!cbf->infeasible_hold && !bounds_ok) {
+            g_sim.revoked_epoch = pre_epoch;
+            aegis_authority_on_fault(&g_sim.auth, AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
+            memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
+            g_sim.pending_rearm_start_ns = 0;
+            g_sim.cbf_active = false;
+            push_event(now, "drv_pci_stage", "BOUNDS_REJECTED", "Inhibited",
+                       "Actuation bounds exceeded; authority revoked and 0 mW hold");
+        }
+    }
+}
+
 static void sim_step(int64_t now, double dt) {
     g_sim.driver_actuated_tick = false;
     g_sim.t_sec = (double)(now - g_sim.boot_ns) / 1e9;
@@ -394,35 +428,7 @@ static void sim_step(int64_t now, double dt) {
             g_sim.infeasible_hold = cbf.infeasible_hold;
             g_sim.cbf_active = cbf.cbf_active;
             if (cbf.cbf_active) g_sim.cbf_projections_count += 1u;
-            bool bounds_ok = aegis_validate_actuation_bounds(cbf.safe_vel_mm_s, dt);
-            if (!cbf.infeasible_hold && bounds_ok) {
-                g_sim.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
-                g_sim.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
-                g_sim.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
-                g_sim.tip_pos_mm = aegis_clamp_workspace_pos((aegis_vec3_t){
-                    g_sim.tip_pos_mm.x + g_sim.safe_vel_mm_s[0] * dt,
-                    g_sim.tip_pos_mm.y + g_sim.safe_vel_mm_s[1] * dt,
-                    g_sim.tip_pos_mm.z + g_sim.safe_vel_mm_s[2] * dt
-                });
-                g_sim.actuated_seq = frame.sequence;
-                g_sim.ckpt_gen += 1u;
-                g_sim.driver_actuated_tick = true;
-                g_sim.laser_latched_off = cbf.laser_latched_off;
-                g_sim.applied_laser_mw = cbf.applied_laser_mw;
-            } else {
-                g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
-                g_sim.laser_latched_off = true;
-                g_sim.applied_laser_mw = 0u;
-                if (!cbf.infeasible_hold && !bounds_ok) {
-                    g_sim.revoked_epoch = pre_epoch;
-                    aegis_authority_on_fault(&g_sim.auth, AEGIS_AUTH_HOLD_DRIVER_RECOVERY);
-                    memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
-                    g_sim.pending_rearm_start_ns = 0;
-                    g_sim.cbf_active = false;
-                    push_event(now, "drv_pci_stage", "BOUNDS_REJECTED", "Inhibited",
-                               "Actuation bounds exceeded; authority revoked and 0 mW hold");
-                }
-            }
+            commit_actuation_decision(now, dt, pre_epoch, frame.sequence, &cbf);
             g_sim.actuator_output_confirmed = true;
             compute_wall_witness();
             return;
@@ -574,7 +580,59 @@ static void send_snapshot(int client_fd, int64_t now) {
     }
 }
 
+static const char *motion_mode_string(void);
+
+static int run_bounds_rejection_selftest(void) {
+    sim_init();
+    int64_t now = g_sim.boot_ns + 500000000LL;
+    uint64_t armed_epoch = aegis_authority_rearm(&g_sim.auth, now, AEGIS_MAX_LEASE_NS);
+    snprintf(g_sim.pending_rearm_id, sizeof(g_sim.pending_rearm_id), "pending-test");
+    g_sim.pending_rearm_start_ns = now;
+    g_sim.cbf_active = true;
+    g_sim.driver_actuated_tick = false;
+
+    cbf_result_t bad_cbf;
+    memset(&bad_cbf, 0, sizeof(bad_cbf));
+    bad_cbf.safe_vel_mm_s[0] = 30.0; /* exceeds 25.001 mm/s limit */
+    bad_cbf.infeasible_hold = false;
+    bad_cbf.laser_latched_off = false;
+    bad_cbf.applied_laser_mw = 850u;
+
+    commit_actuation_decision(now + 33000000LL, 0.033, armed_epoch, 1u, &bad_cbf);
+
+    if (g_sim.auth.state != AEGIS_AUTH_HOLD_DRIVER_RECOVERY ||
+        g_sim.auth.authority_epoch != armed_epoch + 1u ||
+        g_sim.revoked_epoch != armed_epoch ||
+        strcmp(motion_mode_string(), "MOTION_INHIBITED") != 0 ||
+        g_sim.applied_laser_mw != 0u ||
+        g_sim.laser_latched_off != true ||
+        g_sim.driver_actuated_tick != false ||
+        g_sim.cbf_active != false ||
+        g_sim.safe_vel_mm_s[0] != 0.0 ||
+        g_sim.safe_vel_mm_s[1] != 0.0 ||
+        g_sim.safe_vel_mm_s[2] != 0.0 ||
+        g_sim.pending_rearm_id[0] != '\0' ||
+        g_sim.pending_rearm_start_ns != 0 ||
+        g_sim.ring_count < 1 ||
+        strcmp(g_sim.ring[0].event, "BOUNDS_REJECTED") != 0 ||
+        strcmp(g_sim.ring[0].outcome, "Inhibited") != 0) {
+        fprintf(stderr, "[FAIL] host_bounds_rejection_selftest failed\n");
+        return 1;
+    }
+
+    printf("[PASS] host_bounds_rejection_selftest: epoch=%llu->%llu state=HOLD_DRIVER_RECOVERY mode=%s laser=%umW event=%s\n",
+           (unsigned long long)armed_epoch,
+           (unsigned long long)g_sim.auth.authority_epoch,
+           motion_mode_string(),
+           g_sim.applied_laser_mw,
+           g_sim.ring[0].event);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--selftest-bounds-rejection") == 0) {
+        return run_bounds_rejection_selftest();
+    }
     int port = (argc > 1) ? atoi(argv[1]) : 8080;
     signal(SIGINT, on_sigint);
     signal(SIGPIPE, SIG_IGN);

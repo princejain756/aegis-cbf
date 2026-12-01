@@ -1,7 +1,7 @@
 {
   "project": "AEGIS-CBF",
   "track": "Robotics & Medical",
-  "captured_utc": "2026-12-01T00:09:25Z",
+  "captured_utc": "2026-12-01T01:22:49Z",
   "screenshots_captured_utc": "2026-12-01T00:34:00Z",
   "target": {
     "os": "QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64",
@@ -29,11 +29,13 @@
     "scripts/build-qnx.sh": "ab82da4f47edc260f4347420c416737a2cc3a7f76e7c69fb381303a7ce2664d7",
     "scripts/merge-secpol.sh": "b7e93c97e9723ef52e1b4100f931ccc8e564524245d26051d6e3ea6e4b0d9100",
     "scripts/run-qemu.sh": "caa3ba272b3c9e0a1754dee1d9a30c39d29efe703c395fb8e198035b46fa2cdf",
-    "scripts/verify-gates.sh": "185159dd6c1bd9aeeb432f7fa74f39e0c766a34fb4ed8d7f321a77a7d79b60c0"
+    "scripts/verify-gates.sh": "be28226df1d08d67f05a676fd3f412f0b7f4af6e44f1073731192497d3ea3046"
   },
   "qnx_build_receipt": {
     "native_sources_commit": "1abd7778690a33e1d1b83d067ff17a811010522c",
+    "script_snapshot_note": "All 12 native_sources_sha256 C/header/secpol inputs remain byte-identical since 1abd7778690a33e1d1b83d067ff17a811010522c; build_inputs_sha256 reflects current verification scripts including --mode qnx Gate 4 delta assertions.",
     "qcc_target": "12.2.0,gcc_ntox86_64",
+    "qnx_compiler_version": "Toolchain: 12.2.0 Version: gcc_ntox86_64",
     "build_command": "./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu && ./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol && (cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)",
     "mkqnximage_options": {
       "OPT_ARCH": "x86_64",
@@ -43,7 +45,12 @@
       "OPT_ASLR": "yes",
       "OPT_SECURE_PROCFS": "yes"
     },
-    "target_host_verified_utc": "2026-12-01T00:09:25Z"
+    "host_image_inputs_sha256": {
+      "merged.secpol": "e2b1b15d26c0022c293baf9df9eefe4f7ed3a3b6f3e91f67132ebf394e7c770c",
+      "qemu-vm/local/options": "f7d8b233ba92d60dae7b4d4febc83f14479a1ca6e5326fb89a75498d914556e3",
+      "qemu-vm/output/build/secpol.bin": "e7d3d6be74d28bde72617514f23e36c289eb0c1ae6f91655a500cf2e35544856"
+    },
+    "target_host_verified_utc": "2026-12-01T01:22:49Z"
   },
   "artifacts_sha256": {
     "build/qnx/supervisor_d": "331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e",
@@ -100,8 +107,10 @@
     "pci_edu_bar0_id": "0x010000ED",
     "pci_edu_liveness": "0x5AA50FF0",
     "msi_irq_vector": 259,
-    "sigsegv_respawn_pids": [790544, 856080],
-    "lost_encoder_steps": 0
+    "sigsegv_respawn_pids": [438288, 835586],
+    "lost_encoder_steps": 0,
+    "gate4_delta_projections": 1,
+    "gate4_delta_stale_rejections": 2
   },
   "host_verification": {
     "c11_invariant_suites_passed": 12,

@@ -52,10 +52,9 @@ Requires QNX SDP 8.0 sourced in your shell (`source ~/qnx800/qnxsdp-env.sh`):
 ./scripts/merge-secpol.sh --base /path/to/base.secpol --out /path/to/merged.secpol
 (cd /path/to/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build)
 ```
-Boot the QEMU target (`scripts/run-qemu.sh`, pointing `QNX_IMAGE_DIR` to `/path/to/qemu-vm/output`), wait ~10 s for guest boot, and execute all live QNX 8.0 verification gates (Gates 1 through 5b):
+Boot the QEMU target (`scripts/run-qemu.sh`, pointing `QNX_IMAGE_DIR` to `/path/to/qemu-vm/output`) and execute all live QNX 8.0 verification gates (`verify-gates.sh --mode qnx` polls serial readiness until QNX 8.0 responds):
 ```bash
 QNX_IMAGE_DIR=/path/to/qemu-vm/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
-sleep 10
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```
 

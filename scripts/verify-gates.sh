@@ -55,6 +55,7 @@ if [[ "$MODE" == "host" ]]; then
 
   echo "[verify-gates] (3/5) Verifying host reference daemon TCP schema and state transitions..."
   make host-daemon
+  ./build/host/aegis_target_host --selftest-bounds-rejection
   python3 - <<'PY'
 import json
 import socket
@@ -157,7 +158,14 @@ import time
 serial_port = int(sys.argv[1])
 telem_port = int(sys.argv[2])
 
-ser = socket.create_connection(("127.0.0.1", serial_port), timeout=3.0)
+ser = None
+for _ in range(45):
+    try:
+        ser = socket.create_connection(("127.0.0.1", serial_port), timeout=3.0)
+        break
+    except OSError:
+        time.sleep(0.5)
+assert ser is not None, f"Timed out connecting to QEMU serial port :{serial_port}"
 
 def drain_serial(wait_s=0.35):
     ser.settimeout(wait_s)
@@ -177,10 +185,15 @@ def run_cmd(cmd, wait_s=1.2):
     ser.sendall(cmd.encode("utf-8") + b"\n")
     return drain_serial(wait_s)
 
-# Gate 1 & 2: process confinement, SCHED_FIFO priorities (drv=32 > arb=28 > planner=10), PCI BAR0, InterruptAttachEvent
-run_cmd("", 0.5)
-uname_out = run_cmd("uname -a", 0.8)
-assert "QNX" in uname_out and "8.0" in uname_out, f"Not QNX 8.0 target: {uname_out}"
+# Bounded readiness gate: poll serial prompt until QNX 8.0 confirms uname -a
+uname_out = ""
+for _ in range(30):
+    run_cmd("", 0.4)
+    uname_out = run_cmd("uname -a", 0.9)
+    if "QNX" in uname_out and "8.0" in uname_out:
+        break
+    time.sleep(0.6)
+assert "QNX" in uname_out and "8.0" in uname_out, f"Timed out waiting for QNX 8.0 serial readiness: {uname_out}"
 
 run_cmd("slay -f supervisor_d telemetry_gw ai_planner safety_arbiter drv_pci_stage 2>/dev/null; rm -f /dev/shmem/aegis_stage_shm", 1.2)
 run_cmd("on -T aegis_sup_t /system/bin/supervisor_d >/tmp/aegis_verify.log 2>&1 &", 2.8)
@@ -228,27 +241,49 @@ assert bypass_snap.get("secpol_denials_count") == secpol_pre, \
 sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-1"}\n')
 time.sleep(0.85)
 sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-1"}\n')
-time.sleep(0.3)
+armed_pre = None
+for _ in range(60):
+    snap = json.loads(stream.readline())
+    if snap["receipt"].get("request_id") == "verify-qnx-1" and snap["authority_epoch"] >= 1 and snap["motion_mode"] != "MOTION_INHIBITED":
+        armed_pre = snap
+        break
+assert armed_pre is not None, "Gate 4 verify-qnx-1 armed state never arrived"
+pre_proj = armed_pre["cbf_projections_count"]
+assert armed_pre["boundary_breaches_count"] == 0, f"Gate 4 pre-attack breach={armed_pre['boundary_breaches_count']}"
+
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}\n')
 adv_snap = None
-for _ in range(95):
+for _ in range(110):
     snap = json.loads(stream.readline())
-    if snap["planner_mode"] == 1 and snap["authority_epoch"] >= 1 and snap["cbf_projections_count"] > 0:
+    if snap["planner_mode"] == 1 and snap["authority_epoch"] >= 1 and snap["cbf_projections_count"] > pre_proj:
+        assert snap["boundary_breaches_count"] == 0, f"Gate 4 breach={snap['boundary_breaches_count']}"
         adv_snap = snap
         break
-assert adv_snap is not None, "Gate 4 adversarial_shortcut telemetry never arrived"
-assert adv_snap["boundary_breaches_count"] == 0, f"Gate 4 breach={adv_snap['boundary_breaches_count']}"
+assert adv_snap is not None, f"Gate 4 adversarial_shortcut failed to increment projections past {pre_proj}"
+delta_proj = adv_snap["cbf_projections_count"] - pre_proj
 
+pre_stale = adv_snap["stale_epochs_rejected"]
+seq_at_first_reject = None
+first_stale_cnt = None
+stale_snap = None
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"stale_epoch_replay"}\n')
-stale_ok = False
-for _ in range(45):
+for _ in range(90):
     snap = json.loads(stream.readline())
-    if snap["stale_epochs_rejected"] > 0:
-        stale_ok = True
-        break
-assert stale_ok, "Gate 4 stale_epoch_replay not rejected"
+    assert snap["boundary_breaches_count"] == 0, f"Gate 4 stale-mode breach={snap['boundary_breaches_count']}"
+    if snap["planner_mode"] == 3 and snap["stale_epochs_rejected"] > pre_stale:
+        if seq_at_first_reject is None:
+            seq_at_first_reject = snap["last_actuated_seq"]
+            first_stale_cnt = snap["stale_epochs_rejected"]
+        else:
+            assert snap["last_actuated_seq"] == seq_at_first_reject, \
+                f"Gate 4 stale_epoch_replay actuated seq advanced after mode=3 stale rejection! {seq_at_first_reject} -> {snap['last_actuated_seq']}"
+            if snap["stale_epochs_rejected"] > first_stale_cnt:
+                stale_snap = snap
+                break
+assert stale_snap is not None, f"Gate 4 stale_epoch_replay failed to observe repeated fresh rejections in mode=3 (pre_stale={pre_stale})"
+delta_stale = stale_snap["stale_epochs_rejected"] - pre_stale
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"mlp_resection"}\n')
-print(f"[PASS] Gate 4: Adversarial CBF filtering + stale epoch replay rejected (breaches=0)")
+print(f"[PASS] Gate 4: Adversarial CBF filtering (+{delta_proj} projections, breaches=0) + stale epoch replay (+{delta_stale} fresh rejections in mode=3) verified")
 
 # Gate 5: SIGSEGV drv_pci_stage
 run_cmd(f"kill -11 {drv_pid_initial}", 1.5)
