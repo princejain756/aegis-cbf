@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   classifyFreshness,
   classifySource,
+  computeEffectiveSampleAgeMs,
   formatActiveBranch,
   formatActuatorPowerState,
   formatCheckpointStatus,
@@ -13,6 +14,8 @@ import {
   formatMarginMm,
   formatViewportStatus,
   formatViewportWitnessLabel,
+  isConfirmedActiveAuthority,
+  isConfirmedHeldAuthority,
   isTelemetryGap,
   isValidEventRow,
   isValidTelemetryPacket,
@@ -20,6 +23,7 @@ import {
   resolveCanonicalClearance,
   resolveSessionMinH,
   shouldAcceptBootSession,
+  updateSourceFreshness,
   verifyBar0Id,
   verifyBar0Liveness,
 } from "../src/lib/truthContract.ts";
@@ -215,6 +219,16 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(isValidTelemetryPacket({ ...validPacket, actuator_output_confirmed: "yes" }), false);
   assert.equal(isValidTelemetryPacket({ ...validPacket, receipt: { request_id: "x" } }), false);
   assert.equal(isValidTelemetryPacket({ ...validPacket, boundary_breaches_count: -1 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, authority_epoch: Number.MAX_SAFE_INTEGER + 2 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, event_seq: Number.MAX_SAFE_INTEGER + 2 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, total_control_ticks: Number.MAX_SAFE_INTEGER + 2 }), false);
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      events: [{ seq: Number.MAX_SAFE_INTEGER + 2, elapsed_ms: 10, source: "s", event: "e", outcome: "o", detail: "d" }],
+    }),
+    false
+  );
   assert.equal(isValidTelemetryPacket({ ...validPacket, events: [{ seq: "bad" }] }), false);
   assert.equal(
     isValidTelemetryPacket({
@@ -239,6 +253,53 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
       motion_mode: "MOTION_INHIBITED",
       actuator_output_confirmed: true,
       applied_laser_mw: 850,
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      motion_mode: "MOTION_ALLOWED",
+      driver_online: false,
+      actuator_output_confirmed: false,
+      authority_epoch: 3,
+      revoked_epoch: 3,
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      motion_mode: "MOTION_LIMITED",
+      driver_online: true,
+      actuator_output_confirmed: true,
+      authority_epoch: 0,
+      revoked_epoch: 0,
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      motion_mode: "MOTION_ALLOWED",
+      driver_online: true,
+      actuator_output_confirmed: true,
+      authority_epoch: 3,
+      revoked_epoch: 3,
+      receipt: { request_id: "r3", prev_epoch: 2, new_epoch: 3, elapsed_ms: 400 },
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      motion_mode: "MOTION_LIMITED",
+      driver_online: true,
+      actuator_output_confirmed: true,
+      infeasible_hold: true,
+      authority_epoch: 1,
+      revoked_epoch: 0,
+      receipt: { request_id: "r1", prev_epoch: 0, new_epoch: 1, elapsed_ms: 400 },
     }),
     false
   );
@@ -491,6 +552,88 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(activePres.canDragTarget, true);
   assert.equal(activePres.drawerActiveEpochText, "Epoch 1");
   assert.equal(activePres.drawerEpochChainHeading, "Epoch chain");
+
+  assert.equal(
+    isConfirmedActiveAuthority({
+      motion_mode: "MOTION_ALLOWED",
+      driver_online: true,
+      actuator_output_confirmed: true,
+      infeasible_hold: false,
+      authority_epoch: 1,
+      revoked_epoch: 0,
+    }),
+    true
+  );
+  assert.equal(
+    isConfirmedActiveAuthority({
+      motion_mode: "MOTION_ALLOWED",
+      driver_online: true,
+      actuator_output_confirmed: false,
+      infeasible_hold: false,
+      authority_epoch: 1,
+      revoked_epoch: 0,
+    }),
+    false
+  );
+  assert.equal(
+    isConfirmedHeldAuthority({
+      motion_mode: "MOTION_INHIBITED",
+      driver_online: true,
+      applied_laser_mw: 0,
+      laser_latched_off: true,
+      actuator_output_confirmed: true,
+    }),
+    true
+  );
+  const unconfirmedOutputActivePres = resolveAuthorityPresentation({
+    snapshot: {
+      motion_mode: "MOTION_ALLOWED",
+      authority_epoch: 1,
+      revoked_epoch: 0,
+      rearm_eligible: false,
+      driver_online: true,
+      actuator_output_confirmed: false,
+      laser_latched_off: false,
+      infeasible_hold: false,
+      applied_laser_mw: 850,
+      receipt: { request_id: "req-1" },
+    },
+    freshness: "fresh",
+    authorityPhase: "ACTIVE_CONFIRMED",
+  });
+  assert.equal(unconfirmedOutputActivePres.motionHeadline, "Authority unconfirmed");
+  assert.equal(unconfirmedOutputActivePres.canDragTarget, false);
+  assert.equal(unconfirmedOutputActivePres.canParkSafe, false);
+  assert.equal(unconfirmedOutputActivePres.viewportStatusText, "Authority unconfirmed");
+});
+
+test("Source-time freshness rejects cold bursts and delayed streams despite fresh packet arrival", () => {
+  let sf = updateSourceFreshness(null, "0xS1", 1000, 100);
+  assert.equal(sf.sourceSynced, false);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 100)), "delayed");
+
+  // Fast 1 ms burst replay on cold start must not satisfy 15 ms pacing confirmation
+  sf = updateSourceFreshness(sf, "0xS1", 1040, 101);
+  assert.equal(sf.sourceSynced, false);
+
+  // Genuine 40 ms paced arrival confirms source-time sync
+  sf = updateSourceFreshness(sf, "0xS1", 1080, 141);
+  assert.equal(sf.sourceSynced, true);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 141)), "fresh");
+
+  // 1000 ppm bounded clock drift over 30 s stays fresh without false alarms (30,000 ms wall, 29,985 ms source)
+  sf = updateSourceFreshness(sf, "0xS1", 31065, 30141);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 30141)), "fresh");
+
+  // Delayed 420 ms historical snapshots arriving at t=30561 with zero receive age are flagged delayed
+  sf = updateSourceFreshness(sf, "0xS1", 31100, 30561);
+  const delayedAge = computeEffectiveSampleAgeMs(sf, 30561);
+  assert.ok(delayedAge > 250, `Expected delayed source age > 250 ms, got ${delayedAge}`);
+  assert.equal(classifyFreshness(true, true, delayedAge), "delayed");
+
+  // Live catch-up frame re-anchors cleanly to fresh
+  sf = updateSourceFreshness(sf, "0xS1", 31540, 30601);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 30601)), "fresh");
 });
 
 test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {

@@ -227,3 +227,149 @@ test("startGateway reports target_write_failed on async upstream socket write er
     await wss.shutdown();
   }
 });
+
+test("startGateway terminates oversized unterminated TCP frames and coalesces burst packets", async () => {
+  let connNum = 0;
+  const tcpServer = net.createServer((socket) => {
+    connNum += 1;
+    if (connNum === 1) {
+      socket.write('{"schema":2,"junk":"' + "A".repeat(400));
+    } else {
+      socket.write('{"schema":2,"seq":1}\n{"schema":2,"seq":2}\n');
+    }
+  });
+  await new Promise((resolve) => tcpServer.listen(0, "127.0.0.1", resolve));
+  const targetPort = tcpServer.address().port;
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    maxTcpLineBytes: 256,
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const ws = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+
+    const received = [];
+    const latest = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for coalesced post-reconnect frame")), 4000);
+      ws.on("message", (buf) => {
+        received.push(JSON.parse(buf.toString("utf8")));
+        clearTimeout(timer);
+        setTimeout(() => resolve(received), 120);
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.equal(connNum >= 2, true, "Expected upstream reconnect after oversized frame termination");
+    assert.deepEqual(latest, [{ schema: 2, seq: 2 }]);
+    ws.close();
+  } finally {
+    await wss.shutdown();
+    await new Promise((resolve) => tcpServer.close(resolve));
+  }
+});
+
+test("startGateway isolates slow WebSocket consumers without blocking fast consumers or disarm dispatch", async () => {
+  const upstreamWrites = [];
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+  };
+  stubSock.write = (data, cb) => {
+    upstreamWrites.push(data.trim());
+    if (cb) queueMicrotask(() => cb(null));
+    return true;
+  };
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    maxWsBufferedBytes: 64,
+    maxWsStalledDrops: 3,
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const connectClient = () =>
+      new Promise((resolve, reject) => {
+        const c = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+          headers: { Origin: "http://127.0.0.1:4173" },
+        });
+        c.once("open", () => resolve(c));
+        c.once("error", reject);
+      });
+
+    const slowClient = await connectClient();
+    const fastClient = await connectClient();
+    const fastMsgs = [];
+    const slowMsgs = [];
+    fastClient.on("message", (b) => fastMsgs.push(JSON.parse(b.toString("utf8"))));
+    slowClient.on("message", (b) => slowMsgs.push(JSON.parse(b.toString("utf8"))));
+
+    // Simulate persistent slow-consumer socket backpressure on server side of slowClient.
+    const clients = Array.from(wss.clients);
+    const serverSlowWs = clients[0];
+    Object.defineProperty(serverSlowWs, "bufferedAmount", {
+      configurable: true,
+      get: () => 2048,
+    });
+
+    stubSock.emit("data", Buffer.from('{"schema":2,"seq":1}\n'));
+    stubSock.emit("data", Buffer.from('{"schema":2,"seq":2}\n'));
+
+    // Operator disarm command from slowClient must still forward to upstream before eviction.
+    slowClient.send(JSON.stringify({ cmd: "disarm" }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(upstreamWrites.includes('{"cmd":"disarm"}'), true, "Disarm must still dispatch under telemetry backpressure");
+
+    const slowClosed = new Promise((resolve) => {
+      slowClient.once("close", () => resolve(true));
+    });
+    stubSock.emit("data", Buffer.from('{"schema":2,"seq":3}\n'));
+    await slowClosed;
+
+    stubSock.emit("data", Buffer.from('{"schema":2,"seq":4}\n'));
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(slowMsgs.length, 0, "Slow wedged consumer must not receive queued stale frames");
+    assert.deepEqual(
+      fastMsgs.map((m) => m.seq),
+      [1, 2, 3, 4],
+      "Healthy fast client must receive every live frame unaffected"
+    );
+    fastClient.close();
+  } finally {
+    await wss.shutdown();
+  }
+});

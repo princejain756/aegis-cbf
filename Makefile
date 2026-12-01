@@ -26,6 +26,7 @@ host-eval: build
 
 host-daemon: build
 	$(CC_HOST) $(CFLAGS_HOST) $(COMMON_SRCS) src/host_harness/aegis_target_host.c -o build/host/aegis_target_host $(LDFLAGS_HOST)
+	$(CC_HOST) $(CFLAGS_HOST) src/telemetry_gw/main.c -o build/host/telemetry_gw_host
 
 secpol: build
 	$(SECPOLCOMPILE) -m -o build/qnx/aegis.secpol.bin qnx/policy/aegis.secpol

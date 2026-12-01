@@ -8,9 +8,16 @@ import type {
 import {
   classifyFreshness,
   classifySource,
+  computeEffectiveSampleAgeMs,
+  FRESHNESS_FRESH_MS,
+  isConfirmedActiveAuthority,
+  isConfirmedHeldAuthority,
   isValidTelemetryPacket,
   REARM_TIMEOUT_MS,
   shouldAcceptBootSession,
+  SOURCE_CLOCK_UNCERTAINTY_MS,
+  type SourceFreshnessState,
+  updateSourceFreshness,
 } from "../lib/truthContract";
 
 const WS_URL = import.meta.env.VITE_AEGIS_WS_URL || "ws://127.0.0.1:8081";
@@ -43,6 +50,8 @@ export function useAegisTelemetry() {
     allowSameEpochHeldConfirm: boolean;
   } | null>(null);
   const lastSnapshotRef = useRef<AegisTelemetrySnapshot | null>(null);
+  const sourceFreshnessRef = useRef<SourceFreshnessState | null>(null);
+  const initialSyncPendingRef = useRef<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
 
   const setAuthorityPhaseSync = useCallback((next: OperatorAuthorityPhase) => {
@@ -117,7 +126,36 @@ export function useAegisTelemetry() {
             }
             return;
           }
-          if (!isValidTelemetryPacket(parsed)) return;
+          if (!isValidTelemetryPacket(parsed)) {
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              (parsed as { schema?: unknown }).schema === 2 &&
+              (authorityPhaseRef.current === "ACTIVE_CONFIRMED" ||
+                authorityPhaseRef.current === "REARM_PENDING")
+            ) {
+              if (rearmTimerRef.current !== null) {
+                window.clearTimeout(rearmTimerRef.current);
+                rearmTimerRef.current = null;
+              }
+              pendingRearmIdRef.current = null;
+              rearmBaselineRef.current = null;
+              initialSyncPendingRef.current = false;
+              setPendingRearmId(null);
+              const curBoot = lastBootRef.current || "";
+              const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+              disarmBaselineRef.current = {
+                bootSession: curBoot,
+                minEpoch: Math.max(disarmBaselineRef.current?.minEpoch ?? 0, curEpoch),
+                allowSameEpochHeldConfirm: false,
+              };
+              setRearmNotice(
+                "Contradictory telemetry packet rejected; authority state unconfirmed."
+              );
+              setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
+            }
+            return;
+          }
           const data = parsed;
           if (
             !shouldAcceptBootSession(
@@ -146,7 +184,6 @@ export function useAegisTelemetry() {
           }
           const nowMs = performance.now();
           lastPacketAtRef.current = nowMs;
-          setSampleAgeMs(0);
 
           const prevBoot = lastBootRef.current;
           const isNewBoot = Boolean(prevBoot && prevBoot !== data.boot_session);
@@ -155,6 +192,15 @@ export function useAegisTelemetry() {
             setTrail([]);
             setHistory([]);
           }
+          sourceFreshnessRef.current = updateSourceFreshness(
+            isNewBoot ? null : sourceFreshnessRef.current,
+            data.boot_session,
+            data.elapsed_ms,
+            nowMs
+          );
+          const effectiveAgeMs = computeEffectiveSampleAgeMs(sourceFreshnessRef.current, nowMs);
+          setSampleAgeMs(effectiveAgeMs);
+          const packetFreshness = classifyFreshness(true, true, effectiveAgeMs);
           lastBootRef.current = data.boot_session;
           lastTicksRef.current = data.total_control_ticks;
           lastEventSeqRef.current = data.event_seq;
@@ -197,133 +243,190 @@ export function useAegisTelemetry() {
             });
           }
 
-          const isHeldConfirmed =
-            data.motion_mode === "MOTION_INHIBITED" &&
-            data.applied_laser_mw === 0 &&
-            data.actuator_output_confirmed === true;
-          const isActiveTelemetry =
-            data.motion_mode === "MOTION_ALLOWED" || data.motion_mode === "MOTION_LIMITED";
+          const isHeldConfirmed = isConfirmedHeldAuthority(data);
+          const isActiveConfirmed = isConfirmedActiveAuthority(data);
 
-          if (isNewBoot) {
-            if (rearmTimerRef.current !== null) {
-              window.clearTimeout(rearmTimerRef.current);
-              rearmTimerRef.current = null;
-            }
-            pendingRearmIdRef.current = null;
-            rearmBaselineRef.current = null;
-            disarmBaselineRef.current = null;
-            setPendingRearmId(null);
-            if (isHeldConfirmed) {
-              setRearmNotice(null);
-              setAuthorityPhaseSync("HELD_CONFIRMED");
-            } else if (isActiveTelemetry) {
-              setRearmNotice(null);
-              setAuthorityPhaseSync("ACTIVE_CONFIRMED");
-            } else {
+          if (packetFreshness !== "fresh") {
+            if (isNewBoot) {
+              if (rearmTimerRef.current !== null) {
+                window.clearTimeout(rearmTimerRef.current);
+                rearmTimerRef.current = null;
+              }
+              pendingRearmIdRef.current = null;
+              rearmBaselineRef.current = null;
+              setPendingRearmId(null);
+              initialSyncPendingRef.current =
+                !sourceFreshnessRef.current.sourceSynced && isActiveConfirmed;
               disarmBaselineRef.current = {
                 bootSession: data.boot_session,
                 minEpoch: data.authority_epoch,
                 allowSameEpochHeldConfirm: true,
               };
-              setRearmNotice("Target rebooted without confirmed output hold");
+              setRearmNotice(
+                sourceFreshnessRef.current.sourceSynced
+                  ? "Target rebooted with delayed telemetry; authority unconfirmed"
+                  : "Establishing source-time pacing after reboot; authority unconfirmed"
+              );
               setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
+            } else if (authorityPhaseRef.current === "ACTIVE_CONFIRMED") {
+              initialSyncPendingRef.current = false;
+              disarmBaselineRef.current = {
+                bootSession: data.boot_session,
+                minEpoch: data.authority_epoch,
+                allowSameEpochHeldConfirm: true,
+              };
+              setRearmNotice("Telemetry source lag exceeded 250 ms; authority state unconfirmed.");
+              setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
+            } else if (authorityPhaseRef.current === "HELD_CONFIRMED" && !isHeldConfirmed) {
+              initialSyncPendingRef.current =
+                !sourceFreshnessRef.current.sourceSynced && isActiveConfirmed;
+              disarmBaselineRef.current = {
+                bootSession: data.boot_session,
+                minEpoch: data.authority_epoch,
+                allowSameEpochHeldConfirm: true,
+              };
+              setRearmNotice(
+                sourceFreshnessRef.current.sourceSynced
+                  ? "Delayed telemetry stream detected; authority state unconfirmed."
+                  : "Establishing source-time pacing; authority state unconfirmed."
+              );
+              setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
+            } else if (
+              authorityPhaseRef.current === "AUTHORITY_UNCONFIRMED" &&
+              isActiveConfirmed &&
+              !sourceFreshnessRef.current.sourceSynced
+            ) {
+              initialSyncPendingRef.current = true;
             }
           } else {
-            const phase = authorityPhaseRef.current;
-            if (phase === "REARM_PENDING") {
-              const pendingId = pendingRearmIdRef.current;
-              const base = rearmBaselineRef.current;
-              const matchedReceipt = Boolean(pendingId && data.receipt?.request_id === pendingId);
-              const rejectedDelta = Boolean(base && (data.rearm_rejections_count ?? 0) > base.rejections);
-              const epochAdvanced = Boolean(base && data.authority_epoch > base.epoch);
+            const canPromoteInitialSync = initialSyncPendingRef.current;
+            initialSyncPendingRef.current = false;
 
-              if (matchedReceipt || epochAdvanced) {
-                if (rearmTimerRef.current !== null) {
-                  window.clearTimeout(rearmTimerRef.current);
-                  rearmTimerRef.current = null;
+            if (isNewBoot) {
+              if (rearmTimerRef.current !== null) {
+                window.clearTimeout(rearmTimerRef.current);
+                rearmTimerRef.current = null;
+              }
+              pendingRearmIdRef.current = null;
+              rearmBaselineRef.current = null;
+              disarmBaselineRef.current = null;
+              setPendingRearmId(null);
+              if (isHeldConfirmed) {
+                setRearmNotice(null);
+                setAuthorityPhaseSync("HELD_CONFIRMED");
+              } else if (isActiveConfirmed) {
+                setRearmNotice(null);
+                setAuthorityPhaseSync("ACTIVE_CONFIRMED");
+              } else {
+                disarmBaselineRef.current = {
+                  bootSession: data.boot_session,
+                  minEpoch: data.authority_epoch,
+                  allowSameEpochHeldConfirm: true,
+                };
+                setRearmNotice("Target rebooted without confirmed output hold");
+                setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
+              }
+            } else {
+              const phase = authorityPhaseRef.current;
+              if (phase === "REARM_PENDING") {
+                const pendingId = pendingRearmIdRef.current;
+                const base = rearmBaselineRef.current;
+                const matchedReceipt = Boolean(pendingId && data.receipt?.request_id === pendingId);
+                const rejectedDelta = Boolean(base && (data.rearm_rejections_count ?? 0) > base.rejections);
+                const epochAdvanced = Boolean(base && data.authority_epoch > base.epoch);
+
+                if (matchedReceipt || epochAdvanced) {
+                  if (rearmTimerRef.current !== null) {
+                    window.clearTimeout(rearmTimerRef.current);
+                    rearmTimerRef.current = null;
+                  }
+                  pendingRearmIdRef.current = null;
+                  rearmBaselineRef.current = null;
+                  setPendingRearmId(null);
+                  if (isActiveConfirmed) {
+                    setRearmNotice(null);
+                    setAuthorityPhaseSync("ACTIVE_CONFIRMED");
+                  } else if (isHeldConfirmed) {
+                    setRearmNotice(data.rearm_block_reason || (matchedReceipt ? "Re-arm did not activate authority" : null));
+                    setAuthorityPhaseSync("HELD_CONFIRMED");
+                  } else {
+                    disarmBaselineRef.current = {
+                      bootSession: data.boot_session,
+                      minEpoch: data.authority_epoch,
+                      allowSameEpochHeldConfirm: true,
+                    };
+                    setRearmNotice("Re-arm acknowledged without confirmed active or held output");
+                    setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
+                  }
+                } else if (rejectedDelta) {
+                  if (rearmTimerRef.current !== null) {
+                    window.clearTimeout(rearmTimerRef.current);
+                    rearmTimerRef.current = null;
+                  }
+                  pendingRearmIdRef.current = null;
+                  rearmBaselineRef.current = null;
+                  setPendingRearmId(null);
+                  disarmBaselineRef.current = {
+                    bootSession: data.boot_session,
+                    minEpoch: data.authority_epoch,
+                    allowSameEpochHeldConfirm: false,
+                  };
+                  setRearmNotice(
+                    "Uncorrelated re-arm rejection observed; authority state unconfirmed. Disarm stays active."
+                  );
+                  setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
                 }
-                pendingRearmIdRef.current = null;
-                rearmBaselineRef.current = null;
-                setPendingRearmId(null);
-                if (isActiveTelemetry) {
+              } else if (phase === "DISARM_PENDING") {
+                const base = disarmBaselineRef.current;
+                const epochFresh = !base || base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch;
+                if (isHeldConfirmed && epochFresh) {
+                  disarmBaselineRef.current = null;
+                  setRearmNotice(null);
+                  setAuthorityPhaseSync("HELD_CONFIRMED");
+                }
+              } else if (phase === "AUTHORITY_UNCONFIRMED") {
+                const base = disarmBaselineRef.current;
+                const epochFresh = Boolean(
+                  base && (base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch)
+                );
+                if (isHeldConfirmed && (epochFresh || Boolean(base?.allowSameEpochHeldConfirm))) {
+                  disarmBaselineRef.current = null;
+                  setRearmNotice(null);
+                  setAuthorityPhaseSync("HELD_CONFIRMED");
+                } else if (isActiveConfirmed && (epochFresh || canPromoteInitialSync)) {
+                  disarmBaselineRef.current = null;
                   setRearmNotice(null);
                   setAuthorityPhaseSync("ACTIVE_CONFIRMED");
-                } else if (isHeldConfirmed) {
-                  setRearmNotice(data.rearm_block_reason || (matchedReceipt ? "Re-arm did not activate authority" : null));
-                  setAuthorityPhaseSync("HELD_CONFIRMED");
-                } else {
+                }
+              } else if (phase === "HELD_CONFIRMED") {
+                if (isActiveConfirmed) {
+                  setRearmNotice(null);
+                  setAuthorityPhaseSync("ACTIVE_CONFIRMED");
+                } else if (!isHeldConfirmed) {
                   disarmBaselineRef.current = {
                     bootSession: data.boot_session,
                     minEpoch: data.authority_epoch,
                     allowSameEpochHeldConfirm: true,
                   };
-                  setRearmNotice("Re-arm acknowledged without confirmed active or held output");
                   setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
                 }
-              } else if (rejectedDelta) {
-                if (rearmTimerRef.current !== null) {
-                  window.clearTimeout(rearmTimerRef.current);
-                  rearmTimerRef.current = null;
+              } else if (phase === "ACTIVE_CONFIRMED") {
+                if (isHeldConfirmed) {
+                  setRearmNotice(null);
+                  setAuthorityPhaseSync("HELD_CONFIRMED");
+                } else if (!isActiveConfirmed) {
+                  disarmBaselineRef.current = {
+                    bootSession: data.boot_session,
+                    minEpoch: data.authority_epoch,
+                    allowSameEpochHeldConfirm: true,
+                  };
+                  setRearmNotice(
+                    data.motion_mode === "MOTION_INHIBITED"
+                      ? "Arbiter inhibited without confirmed actuator hold"
+                      : "Active motion reported without confirmed actuator authority"
+                  );
+                  setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
                 }
-                pendingRearmIdRef.current = null;
-                rearmBaselineRef.current = null;
-                setPendingRearmId(null);
-                disarmBaselineRef.current = {
-                  bootSession: data.boot_session,
-                  minEpoch: data.authority_epoch,
-                  allowSameEpochHeldConfirm: false,
-                };
-                setRearmNotice(
-                  "Uncorrelated re-arm rejection observed; authority state unconfirmed. Disarm stays active."
-                );
-                setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
-              }
-            } else if (phase === "DISARM_PENDING") {
-              const base = disarmBaselineRef.current;
-              const epochFresh = !base || base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch;
-              if (isHeldConfirmed && epochFresh) {
-                disarmBaselineRef.current = null;
-                setRearmNotice(null);
-                setAuthorityPhaseSync("HELD_CONFIRMED");
-              }
-            } else if (phase === "AUTHORITY_UNCONFIRMED") {
-              const base = disarmBaselineRef.current;
-              const epochFresh = Boolean(
-                base && (base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch)
-              );
-              if (isHeldConfirmed && (epochFresh || Boolean(base?.allowSameEpochHeldConfirm))) {
-                disarmBaselineRef.current = null;
-                setRearmNotice(null);
-                setAuthorityPhaseSync("HELD_CONFIRMED");
-              } else if (isActiveTelemetry && epochFresh) {
-                disarmBaselineRef.current = null;
-                setRearmNotice(null);
-                setAuthorityPhaseSync("ACTIVE_CONFIRMED");
-              }
-            } else if (phase === "HELD_CONFIRMED") {
-              if (isActiveTelemetry) {
-                setRearmNotice(null);
-                setAuthorityPhaseSync("ACTIVE_CONFIRMED");
-              } else if (!isHeldConfirmed) {
-                disarmBaselineRef.current = {
-                  bootSession: data.boot_session,
-                  minEpoch: data.authority_epoch,
-                  allowSameEpochHeldConfirm: true,
-                };
-                setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
-              }
-            } else if (phase === "ACTIVE_CONFIRMED") {
-              if (isHeldConfirmed) {
-                setRearmNotice(null);
-                setAuthorityPhaseSync("HELD_CONFIRMED");
-              } else if (data.motion_mode === "MOTION_INHIBITED") {
-                disarmBaselineRef.current = {
-                  bootSession: data.boot_session,
-                  minEpoch: data.authority_epoch,
-                  allowSameEpochHeldConfirm: true,
-                };
-                setRearmNotice("Arbiter inhibited without confirmed actuator hold");
-                setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
               }
             }
           }
@@ -335,6 +438,8 @@ export function useAegisTelemetry() {
       ws.onclose = () => {
         if (!alive) return;
         wsConnectedRef.current = false;
+        sourceFreshnessRef.current = null;
+        initialSyncPendingRef.current = false;
         setWsConnected(false);
         const phase = authorityPhaseRef.current;
         if (phase === "DISARM_PENDING") {
@@ -375,10 +480,29 @@ export function useAegisTelemetry() {
     connect();
 
     const ageTimer = window.setInterval(() => {
-      if (lastPacketAtRef.current === 0) {
+      if (lastPacketAtRef.current === 0 || !sourceFreshnessRef.current) {
         setSampleAgeMs(9999);
       } else {
-        setSampleAgeMs(Math.round(performance.now() - lastPacketAtRef.current));
+        const effectiveAgeMs = computeEffectiveSampleAgeMs(
+          sourceFreshnessRef.current,
+          performance.now()
+        );
+        setSampleAgeMs(effectiveAgeMs);
+        if (
+          effectiveAgeMs > FRESHNESS_FRESH_MS &&
+          authorityPhaseRef.current === "ACTIVE_CONFIRMED"
+        ) {
+          initialSyncPendingRef.current = false;
+          const curBoot = lastBootRef.current || "";
+          const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+          disarmBaselineRef.current = {
+            bootSession: curBoot,
+            minEpoch: curEpoch,
+            allowSameEpochHeldConfirm: true,
+          };
+          setRearmNotice("Telemetry source freshness expired; authority state unconfirmed.");
+          setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
+        }
       }
     }, 100);
 
@@ -463,7 +587,10 @@ export function useAegisTelemetry() {
       schema_version: 2,
       truth_contract: "aegis-cbf-v2",
       source_reported_qnx: sourceInfo.isLiveQnx,
-      freshness_basis: "client_receive_clock",
+      freshness_basis: "anchored_source_monotonic_clock",
+      source_synced: sourceFreshnessRef.current?.sourceSynced ?? false,
+      source_lag_ms: sourceFreshnessRef.current?.sourceLagMs ?? null,
+      clock_uncertainty_ms: SOURCE_CLOCK_UNCERTAINTY_MS,
       provenance_note:
         "Target-reported schema field over local QEMU/loopback bridge; not cryptographically attested",
       exported_at: new Date().toISOString(),
@@ -488,9 +615,10 @@ export function useAegisTelemetry() {
   }, [history, sampleAgeMs, snapshot, wsConnected]);
 
   const getLiveFreshness = useCallback((): FeedFreshness => {
-    const age = lastPacketAtRef.current === 0
-      ? 9999
-      : Math.round(performance.now() - lastPacketAtRef.current);
+    const age =
+      lastPacketAtRef.current === 0 || !sourceFreshnessRef.current
+        ? 9999
+        : computeEffectiveSampleAgeMs(sourceFreshnessRef.current, performance.now());
     return classifyFreshness(wsConnectedRef.current, hasSnapshotRef.current, age);
   }, []);
 

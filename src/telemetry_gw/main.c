@@ -1,3 +1,7 @@
+#ifndef __QNX__
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -14,25 +18,6 @@
 #include <unistd.h>
 
 #include "aegis_protocol.h"
-
-#ifdef __QNX__
-#include <secpol/secpol.h>
-#include <sys/slog2.h>
-
-static volatile sig_atomic_t g_running = 1;
-static void on_sigterm(int sig) {
-    (void)sig;
-    g_running = 0;
-}
-
-static int64_t monotonic_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-}
-
-static int64_t g_drop_until_ns = 0;
-static bool g_read_only = false;
 
 static bool gw_cmd_allowed(const char *line) {
     const char *p = strstr(line, "\"cmd\":");
@@ -59,6 +44,13 @@ static bool gw_cmd_allowed(const char *line) {
             strcmp(cmd, "rearm") == 0 ||
             strcmp(cmd, "reset_demo") == 0 ||
             strcmp(cmd, "drop_telemetry") == 0);
+}
+
+static bool gw_set_nonblocking(int fd) {
+    if (fd < 0) return false;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 typedef struct {
@@ -101,6 +93,121 @@ static void gw_tx_flush(int *client_fd, gw_tx_state_t *tx, size_t *rx_len) {
     }
     if (tx->sent >= tx->len) {
         gw_tx_reset(tx);
+    }
+}
+
+typedef void (*gw_cmd_cb_t)(const char *line, void *ctx);
+
+static void gw_handle_poll_events(
+    int srv,
+    const struct pollfd *pfds,
+    int nfds,
+    int *client_fd,
+    char *rx_buf,
+    size_t rx_cap,
+    size_t *rx_len,
+    gw_tx_state_t *tx,
+    gw_cmd_cb_t on_cmd,
+    void *ctx
+) {
+    const int polled_client_fd = (nfds == 2) ? pfds[1].fd : -1;
+    const short polled_client_revents = (nfds == 2) ? pfds[1].revents : 0;
+
+    if (*client_fd >= 0 && *client_fd == polled_client_fd &&
+        (polled_client_revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+        if (polled_client_revents & POLLNVAL) {
+            close(*client_fd);
+            *client_fd = -1;
+            *rx_len = 0u;
+            gw_tx_reset(tx);
+        } else {
+            ssize_t r = recv(*client_fd, rx_buf + *rx_len, rx_cap - 1u - *rx_len, 0);
+            if (r <= 0) {
+                if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                    close(*client_fd);
+                    *client_fd = -1;
+                    *rx_len = 0u;
+                    gw_tx_reset(tx);
+                }
+            } else {
+                *rx_len += (size_t)r;
+                rx_buf[*rx_len] = '\0';
+                char *nl = NULL;
+                while ((nl = strchr(rx_buf, '\n')) != NULL) {
+                    *nl = '\0';
+                    if (on_cmd) {
+                        on_cmd(rx_buf, ctx);
+                    }
+                    size_t rem = *rx_len - (size_t)(nl - rx_buf + 1);
+                    memmove(rx_buf, nl + 1, rem);
+                    *rx_len = rem;
+                    rx_buf[*rx_len] = '\0';
+                }
+                if (*rx_len >= rx_cap - 1u) {
+                    /* Fail closed on unterminated oversized command line instead of silently dropping prefix. */
+                    close(*client_fd);
+                    *client_fd = -1;
+                    *rx_len = 0u;
+                    gw_tx_reset(tx);
+                }
+            }
+        }
+    }
+
+    if (*client_fd >= 0 && *client_fd == polled_client_fd &&
+        (polled_client_revents & POLLOUT) && tx->len > tx->sent) {
+        gw_tx_flush(client_fd, tx, rx_len);
+    }
+
+    if (pfds[0].revents & POLLIN) {
+        int c = accept(srv, NULL, NULL);
+        if (c >= 0) {
+            if (!gw_set_nonblocking(c)) {
+                close(c);
+            } else {
+                if (*client_fd >= 0) close(*client_fd);
+                *client_fd = c;
+                *rx_len = 0u;
+                gw_tx_reset(tx);
+            }
+        }
+    }
+}
+
+#ifdef __QNX__
+#include <secpol/secpol.h>
+#include <sys/slog2.h>
+
+static volatile sig_atomic_t g_running = 1;
+static void on_sigterm(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static int64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int64_t g_drop_until_ns = 0;
+static bool g_read_only = false;
+
+static void qnx_on_cmd(const char *line, void *ctx) {
+    int *op_fd = (int *)ctx;
+    if (!g_read_only && gw_cmd_allowed(line)) {
+        if (strstr(line, "\"drop_telemetry\"") != NULL) {
+            g_drop_until_ns = monotonic_ns() + 1800000000LL;
+        } else if (*op_fd >= 0) {
+            aegis_cmd_req_t cmd;
+            memset(&cmd, 0, sizeof(cmd));
+            snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
+                     (int)(sizeof(cmd.json_line) - 1), line);
+            if (devctl(*op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
+                close(*op_fd);
+                *op_fd = -1;
+            }
+        }
     }
 }
 
@@ -298,7 +405,11 @@ int main(int argc, char **argv) {
         close(srv);
         return EXIT_FAILURE;
     }
-    fcntl(srv, F_SETFL, O_NONBLOCK);
+    if (!gw_set_nonblocking(srv)) {
+        perror("fcntl(srv, O_NONBLOCK)");
+        close(srv);
+        return EXIT_FAILURE;
+    }
 
     fprintf(stdout, "[telemetry_gw pid=%d] listening on %s:%d (mode=%s) -> %s (QNX 8.0 io-sock)\n",
             (int)getpid(), bind_ip, port, g_read_only ? "read_only" : "allowlisted_op", AEGIS_DEV_OPERATOR);
@@ -328,58 +439,9 @@ int main(int argc, char **argv) {
 
         int pr = poll(pfds, (nfds_t)nfds, 33);
         if (pr > 0) {
-            if (pfds[0].revents & POLLIN) {
-                int c = accept(srv, NULL, NULL);
-                if (c >= 0) {
-                    if (client_fd >= 0) close(client_fd);
-                    client_fd = c;
-                    fcntl(client_fd, F_SETFL, O_NONBLOCK);
-                    rx_len = 0;
-                    gw_tx_reset(&tx);
-                }
-            }
-            if (client_fd >= 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-                ssize_t r = recv(client_fd, rx_buf + rx_len, sizeof(rx_buf) - 1 - rx_len, 0);
-                if (r <= 0) {
-                    if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-                        close(client_fd);
-                        client_fd = -1;
-                        rx_len = 0;
-                        gw_tx_reset(&tx);
-                    }
-                } else {
-                    rx_len += (size_t)r;
-                    rx_buf[rx_len] = '\0';
-                    char *nl = NULL;
-                    while ((nl = strchr(rx_buf, '\n')) != NULL) {
-                        *nl = '\0';
-                        if (!g_read_only && gw_cmd_allowed(rx_buf)) {
-                            if (strstr(rx_buf, "\"drop_telemetry\"") != NULL) {
-                                g_drop_until_ns = monotonic_ns() + 1800000000LL;
-                            } else if (op_fd >= 0) {
-                                aegis_cmd_req_t cmd;
-                                memset(&cmd, 0, sizeof(cmd));
-                                snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
-                                         (int)(sizeof(cmd.json_line) - 1), rx_buf);
-                                if (devctl(op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
-                                    close(op_fd);
-                                    op_fd = -1;
-                                }
-                            }
-                        }
-                        size_t rem = rx_len - (size_t)(nl - rx_buf + 1);
-                        memmove(rx_buf, nl + 1, rem);
-                        rx_len = rem;
-                        rx_buf[rx_len] = '\0';
-                    }
-                    if (rx_len >= sizeof(rx_buf) - 1) {
-                        rx_len = 0;
-                    }
-                }
-            }
-            if (client_fd >= 0 && nfds == 2 && (pfds[1].revents & POLLOUT) && tx.len > tx.sent) {
-                gw_tx_flush(&client_fd, &tx, &rx_len);
-            }
+            gw_handle_poll_events(
+                srv, pfds, nfds, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, qnx_on_cmd, &op_fd
+            );
         }
 
         if (client_fd >= 0 && op_fd >= 0) {
@@ -404,7 +466,289 @@ int main(int argc, char **argv) {
     return 0;
 }
 #else
-int main(void) {
+static bool connect_loopback_peer(uint16_t port, int *out_fd) {
+    int peer = socket(AF_INET, SOCK_STREAM, 0);
+    if (peer < 0) return false;
+    int rcv = 4096;
+    setsockopt(peer, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+    if (connect(peer, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
+        close(peer);
+        return false;
+    }
+    *out_fd = peer;
+    return true;
+}
+
+static bool recv_exact_timeout(int fd, void *buf, size_t want) {
+    char *dst = (char *)buf;
+    size_t got = 0u;
+    for (int iter = 0; iter < 50 && got < want; iter++) {
+        struct pollfd p = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&p, 1, 50);
+        if (pr <= 0) continue;
+        ssize_t r = recv(fd, dst + got, want - got, 0);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r == 0) {
+            break;
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            break;
+        }
+    }
+    return got == want;
+}
+
+typedef struct {
+    char last_cmd[256];
+    int  count;
+} host_cmd_cap_t;
+
+static void host_on_cmd(const char *line, void *ctx) {
+    host_cmd_cap_t *cap = (host_cmd_cap_t *)ctx;
+    if (gw_cmd_allowed(line)) {
+        snprintf(cap->last_cmd, sizeof(cap->last_cmd), "%s", line);
+        cap->count += 1;
+    }
+}
+
+static int run_poll_lifecycle_selftest(void) {
+    if (gw_set_nonblocking(-1)) {
+        fprintf(stderr, "[FAIL] gw_set_nonblocking(-1) returned true\n");
+        return 1;
+    }
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { perror("socket"); return 1; }
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    addr.sin_port = 0;
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 8) != 0) {
+        perror("bind/listen");
+        close(srv);
+        return 1;
+    }
+    if (!gw_set_nonblocking(srv)) {
+        fprintf(stderr, "[FAIL] gw_set_nonblocking(srv) failed\n");
+        close(srv);
+        return 1;
+    }
+
+    struct sockaddr_in bound;
+    socklen_t blen = sizeof(bound);
+    if (getsockname(srv, (struct sockaddr *)&bound, &blen) != 0) {
+        perror("getsockname");
+        close(srv);
+        return 1;
+    }
+    uint16_t port = ntohs(bound.sin_port);
+
+    int client_fd = -1;
+    char rx_buf[1024];
+    size_t rx_len = 0u;
+    gw_tx_state_t tx;
+    gw_tx_reset(&tx);
+    host_cmd_cap_t cap;
+    memset(&cap, 0, sizeof(cap));
+
+    int peer1 = -1;
+    if (!connect_loopback_peer(port, &peer1)) { close(srv); return 1; }
+
+    struct pollfd pfds[2];
+    memset(pfds, 0, sizeof(pfds));
+    pfds[0].fd = srv;
+    pfds[0].events = POLLIN;
+    if (poll(pfds, 1, 200) <= 0) { close(peer1); close(srv); return 1; }
+    gw_handle_poll_events(srv, pfds, 1, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
+    if (client_fd < 0) {
+        fprintf(stderr, "[FAIL] accept of peer1 failed\n");
+        close(peer1); close(srv); return 1;
+    }
+
+    /* Case 1: Fill socket send buffer until EAGAIN, verify partial TX + POLLOUT completion. */
+    int sndbuf = 4096;
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    char filler[4096];
+    memset(filler, ' ', sizeof(filler));
+    size_t filler_sent = 0u;
+    bool hit_eagain = false;
+    for (int i = 0; i < 1024; i++) {
+        ssize_t w = send(client_fd, filler, sizeof(filler), 0);
+        if (w > 0) {
+            filler_sent += (size_t)w;
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            hit_eagain = true;
+            break;
+        } else if (w < 0 && errno != EINTR) {
+            break;
+        }
+    }
+    if (!hit_eagain) {
+        fprintf(stderr, "[FAIL] could not trigger kernel EAGAIN on loopback socket\n");
+        close(peer1); close(client_fd); close(srv); return 1;
+    }
+
+    const char *marker = "{\"schema\":2,\"marker\":\"partial_tx_ok\"}\n";
+    size_t marker_len = strlen(marker);
+    memcpy(tx.buf, marker, marker_len);
+    tx.len = marker_len;
+    tx.sent = 0u;
+    tx.stalled_ticks = 0;
+    gw_tx_flush(&client_fd, &tx, &rx_len);
+    if (client_fd < 0 || tx.len != marker_len || tx.sent >= tx.len) {
+        fprintf(stderr, "[FAIL] expected deferred partial TX on full socket (fd=%d sent=%zu/%zu)\n",
+                client_fd, tx.sent, tx.len);
+        close(peer1); if (client_fd >= 0) close(client_fd); close(srv); return 1;
+    }
+
+    /* Drain filler bytes from peer1 so POLLOUT completes the remaining marker payload. */
+    size_t drained = 0u;
+    char drain_buf[8192];
+    size_t tail_got = 0u;
+    char tail_buf[256];
+    while (drained < filler_sent) {
+        size_t need = filler_sent - drained;
+        if (need > sizeof(drain_buf)) need = sizeof(drain_buf);
+        ssize_t r = recv(peer1, drain_buf, need, 0);
+        if (r <= 0) break;
+        drained += (size_t)r;
+    }
+    pfds[0].fd = srv; pfds[0].events = POLLIN; pfds[0].revents = 0;
+    pfds[1].fd = client_fd; pfds[1].events = POLLIN | POLLOUT; pfds[1].revents = 0;
+    if (poll(pfds, 2, 300) <= 0) {
+        fprintf(stderr, "[FAIL] expected POLLOUT after draining peer1\n");
+        close(peer1); close(client_fd); close(srv); return 1;
+    }
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
+    if (client_fd < 0 || tx.len != 0u || tx.sent != 0u) {
+        fprintf(stderr, "[FAIL] POLLOUT flush did not clear TX buffer cleanly (fd=%d len=%zu)\n",
+                client_fd, tx.len);
+        close(peer1); if (client_fd >= 0) close(client_fd); close(srv); return 1;
+    }
+    if (!recv_exact_timeout(peer1, tail_buf, marker_len - tail_got) ||
+        memcmp(tail_buf, marker, marker_len) != 0) {
+        fprintf(stderr, "[FAIL] peer1 did not receive intact deferred marker frame\n");
+        close(peer1); close(client_fd); close(srv); return 1;
+    }
+
+    /* Case 2: Simultaneous old-client close (POLLIN/POLLHUP) + pending partial TX + new-client accept. */
+    const char *stale_frame = "{\"schema\":2,\"stale\":true}\n";
+    memcpy(tx.buf, stale_frame, strlen(stale_frame));
+    tx.len = strlen(stale_frame);
+    tx.sent = 7u;
+    tx.stalled_ticks = 4;
+
+    close(peer1);
+    peer1 = -1;
+    int peer2 = -1;
+    if (!connect_loopback_peer(port, &peer2)) {
+        close(client_fd); close(srv); return 1;
+    }
+    struct timespec wait_ts = { 0, 20000000L };
+    nanosleep(&wait_ts, NULL);
+
+    pfds[0].fd = srv; pfds[0].events = POLLIN; pfds[0].revents = 0;
+    pfds[1].fd = client_fd; pfds[1].events = POLLIN | POLLOUT; pfds[1].revents = 0;
+    if (poll(pfds, 2, 300) <= 0 || !(pfds[0].revents & POLLIN) ||
+        !(pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLOUT))) {
+        fprintf(stderr, "[FAIL] expected simultaneous accept + old-client readiness (srv=0x%x cli=0x%x)\n",
+                (unsigned)pfds[0].revents, (unsigned)pfds[1].revents);
+        close(peer2); close(client_fd); close(srv); return 1;
+    }
+
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
+    if (client_fd < 0 || tx.len != 0u || tx.sent != 0u || tx.stalled_ticks != 0) {
+        fprintf(stderr, "[FAIL] replacement lifecycle failed (fd=%d len=%zu sent=%zu stalled=%d)\n",
+                client_fd, tx.len, tx.sent, tx.stalled_ticks);
+        close(peer2); if (client_fd >= 0) close(client_fd); close(srv); return 1;
+    }
+
+    const char *cmd2 = "{\"cmd\":\"disarm\"}\n";
+    if (send(peer2, cmd2, strlen(cmd2), 0) != (ssize_t)strlen(cmd2)) {
+        fprintf(stderr, "[FAIL] failed sending command from replacement peer2\n");
+        close(peer2); close(client_fd); close(srv); return 1;
+    }
+    nanosleep(&wait_ts, NULL);
+    pfds[0].fd = srv; pfds[0].events = POLLIN; pfds[0].revents = 0;
+    pfds[1].fd = client_fd; pfds[1].events = POLLIN; pfds[1].revents = 0;
+    if (poll(pfds, 2, 300) <= 0) {
+        fprintf(stderr, "[FAIL] replacement client failed to become readable\n");
+        close(peer2); close(client_fd); close(srv); return 1;
+    }
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
+    if (client_fd < 0 || cap.count != 1 || strcmp(cap.last_cmd, "{\"cmd\":\"disarm\"}") != 0) {
+        fprintf(stderr, "[FAIL] replacement client command handling failed (fd=%d count=%d cmd=%s)\n",
+                client_fd, cap.count, cap.last_cmd);
+        close(peer2); if (client_fd >= 0) close(client_fd); close(srv); return 1;
+    }
+
+    const char *fresh_frame = "{\"schema\":2,\"marker\":\"replacement_clean\"}\n";
+    size_t fresh_len = strlen(fresh_frame);
+    memcpy(tx.buf, fresh_frame, fresh_len);
+    tx.len = fresh_len;
+    tx.sent = 0u;
+    gw_tx_flush(&client_fd, &tx, &rx_len);
+    char fresh_got[128];
+    if (tx.len != 0u || !recv_exact_timeout(peer2, fresh_got, fresh_len) ||
+        memcmp(fresh_got, fresh_frame, fresh_len) != 0) {
+        fprintf(stderr, "[FAIL] replacement peer2 failed receiving clean fresh frame\n");
+        close(peer2); close(client_fd); close(srv); return 1;
+    }
+
+    /* Case 3: Active peer2 with pending partial TX replaced by peer3 in same poll iteration. */
+    memcpy(tx.buf, stale_frame, strlen(stale_frame));
+    tx.len = strlen(stale_frame);
+    tx.sent = 9u;
+    tx.stalled_ticks = 3;
+    int peer3 = -1;
+    if (!connect_loopback_peer(port, &peer3)) {
+        close(peer2); close(client_fd); close(srv); return 1;
+    }
+    nanosleep(&wait_ts, NULL);
+    int fd_before_peer3 = client_fd;
+    pfds[0].fd = srv; pfds[0].events = POLLIN; pfds[0].revents = 0;
+    pfds[1].fd = client_fd; pfds[1].events = POLLIN | POLLOUT; pfds[1].revents = 0;
+    if (poll(pfds, 2, 300) <= 0 || !(pfds[0].revents & POLLIN)) {
+        fprintf(stderr, "[FAIL] expected POLLIN on srv for peer3 replacement\n");
+        close(peer3); close(peer2); close(client_fd); close(srv); return 1;
+    }
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
+    if (client_fd < 0 || client_fd == fd_before_peer3 || tx.len != 0u || tx.sent != 0u || tx.stalled_ticks != 0) {
+        fprintf(stderr, "[FAIL] live replacement did not isolate TX/fd (old=%d new=%d len=%zu)\n",
+                fd_before_peer3, client_fd, tx.len);
+        close(peer3); close(peer2); if (client_fd >= 0) close(client_fd); close(srv); return 1;
+    }
+    memcpy(tx.buf, fresh_frame, fresh_len);
+    tx.len = fresh_len;
+    tx.sent = 0u;
+    gw_tx_flush(&client_fd, &tx, &rx_len);
+    if (tx.len != 0u || !recv_exact_timeout(peer3, fresh_got, fresh_len) ||
+        memcmp(fresh_got, fresh_frame, fresh_len) != 0) {
+        fprintf(stderr, "[FAIL] replacement peer3 received stale bytes or missed clean frame\n");
+        close(peer3); close(peer2); close(client_fd); close(srv); return 1;
+    }
+
+    close(peer3);
+    close(peer2);
+    close(client_fd);
+    close(srv);
+    printf("[PASS] host_poll_lifecycle_selftest: partial_tx=OK simultaneous_hangup_replace=OK live_replace=OK\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--selftest-poll-lifecycle") == 0) {
+        return run_poll_lifecycle_selftest();
+    }
     printf("telemetry_gw targets QNX 8.0 io-sock.\n");
     return 0;
 }

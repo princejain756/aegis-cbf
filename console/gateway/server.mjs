@@ -132,6 +132,12 @@ export function validateCommandMessage(raw, options = {}) {
   return { ok: false, reason: "disallowed_cmd" };
 }
 
+export const DEFAULT_MAX_TCP_LINE_BYTES = 64 * 1024;
+export const DEFAULT_MAX_WS_BUFFERED_BYTES = 16 * 1024;
+export const DEFAULT_MAX_WS_HARD_BUFFERED_BYTES = 256 * 1024;
+export const DEFAULT_MAX_WS_STALLED_DROPS = 60;
+export const DEFAULT_MAX_QUEUE_AGE_MS = 250;
+
 export function startGateway(opts = {}) {
   const targetHost = opts.targetHost ?? TARGET_HOST;
   const targetPort = opts.targetPort ?? TARGET_PORT;
@@ -140,6 +146,11 @@ export function startGateway(opts = {}) {
   const allowEmptyOrigin = opts.allowEmptyOrigin ?? ALLOW_NONBROWSER_WS;
   const operatorToken = opts.operatorToken ?? OPERATOR_TOKEN;
   const createConnection = opts.createConnection ?? net.createConnection;
+  const maxTcpLineBytes = opts.maxTcpLineBytes ?? DEFAULT_MAX_TCP_LINE_BYTES;
+  const maxWsBufferedBytes = opts.maxWsBufferedBytes ?? DEFAULT_MAX_WS_BUFFERED_BYTES;
+  const maxWsHardBufferedBytes = opts.maxWsHardBufferedBytes ?? DEFAULT_MAX_WS_HARD_BUFFERED_BYTES;
+  const maxWsStalledDrops = opts.maxWsStalledDrops ?? DEFAULT_MAX_WS_STALLED_DROPS;
+  const maxQueueAgeMs = opts.maxQueueAgeMs ?? DEFAULT_MAX_QUEUE_AGE_MS;
 
   const wss = new WebSocketServer({
     host: "127.0.0.1",
@@ -160,12 +171,102 @@ export function startGateway(opts = {}) {
   let tcpSock = null;
   let reconnectTimer = null;
   let closed = false;
+  const clientStates = new Map();
+
+  function clearClientState(ws) {
+    const st = clientStates.get(ws);
+    if (!st) return;
+    if (st.drainTimer) {
+      clearTimeout(st.drainTimer);
+      st.drainTimer = null;
+    }
+    st.pendingLine = null;
+    clientStates.delete(ws);
+  }
+
+  function getClientState(ws) {
+    let st = clientStates.get(ws);
+    if (!st) {
+      st = {
+        stalledDrops: 0,
+        pendingLine: null,
+        pendingAtMs: 0,
+        drainTimer: null,
+      };
+      clientStates.set(ws, st);
+    }
+    return st;
+  }
+
+  function flushPending(ws) {
+    const st = clientStates.get(ws);
+    if (!st) return;
+    st.drainTimer = null;
+    if (ws.readyState !== 1 || !st.pendingLine) {
+      return;
+    }
+    const pendingAgeMs = Date.now() - st.pendingAtMs;
+    if (pendingAgeMs > maxQueueAgeMs) {
+      st.pendingLine = null;
+      return;
+    }
+    const buffered = ws.bufferedAmount || 0;
+    if (buffered > maxWsHardBufferedBytes) {
+      clearClientState(ws);
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore already-closed client sockets.
+      }
+      return;
+    }
+    if (buffered <= maxWsBufferedBytes) {
+      const lineToSend = st.pendingLine;
+      st.pendingLine = null;
+      st.stalledDrops = 0;
+      ws.send(lineToSend);
+    }
+  }
 
   function broadcast(line) {
     for (const ws of wss.clients) {
-      if (ws.readyState === 1) {
-        ws.send(line);
+      if (ws.readyState !== 1) continue;
+      const st = getClientState(ws);
+      const buffered = ws.bufferedAmount || 0;
+      if (buffered > maxWsHardBufferedBytes) {
+        clearClientState(ws);
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore already-closed client sockets.
+        }
+        continue;
       }
+      if (buffered > maxWsBufferedBytes) {
+        st.stalledDrops += 1;
+        st.pendingLine = line;
+        st.pendingAtMs = Date.now();
+        if (st.stalledDrops >= maxWsStalledDrops) {
+          clearClientState(ws);
+          try {
+            ws.terminate();
+          } catch {
+            // Ignore already-closed client sockets.
+          }
+          continue;
+        }
+        if (!st.drainTimer) {
+          st.drainTimer = setTimeout(() => flushPending(ws), 35);
+        }
+        continue;
+      }
+      st.stalledDrops = 0;
+      st.pendingLine = null;
+      if (st.drainTimer) {
+        clearTimeout(st.drainTimer);
+        st.drainTimer = null;
+      }
+      ws.send(line);
     }
   }
 
@@ -182,12 +283,28 @@ export function startGateway(opts = {}) {
     sock.on("data", (chunk) => {
       if (tcpSock !== sock) return;
       tcpBuf += chunk.toString("utf8");
+      const completeLines = [];
       let nl = tcpBuf.indexOf("\n");
       while (nl !== -1) {
-        const line = tcpBuf.slice(0, nl).trim();
+        const rawLine = tcpBuf.slice(0, nl);
+        if (Buffer.byteLength(rawLine, "utf8") > maxTcpLineBytes) {
+          tcpBuf = "";
+          sock.destroy();
+          return;
+        }
+        const trimmed = rawLine.trim();
         tcpBuf = tcpBuf.slice(nl + 1);
-        if (line) broadcast(line);
+        if (trimmed) completeLines.push(trimmed);
         nl = tcpBuf.indexOf("\n");
+      }
+      if (Buffer.byteLength(tcpBuf, "utf8") > maxTcpLineBytes) {
+        tcpBuf = "";
+        sock.destroy();
+        return;
+      }
+      if (completeLines.length > 0) {
+        // Coalesce burst arrivals to the newest snapshot so stalled frames never accumulate.
+        broadcast(completeLines[completeLines.length - 1]);
       }
     });
 
@@ -207,6 +324,9 @@ export function startGateway(opts = {}) {
   }
 
   wss.on("connection", (ws) => {
+    getClientState(ws);
+    ws.on("close", () => clearClientState(ws));
+    ws.on("error", () => clearClientState(ws));
     ws.on("message", (raw) => {
       const res = validateCommandMessage(raw, { readOnly });
       if (!res.ok) {
@@ -245,6 +365,7 @@ export function startGateway(opts = {}) {
       tcpSock = null;
     }
     for (const client of wss.clients) {
+      clearClientState(client);
       try {
         client.terminate();
       } catch {

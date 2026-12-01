@@ -42,7 +42,11 @@ function startDistServer() {
 }
 
 function makePacket(st) {
-  st.elapsedMs += 40;
+  if (st.bootWallMs === undefined) {
+    st.bootWallMs = performance.now() - st.elapsedMs;
+  }
+  const wallElapsed = Math.round(performance.now() - st.bootWallMs - (st.lagOffsetMs || 0));
+  st.elapsedMs = Math.max(st.elapsedMs + 1, wallElapsed);
   st.ticks += 1;
   st.seq += 1;
   const active = !st.inhibited;
@@ -814,7 +818,12 @@ test("Driver SIGSEGV unconfirmed hold resolves to HELD_CONFIRMED on same-epoch r
     const card = page.locator('[data-testid="authority-card"]');
     const disarmBtn = page.locator('[data-testid="disarm-button"]');
     const rearmBtn = page.locator('[data-testid="rearm-button"]');
-    await disarmBtn.waitFor({ state: "visible", timeout: 10000 });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED",
+      undefined,
+      { timeout: 10000 }
+    );
+    await disarmBtn.waitFor({ state: "visible", timeout: 3000 });
     assert.equal(await card.getAttribute("data-authority-phase"), "ACTIVE_CONFIRMED");
 
     // 1) Driver SIGSEGV at epoch 2: MOTION_INHIBITED while actuator_output_confirmed=false -> AUTHORITY_UNCONFIRMED
@@ -967,6 +976,11 @@ test("Viewport, Diagnostics drawer, header badge, and AuthorityCard stay coheren
     await rearmBtn.waitFor({ state: "visible", timeout: 10000 });
     await page.click('[data-testid="inspect-trace-btn"]');
     await page.waitForSelector('[data-testid="drawer-active-epoch"]', { timeout: 5000 });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim() === "Hold active",
+      undefined,
+      { timeout: 3000 }
+    );
 
     const snapUi = async () =>
       page.evaluate(() => ({
@@ -1171,6 +1185,220 @@ test("Stale held telemetry preserves best-effort Disarm over connected WebSocket
       { timeout: 4000 }
     );
     assert.equal(disarmCount, 1, "Disarm must dispatch over open WebSocket while held telemetry is stale");
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Contradictory active authority telemetry falls back fail-closed to AUTHORITY_UNCONFIRMED", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 2,
+    elapsedMs: 2000,
+    ticks: 50,
+    seq: 400,
+    heldSeq: 350,
+    reqId: "cap-rearm-1",
+    driverOnline: true,
+    actuatorConfirmed: true,
+    rearmEligible: false,
+    appliedLaserMw: 850,
+  };
+  let timer = null;
+  let pushRawFn = null;
+  let setTargetSent = 0;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      pushRawFn = (pkt) => {
+        try {
+          ws.send(JSON.stringify(pkt));
+        } catch {}
+      };
+      const push = () => pushRawFn(makePacket(state));
+      push();
+      timer = setInterval(push, 40);
+      ws.onMessage((raw) => {
+        try {
+          if (JSON.parse(raw).cmd === "set_target") setTargetSent += 1;
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED",
+      undefined,
+      { timeout: 10000 }
+    );
+
+    // 1) Unconfirmed hardware output while active -> AUTHORITY_UNCONFIRMED, drag/park locked
+    state.actuatorConfirmed = false;
+    state.eventSeq += 1;
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const park = document.querySelector('[data-testid="park-safe-btn"]');
+      const disarm = document.querySelector('[data-testid="disarm-button"]');
+      return (
+        card?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        Boolean(park?.hasAttribute("disabled")) &&
+        Boolean(disarm && !disarm.hasAttribute("disabled"))
+      );
+    }, undefined, { timeout: 3000 });
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 0, "Target drag must be blocked when actuator output is unconfirmed");
+
+    // 2) Restore active, then inject exact schema-impossible active packet (driver_online=false, revoked_epoch=3)
+    state.actuatorConfirmed = true;
+    state.epoch = 2;
+    state.prevEpoch = 1;
+    state.eventSeq += 1;
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED",
+      undefined,
+      { timeout: 3000 }
+    );
+    clearInterval(timer);
+    timer = null;
+    const bad = makePacket(state);
+    bad.motion_mode = "MOTION_ALLOWED";
+    bad.driver_online = false;
+    bad.actuator_output_confirmed = false;
+    bad.authority_epoch = 3;
+    bad.revoked_epoch = 3;
+    pushRawFn(bad);
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return (
+        card?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        (card?.textContent || "").includes("Contradictory telemetry packet rejected")
+      );
+    }, undefined, { timeout: 3000 });
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 0, "Contradictory active packet must never confirm target dragging");
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Delayed historical active telemetry triggers AUTHORITY_UNCONFIRMED until live held ack arrives", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 2,
+    elapsedMs: 2000,
+    ticks: 50,
+    seq: 400,
+    heldSeq: 350,
+    reqId: "cap-rearm-1",
+    lagOffsetMs: 0,
+    rearmEligible: false,
+    appliedLaserMw: 850,
+  };
+  let timer = null;
+  let delayedMode = false;
+  let setTargetSent = 0;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      const push = () => {
+        try {
+          if (delayedMode) {
+            state.lagOffsetMs += 38;
+          }
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 50);
+      ws.onMessage((raw) => {
+        try {
+          if (JSON.parse(raw).cmd === "set_target") setTargetSent += 1;
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED",
+      undefined,
+      { timeout: 10000 }
+    );
+
+    // Replay sluggish historical Epoch 1 active frames every 50 ms (zero receive timeout gap)
+    // while source elapsed_ms slips >300 ms behind anchored clock and target transitions to Epoch 2 held.
+    delayedMode = true;
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const vpStatus = document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim();
+      const park = document.querySelector('[data-testid="park-safe-btn"]');
+      return (
+        card?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        vpStatus === "Telemetry delayed" &&
+        Boolean(park?.hasAttribute("disabled"))
+      );
+    }, undefined, { timeout: 3000 });
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 0, "Delayed historical active frames must block target dragging");
+
+    // Switch back to real-time Epoch 2 HELD_CONFIRMED delivery -> resolves cleanly to E2 HELD · E1 REVOKED
+    delayedMode = false;
+    state.lagOffsetMs = 0;
+    state.prevEpoch = 1;
+    state.revokedEpoch = 1;
+    state.epoch = 2;
+    state.inhibited = true;
+    state.motionMode = "MOTION_INHIBITED";
+    state.rearmEligible = true;
+    state.appliedLaserMw = 0;
+    state.eventSeq += 1;
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent?.trim();
+      return (
+        card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
+        badge === "E2 HELD · E1 REVOKED"
+      );
+    }, undefined, { timeout: 3000 });
   } finally {
     if (timer) clearInterval(timer);
     await browser.close();

@@ -6,6 +6,8 @@ import type {
 
 export const FRESHNESS_FRESH_MS = 250;
 export const FRESHNESS_DELAYED_MS = 1000;
+export const SOURCE_CLOCK_UNCERTAINTY_MS = 60;
+export const SOURCE_CLOCK_MAX_DRIFT_PPM = 1000;
 export const REARM_TIMEOUT_MS = 3000;
 export const EXPECTED_BAR0_ID = "0x010000ED";
 export const EXPECTED_BAR0_LIVENESS = "0x5AA50FF0";
@@ -24,6 +26,98 @@ export interface RegisterVerification {
   expected: string;
   status: "Match" | "Mismatch" | "Not sampled";
   ok: boolean;
+}
+
+export interface SourceFreshnessState {
+  bootSession: string;
+  anchorOffsetMs: number;
+  anchorRxMs: number;
+  lastRxMs: number;
+  lastElapsedMs: number;
+  sampleCount: number;
+  sourceLagMs: number;
+  sourceSynced: boolean;
+}
+
+export function updateSourceFreshness(
+  prev: SourceFreshnessState | null,
+  bootSession: string,
+  elapsedMs: number,
+  rxMs: number
+): SourceFreshnessState {
+  const offsetMs = rxMs - elapsedMs;
+  if (!prev || prev.bootSession !== bootSession) {
+    return {
+      bootSession,
+      anchorOffsetMs: offsetMs,
+      anchorRxMs: rxMs,
+      lastRxMs: rxMs,
+      lastElapsedMs: elapsedMs,
+      sampleCount: 1,
+      sourceLagMs: 0,
+      sourceSynced: false,
+    };
+  }
+
+  let anchorOffsetMs = prev.anchorOffsetMs;
+  let anchorRxMs = prev.anchorRxMs;
+  let rawLagMs = 0;
+  if (offsetMs <= prev.anchorOffsetMs) {
+    anchorOffsetMs = offsetMs;
+    anchorRxMs = rxMs;
+    rawLagMs = 0;
+  } else {
+    rawLagMs = offsetMs - prev.anchorOffsetMs;
+  }
+
+  const anchorAgeMs = Math.max(0, rxMs - anchorRxMs);
+  const driftBudgetMs = (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
+  const sourceLagMs = Math.max(
+    0,
+    Math.round(rawLagMs - (SOURCE_CLOCK_UNCERTAINTY_MS + driftBudgetMs))
+  );
+
+  const dtRx = rxMs - prev.lastRxMs;
+  const dtElapsed = elapsedMs - prev.lastElapsedMs;
+  const pacingConfirmed =
+    dtRx >= 15 &&
+    dtElapsed > 0 &&
+    Math.abs(dtElapsed - dtRx) <= SOURCE_CLOCK_UNCERTAINTY_MS;
+  const sourceSynced =
+    prev.sourceSynced || (pacingConfirmed && sourceLagMs <= FRESHNESS_FRESH_MS);
+
+  return {
+    bootSession,
+    anchorOffsetMs,
+    anchorRxMs,
+    lastRxMs: rxMs,
+    lastElapsedMs: elapsedMs,
+    sampleCount: prev.sampleCount + 1,
+    sourceLagMs,
+    sourceSynced,
+  };
+}
+
+export function computeEffectiveSampleAgeMs(
+  state: SourceFreshnessState | null,
+  nowMs: number
+): number {
+  if (!state) return 9999;
+  const receiveAgeMs = Math.max(0, nowMs - state.lastRxMs);
+  if (!state.sourceSynced) {
+    return Math.round(Math.max(receiveAgeMs, FRESHNESS_FRESH_MS + 1));
+  }
+  const anchorAgeMs = Math.max(0, nowMs - state.anchorRxMs);
+  const driftBudgetMs = (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
+  const rawProjectedLagMs = Math.max(
+    0,
+    (nowMs - state.anchorOffsetMs) - state.lastElapsedMs
+  );
+  const projectedSourceAgeMs = Math.max(
+    0,
+    rawProjectedLagMs - (SOURCE_CLOCK_UNCERTAINTY_MS + driftBudgetMs)
+  );
+  return Math.round(Math.max(receiveAgeMs, state.sourceLagMs, projectedSourceAgeMs));
 }
 
 export function classifyFreshness(
@@ -210,7 +304,56 @@ function isFiniteNum(v: unknown): v is number {
 }
 
 function isNonNegInt(v: unknown): v is number {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0;
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+export function isConfirmedActiveAuthority(
+  snapshot:
+    | Pick<
+        AegisTelemetrySnapshot,
+        | "motion_mode"
+        | "driver_online"
+        | "actuator_output_confirmed"
+        | "infeasible_hold"
+        | "authority_epoch"
+        | "revoked_epoch"
+      >
+    | null
+    | undefined
+): boolean {
+  if (!snapshot) return false;
+  return (
+    (snapshot.motion_mode === "MOTION_ALLOWED" ||
+      snapshot.motion_mode === "MOTION_LIMITED") &&
+    snapshot.driver_online === true &&
+    snapshot.actuator_output_confirmed === true &&
+    snapshot.infeasible_hold !== true &&
+    snapshot.authority_epoch > 0 &&
+    snapshot.revoked_epoch < snapshot.authority_epoch
+  );
+}
+
+export function isConfirmedHeldAuthority(
+  snapshot:
+    | Pick<
+        AegisTelemetrySnapshot,
+        | "motion_mode"
+        | "driver_online"
+        | "applied_laser_mw"
+        | "laser_latched_off"
+        | "actuator_output_confirmed"
+      >
+    | null
+    | undefined
+): boolean {
+  if (!snapshot) return false;
+  return (
+    snapshot.motion_mode === "MOTION_INHIBITED" &&
+    snapshot.driver_online === true &&
+    snapshot.applied_laser_mw === 0 &&
+    snapshot.laser_latched_off === true &&
+    snapshot.actuator_output_confirmed === true
+  );
 }
 
 function isVec3(v: unknown): v is [number, number, number] {
@@ -407,6 +550,12 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
   ) {
     return false;
   }
+  if (obj.motion_mode !== "MOTION_INHIBITED") {
+    if (obj.driver_online !== true) return false;
+    if ((obj.authority_epoch as number) === 0) return false;
+    if ((obj.revoked_epoch as number) >= (obj.authority_epoch as number)) return false;
+    if (obj.infeasible_hold === true) return false;
+  }
   if (obj.active_branch !== undefined && obj.active_branch !== 0 && obj.active_branch !== 1) {
     return false;
   }
@@ -552,7 +701,13 @@ export function resolveAuthorityPresentation(params: {
   freshness: FeedFreshness;
   authorityPhase: OperatorAuthorityPhase;
 }): AuthorityPresentation {
-  const { snapshot, freshness, authorityPhase } = params;
+  const { snapshot, freshness } = params;
+  const authorityPhase: OperatorAuthorityPhase =
+    params.authorityPhase === "ACTIVE_CONFIRMED" &&
+    snapshot &&
+    !isConfirmedActiveAuthority(snapshot)
+      ? "AUTHORITY_UNCONFIRMED"
+      : params.authorityPhase;
   const isUnresolved =
     authorityPhase === "REARM_PENDING" ||
     authorityPhase === "DISARM_PENDING" ||

@@ -71,6 +71,7 @@ if [[ "$MODE" == "host" ]]; then
   echo "[verify-gates] (3/6) Verifying host reference daemon TCP schema and state transitions..."
   make host-daemon
   ./build/host/aegis_target_host --selftest-bounds-rejection
+  ./build/host/telemetry_gw_host --selftest-poll-lifecycle
   python3 - <<'PY'
 import json
 import socket
@@ -700,6 +701,46 @@ print(
     f"while safety_arbiter pid={arb_pid} was SIGSTOPped (stop_rc={stop5b_rc}, state={obs_5b_state}, cont_rc={cont5b_rc})"
 )
 
+pre_reset_min_h = float(post_resume_snap["min_cbf_h_mm"])
+pre_reset_min_clr = float(post_resume_snap["min_clearance_mm"])
+pre_reset_ev_seq = int(post_resume_snap["event_seq"])
+sock.sendall(b'{"cmd":"reset_demo"}\n')
+reset_snap = None
+for _ in range(45):
+    snap = read_qnx_snap()
+    matched_reset = next(
+        (
+            ev
+            for ev in snap.get("events", [])
+            if ev["seq"] > pre_reset_ev_seq and ev["event"] == "DEMO_RESET"
+        ),
+        None,
+    )
+    if (
+        matched_reset is not None
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and snap["applied_laser_mw"] == 0
+        and snap.get("actuator_output_confirmed") is True
+    ):
+        reset_snap = snap
+        break
+check(reset_snap is not None, "Live QNX reset_demo did not produce confirmed DEMO_RESET inhibit snapshot")
+post_reset_min_h = float(reset_snap["min_cbf_h_mm"])
+post_reset_min_clr = float(reset_snap["min_clearance_mm"])
+check(
+    post_reset_min_h <= pre_reset_min_h + 1e-6 and post_reset_min_h < 50.0,
+    f"reset_demo erased boot-session min_cbf_h_mm: before={pre_reset_min_h} after={post_reset_min_h}",
+)
+check(
+    post_reset_min_clr <= pre_reset_min_clr + 1e-6 and post_reset_min_clr < 50.0,
+    f"reset_demo erased boot-session min_clearance_mm: before={pre_reset_min_clr} after={post_reset_min_clr}",
+)
+print(
+    f"[PASS] reset_demo minimum preservation: boot_session={boot_session} "
+    f"min_cbf_h={pre_reset_min_h:.3f}mm -> {post_reset_min_h:.3f}mm "
+    f"(min_clearance={pre_reset_min_clr:.3f}mm -> {post_reset_min_clr:.3f}mm)"
+)
+
 if json_out:
     out_dir = os.path.dirname(os.path.abspath(json_out))
     if out_dir:
@@ -745,6 +786,9 @@ if json_out:
         "gate5b_post_resume_motion_mode": post_resume_snap["motion_mode"],
         "gate5b_post_resume_laser_mw": post_resume_snap["applied_laser_mw"],
         "gate5b_post_resume_output_confirmed": True,
+        "reset_demo_min_h_before": pre_reset_min_h,
+        "reset_demo_min_h_after": post_reset_min_h,
+        "reset_demo_min_preserved": True,
         "all_gates_passed": True,
     }
     with open(json_out, "w", encoding="utf-8") as jf:

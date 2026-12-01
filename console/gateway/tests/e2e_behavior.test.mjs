@@ -133,6 +133,38 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     assert.equal(recovered.applied_laser_mw, 0);
     assert.equal(recovered.motion_mode, "MOTION_INHIBITED");
 
+    // 4. reset_demo must reset tip/epoch to DISARMED while preserving boot_session and monotonic minimums
+    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-4" }));
+    await sleep(900);
+    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-4" }));
+    await waitForPacket(packets, (p) => p.authority_epoch >= 4 && p.motion_mode !== "MOTION_INHIBITED");
+    ws.send(JSON.stringify({ cmd: "set_target", x: 4.5, y: 3.2, z: 0 }));
+    await sleep(450);
+    const preResetSnap = await waitForPacket(packets, (p) => p.min_cbf_h_mm < 50 && p.min_clearance_mm < 50);
+    const preResetBoot = preResetSnap.boot_session;
+    const preResetMinH = preResetSnap.min_cbf_h_mm;
+    const preResetMinClr = preResetSnap.min_clearance_mm;
+    const preResetSeq = preResetSnap.event_seq;
+
+    ws.send(JSON.stringify({ cmd: "reset_demo" }));
+    const postResetSnap = await waitForPacket(
+      packets,
+      (p) =>
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0 &&
+        Array.isArray(p.events) &&
+        p.events.some((e) => e.seq > preResetSeq && e.event === "DEMO_RESET")
+    );
+    assert.equal(postResetSnap.boot_session, preResetBoot, "reset_demo must preserve boot_session");
+    assert.ok(
+      postResetSnap.min_cbf_h_mm <= preResetMinH + 1e-6 && postResetSnap.min_cbf_h_mm < 50,
+      `reset_demo erased boot-session min_cbf_h_mm: ${preResetMinH} -> ${postResetSnap.min_cbf_h_mm}`
+    );
+    assert.ok(
+      postResetSnap.min_clearance_mm <= preResetMinClr + 1e-6 && postResetSnap.min_clearance_mm < 50,
+      `reset_demo erased boot-session min_clearance_mm: ${preResetMinClr} -> ${postResetSnap.min_clearance_mm}`
+    );
+
     ws.close();
   } finally {
     gwProc.kill("SIGTERM");

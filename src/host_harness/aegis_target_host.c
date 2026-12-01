@@ -313,7 +313,26 @@ static void handle_command(const char *line, int64_t now) {
     } else if (strcmp(cmd, "drop_telemetry") == 0) {
         g_sim.telemetry_drop_until_ns = now + 1800000000LL;
     } else if (strcmp(cmd, "reset_demo") == 0) {
-        sim_init();
+        g_sim.revoked_epoch = g_sim.auth.authority_epoch;
+        aegis_authority_disarm(&g_sim.auth);
+        memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
+        g_sim.pending_rearm_start_ns = 0;
+        g_sim.tip_pos_mm = (aegis_vec3_t){ AEGIS_INIT_TIP_X_MM, AEGIS_INIT_TIP_Y_MM, AEGIS_INIT_TIP_Z_MM };
+        g_sim.intent_target_mm = (aegis_vec3_t){ AEGIS_INIT_TARGET_X_MM, AEGIS_INIT_TARGET_Y_MM, AEGIS_INIT_TARGET_Z_MM };
+        g_sim.raw_vel_mm_s[0] = g_sim.raw_vel_mm_s[1] = g_sim.raw_vel_mm_s[2] = 0.0;
+        g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
+        g_sim.planner_mode = AEGIS_MODE_MLP_RESECTION;
+        g_sim.planner_frozen = false;
+        g_sim.planner_online = true;
+        g_sim.laser_latched_off = true;
+        g_sim.applied_laser_mw = 0u;
+        g_sim.driver_actuated_tick = false;
+        g_sim.cbf_active = false;
+        g_sim.infeasible_hold = false;
+        g_sim.lost_encoder_steps = 0u;
+        /* Preserve boot_session, boot_ns, min_clearance_mm, and min_cbf_h_mm across reset_demo. */
+        compute_wall_witness();
+        push_event(now, "operatord", "DEMO_RESET", "Held", "Stage reset; system held DISARMED until explicit arm");
     }
 }
 
@@ -653,7 +672,12 @@ int main(int argc, char **argv) {
     addr.sin_port = htons((uint16_t)port);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); close(srv); return 1; }
     if (listen(srv, 4) < 0) { perror("listen"); close(srv); return 1; }
-    fcntl(srv, F_SETFL, O_NONBLOCK);
+    int srv_flags = fcntl(srv, F_GETFL, 0);
+    if (srv_flags < 0 || fcntl(srv, F_SETFL, srv_flags | O_NONBLOCK) != 0) {
+        perror("fcntl(srv, O_NONBLOCK)");
+        close(srv);
+        return 1;
+    }
     printf("aegis_target_host listening on 127.0.0.1:%d (30 Hz C11 NDJSON, disarmed boot)\n", port);
     fflush(stdout);
 
@@ -665,9 +689,19 @@ int main(int argc, char **argv) {
     while (g_running) {
         int c = accept(srv, NULL, NULL);
         if (c >= 0) {
-            fcntl(c, F_SETFL, O_NONBLOCK);
-            for (int i = 0; i < 8; i++) {
-                if (clients[i] < 0) { clients[i] = c; break; }
+            int c_flags = fcntl(c, F_GETFL, 0);
+            if (c_flags < 0 || fcntl(c, F_SETFL, c_flags | O_NONBLOCK) != 0) {
+                close(c);
+            } else {
+                bool placed = false;
+                for (int i = 0; i < 8; i++) {
+                    if (clients[i] < 0) {
+                        clients[i] = c;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) close(c);
             }
         }
 
