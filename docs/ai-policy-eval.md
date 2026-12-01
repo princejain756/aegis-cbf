@@ -60,6 +60,8 @@ To compare neural + formal QP filtering against analytical baselines over longer
 | **AEGIS-CBF + Analytical Proportional Planner** | **`0` (`8x` continuous)** | **`+0.1621 mm`** | **`101 / 101` (`100.00%`)** |
 | **AEGIS-CBF + Trained `9->16->16->3` MLP** | **`0` (`8x` continuous)** | **`+0.1621 mm`** | **`101 / 101` (`100.00%`)** |
 
+Because the analytical proportional planner paired with AEGIS-CBF also achieves zero continuous breaches (`min_h=+0.1621 mm`), these results demonstrate effective integration of learned neural trajectory proposals with deterministic QNX runtime safety enforcement rather than claiming learned-policy superiority over an analytical CBF controller.
+
 ## Reproduce Locally
 
 ```bash

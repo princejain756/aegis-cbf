@@ -1,20 +1,20 @@
 # QNX 8.0 Native Evidence Map (AEGIS-CBF)
 
-All 7 hardware and microkernel verification gates below (Gates 1, 2, 3, 4, 4b, 5, and 5b) were executed on **QNX Neutrino RTOS 8.0.0 (`x86_64`)** binaries cross-compiled with QNX SDP 8.0 (`qcc -Vgcc_ntox86_64 -std=c11 -Wall -Wextra -Werror`) and booted inside QEMU (`-device edu -device virtio-net-pci -device virtio-rng-pci`) under an enforcing kernel security policy (`--secpol=secure`) within one uninterrupted unified boot session (`0x1C22394B12A4D`).
+All 7 hardware and microkernel verification gates below (Gates 1, 2, 3, 4, 4b, 5, and 5b) were executed on **QNX Neutrino RTOS 8.0.0 (`x86_64`)** binaries cross-compiled with QNX SDP 8.0 (`qcc -Vgcc_ntox86_64 -std=c11 -Wall -Wextra -Werror`) and booted inside QEMU (`-device edu -device virtio-net-pci -device virtio-rng-pci`) under an enforcing kernel security policy (`--secpol=secure`) within one uninterrupted unified boot session (`0x12141C859DAE4`).
 
 Evaluation Scope: Metrics below record application correctness invariants and capability boundaries in a non-commercial QNX 8.0 QEMU (`x86_64`) hackathon environment, with zero QNX OS or middleware latency, jitter, or throughput benchmarks. All runs are functional software demonstrations and do not constitute formal legal certification or clinical validation.
 
 | QNX 8.0 Capability | Implementation File & Mechanism | Verified Runtime Proof |
 | :--- | :--- | :--- |
-| Native QNX IPC (`devctl`, split resource managers) | `src/safety_arbiter/main.c`, `src/drv_pci_stage/main.c`, `src/ai_planner/main.c`, `src/common/authority_fsm.c` | Monotonic epoch-fenced frames over `/dev/aegis/intent`; out-of-range `planner_mode >= 4` rejected with `AEGIS_REJECT_INVALID_MODE` and tracked in `invalid_mode_rejections`; privileged operator control isolated on `/dev/aegis/operator`; `min_clearance_mm` and `min_cbf_h_mm` remain immutable across `reset_demo` for the entire `boot_session` |
+| Native QNX IPC (`devctl`, split resource managers) | `src/safety_arbiter/main.c`, `src/drv_pci_stage/main.c`, `src/ai_planner/main.c`, `src/common/authority_fsm.c` | Monotonic epoch-fenced frames over `/dev/aegis/intent`; out-of-range `planner_mode >= 4` rejected with `AEGIS_REJECT_INVALID_MODE` and tracked in `invalid_mode_rejections`; privileged operator control isolated on `/dev/aegis/operator`; `min_clearance_mm` and `min_cbf_h_mm` remain immutable across `reset_demo` (`0.011 mm -> 0.011 mm` live verified) for the entire `boot_session` |
 | Kernel-Attested `secpol` Boundaries & Privileged RT Priority Partitioning | `qnx/policy/aegis.secpol`, `secpol_open(NULL, 0)` + `ctp->info.type_id` + `PROCMGR_AID_PRIORITY` + `_NTO_CHF_FIXED_PRIORITY` | Exact allowlist enforcement (`strcmp` on derived types) + QNX 8.0 privileged RT band confinement (`drv_pci_stage` `72f` [`priority:64-75`] > `safety_arbiter` `68f` [`priority:64-70`] > unprivileged ceiling `63` > `ai_planner` `10` with zero `priority`/`schedule` rights); confined `aegis_sup_t__aegis_ai_t` receives `EPERM (errno=1)` on `/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`, and `SCHED_FIFO:68` escalation (`--probe-priority`); note non-commercial QNX SDP 8.0 omits APS (`sys/sched_aps.h` / `aps`), so determinism isolation uses `secpol` + `_NTO_CHF_FIXED_PRIORITY` |
 | PCI MMIO + MSI + `InterruptAttachEvent` | `src/drv_pci_stage/main.c` (`CAPID_MSI`, `mmap_device_memory`, `InterruptAttachEvent`) | Attaches QEMU `-device edu` (`0x1234:0x11e8`), verifies `BAR0 ID=0x010000ED`, `Liveness=0x5AA50FF0`, `CAPID_MSI enable -> err=0`, IRQ vector `259` pulse delivery (`edu_irq_attached=true`, `edu_irq_handled_count > 0` verified at boot), owns fail-closed `DCMD_AEGIS_HW_INHIBIT`, and enforces an autonomous `100 ms` driver lease-expiry watchdog |
-| Bounded IPC & Microkernel Fault Containment | `src/supervisor_d/main.c`, `src/safety_arbiter/main.c`, `src/drv_pci_stage/main.c` | Fail-closed `/dev/urandom` session minting (`random_t` secpol), `15 ms` `TimerTimeout()` across all driver `devctl()` calls, deadline-miss fail-closed hold (`DEADLINE_MISS` using monotonic plant origin without slowing vessel timing), isolated planner-freeze `250 ms LEASE_EXPIRED` hold (`Gate 4b`: `pre_seq=2425 final_seq=2426 mode=0 epoch=5 lease=187ms` -> OS `SIGSTOP` -> `+214ms` hold with `revoked_epoch=5==5` across `SIGCONT` and `+25` resumed `mode=0` rejections), independent driver bounds check (`aegis_validate_actuation_bounds`), bounded `devctl_timeout` + `_PULSE_CODE_COIDDEATH` fault containment with explicit `actuator_output_confirmed=false` until replacement driver confirmation, autonomous `100 ms` driver lease watchdog (`AUTONOMOUS_LEASE_INHIBIT` verified under `SIGSTOP` on `safety_arbiter`, `(stop_rc=0, state=STOPPED, cont_rc=0)` + `[GATE5B_RAW]` raw `pidin`/`slog2info` trace), double-buffered CRC32 `/aegis_stage_shm` recovery (`lost=0`), held until explicit operator rearm |
-| User-Space Network Stack (`io-sock`) | `src/telemetry_gw/main.c` | Unauthenticated local-QEMU SLIRP TCP `:8080` telemetry stream with bounded partial-write `POLLOUT` TX framing (`gw_tx_state_t`, clean disconnect on sustained backpressure, zero truncated frames) & allowlisted operator command bridge over `/dev/aegis/operator` (`_IO_FLAG_WR` checked, `--read-only` and fail-closed `--bind` supported; fronted by host loopback Origin-rejecting WS gateway enforcing strict numeric `set_target` types, per-socket TCP frame isolation across reconnects, `target_unavailable`/`target_write_failed` feedback, and optional `AEGIS_OPERATOR_TOKEN`) |
+| Bounded IPC & Microkernel Fault Containment | `src/supervisor_d/main.c`, `src/safety_arbiter/main.c`, `src/drv_pci_stage/main.c` | Fail-closed `/dev/urandom` session minting (`random_t` secpol), `15 ms` `TimerTimeout()` across all driver `devctl()` calls, deadline-miss fail-closed hold (`DEADLINE_MISS` using monotonic plant origin without slowing vessel timing), isolated planner-freeze `250 ms LEASE_EXPIRED` hold (`Gate 4b`: `pre_seq=3892 final_seq=3892 mode=0 epoch=5 lease=195ms` -> OS `SIGSTOP` -> `+196ms` hold with `revoked_epoch=5==5` across `SIGCONT` and `+23` resumed `mode=0` rejections), independent driver bounds check (`aegis_validate_actuation_bounds`), bounded `devctl_timeout` + `_PULSE_CODE_COIDDEATH` fault containment with explicit `actuator_output_confirmed=false` until replacement driver confirmation, autonomous `100 ms` driver lease watchdog (`AUTONOMOUS_LEASE_INHIBIT` verified under `SIGSTOP` on `safety_arbiter`, `(stop_rc=0, state=STOPPED, cont_rc=0)` + `[GATE5B_RAW]` raw `pidin`/`slog2info` trace), double-buffered CRC32 `/aegis_stage_shm` recovery (`lost=0`), held until explicit operator rearm |
+| User-Space Network Stack (`io-sock`) | `src/telemetry_gw/main.c` | Unauthenticated local-QEMU SLIRP TCP `:8080` telemetry stream with checked nonblocking sockets (`gw_set_nonblocking`), replacement-safe `poll()` lifecycle isolating old-client readiness (`POLLNVAL` + fail-closed RX overflow), and bounded `POLLOUT` nonblocking TX framing (`gw_tx_state_t`, clean disconnect on sustained backpressure, zero truncated frames) + allowlisted operator command bridge over `/dev/aegis/operator` (`_IO_FLAG_WR` checked, `--read-only` and fail-closed `--bind` supported; fronted by host loopback Origin-rejecting WS gateway enforcing strict numeric `set_target` types, `64 KiB` inbound frame cap, burst coalescing, slow-consumer `ws.bufferedAmount` backpressure isolation with `250 ms` queue-age expiry without blocking Disarm dispatch, per-socket TCP frame isolation across reconnects, `target_unavailable`/`target_write_failed` feedback, and optional `AEGIS_OPERATOR_TOKEN`) |
 
-## Verified QNX 8.0 Binary, Build Receipt & Unified Session Provenance (`0x1C22394B12A4D`)
+## Verified QNX 8.0 Binary, Build Receipt & Unified Session Provenance (`0x12141C859DAE4`)
 
-All 3 screenshots, their atomic rendered DOM + exact-frame WebSocket telemetry packets, the native verification gates (transcript + structured JSON report), the browser/console provenance manifest, and the machine build receipt share the single uninterrupted QNX 8.0 QEMU boot session `0x1C22394B12A4D` (`2026-12-01T09:28:12Z`) and are cross-verified deterministically by [`scripts/verify-evidence.sh`](../scripts/verify-evidence.sh) with a non-`assert` runtime guard (`PYTHONOPTIMIZE=1` rejected immediately): `28/28` fixed public SHA-256 digests, `31/31` tracked `console/` files (`git ls-files -- console/` inventory parity) + built `dist` asset digests (`docs/evidence/browser-provenance.json`, enforced automatically via `--check-dist` in `--mode host` and CI), `32/32` structured receipt `path -> digest` bindings + `# native_sources_commit:` / `# unified_boot_session:` header equality, `3/3` atomic DOM+telemetry snapshot matches across synchronous WS frame locking (`actuated_seq`/`clearance_dx`/`margin_hx`/`witness_pill`/`driver_pid`/`prev_driver_pid`/`secpol_denials`/`revoked_epoch`/`frame_id`/`disarm_button_disabled`/`atomic_selected_field_consistency`/`overflow`), `7/7` parsed QNX gates including section-scoped `[GATE5B_RAW]` raw suspension lines bound specifically to the anchored strict-grammar `1..10`-record post-gate `$ slog2info` output block, fail-closed git ancestry check on both `native_sources_commit` and `capture_build_commit`, plus `--self-test` `25/25` negative tamper rejections and `--qnx-artifacts` for licensed local builds:
+All 3 screenshots, their atomic rendered DOM + exact-frame WebSocket telemetry packets, the native verification gates (transcript + structured JSON report), the browser/console provenance manifest, and the machine build receipt share the single uninterrupted QNX 8.0 QEMU boot session `0x12141C859DAE4` (`2026-12-01T10:05:05Z`) and are cross-verified deterministically by [`scripts/verify-evidence.sh`](../scripts/verify-evidence.sh) with a non-`assert` runtime guard (`PYTHONOPTIMIZE=1` rejected immediately): `28/28` fixed public SHA-256 digests, `31/31` tracked `console/` files (`git ls-files -- console/` inventory parity) + built `dist` asset digests (`docs/evidence/browser-provenance.json`, enforced automatically via `--check-dist` in `--mode host` and CI), `32/32` structured receipt `path -> digest` bindings + `# native_sources_commit:` / `# unified_boot_session:` header equality, `3/3` atomic DOM+telemetry snapshot matches across synchronous WS frame locking (`actuated_seq`/`clearance_dx`/`margin_hx`/`witness_pill`/`driver_pid`/`prev_driver_pid`/`secpol_denials`/`revoked_epoch`/`frame_id`/`disarm_button_disabled`/`atomic_selected_field_consistency`/`overflow`), `7/7` parsed QNX gates including section-scoped `[GATE5B_RAW]` raw suspension lines bound specifically to the anchored strict-grammar `1..10`-record post-gate `$ slog2info` output block, fail-closed git ancestry check on both `native_sources_commit` and `capture_build_commit`, plus `--self-test` `25/25` negative tamper rejections and `--qnx-artifacts` for licensed local builds:
 - Full verbatim QNX 8.0 gate output, `uname -a`, `pidin`, `/tmp/aegis_verify.log`, and `slog2info`: [docs/evidence/native-qnx-gates.txt](evidence/native-qnx-gates.txt)
 - Machine-generated structured QNX gate summary JSON (`--json-out`): [docs/evidence/native-qnx-gates-result.json](evidence/native-qnx-gates-result.json)
 - Machine-generated `qcc -V` + `build-qnx.sh` + `mkqnximage` build and pre-boot SHA-256 receipt: [docs/evidence/qnx-build-receipt.txt](evidence/qnx-build-receipt.txt)
@@ -27,30 +27,30 @@ All 3 screenshots, their atomic rendered DOM + exact-frame WebSocket telemetry p
 195cc5265d96dd0338c1898383ceafeabf8000648cb68c46ff70e8fe095ee72a  build/qnx/drv_pci_stage
 4fb5fd9fd1d94cfdd0b79cf287fef90979183aed15d6dc4d3bafa426147c49bf  build/qnx/safety_arbiter
 1ad0353b195814e7a6a81ab341b19e710049f8800e74fa88e0e39bd3e0b85518  build/qnx/ai_planner
-3b46f24d26ac63fa221975f3b5ca5bf59c93bb793e313c6afb61b432300abe53  build/qnx/telemetry_gw
+531cf5449844f01f6af9c1e745fe9db80d7c617a110ec026a6df5643a08dee96  build/qnx/telemetry_gw
 d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805  build/qnx/aegis.secpol.bin
-638da85e36c440cc981050252cef901c31a1d6e175c28c2ee3f346343e1a4480  qemu-vm/output/ifs.bin
+2984b4cbc0212feabdb97c6bf0153cbddfb6c29fe0ddcf7afefa8a78c47df208  qemu-vm/output/ifs.bin
 7c64601b880ec45742be917ea32f77707ac3ddd59e3dab59909919e30fe81bbc  qemu-vm/output/disk-qemu.vmdk (pre-boot)
-6c4f8062b2742232a8bd77fc921a417a0e390be510c75fe481577af20b149f0b  qemu-vm/output/disk-qemu (pre-boot)
-17c3abb6c5b7f6aa551c02289133a306aab2fd202e61d455753cc6d6a9ed0fcb  mockups/live_flagship_01_daylight.png
-7edc278e01b332b0840f15f44a5b87be7a757056896628a138a9c06cb9a79b4c  mockups/live_flagship_02_dark_fault.png
-35123687852a9652e15ea76957c6891106a5e0c51f891ec6be6d42a673d5eafd  mockups/live_flagship_03_rearm.png
-a5fba066bb3117f2a925669ab1250ae0bce14f6abed2569b5ff041703a3c41a2  docs/evidence/unified-telemetry-snapshots.json
-138474b05395c2054e020619e888a613a5adc88b761fdafba9d4bddf12f5b2ba  docs/evidence/browser-provenance.json
-fba29cbd92ce7dbd3262dcbe8921f04b6ed5e4d3e4b9ca0fe0e4a740f03cd2ab  docs/evidence/qnx-build-receipt.txt
-7607f2584b3fcdf47cc87088a33d475ee2113772a99f95acb26174728681b644  docs/evidence/native-qnx-gates.txt
-6f153afe6b8400a10924d3688c20d8928d6406e60f2ebc154c351193c4057e53  docs/evidence/native-qnx-gates-result.json
+406fc2ba8f76271c115badb71a4351b2374d498920b33da34024dcfe068865cc  qemu-vm/output/disk-qemu (pre-boot)
+63f41b8a7d093ea0c7277a5f3eacb1791c4f13b46db3d1781ac819cf51348934  mockups/live_flagship_01_daylight.png
+16399e66368e0752b3b0df7defcb4010af6a6d6454cbfacf351715815ec2bf55  mockups/live_flagship_02_dark_fault.png
+100d7ed3f65a1a6443d940713ca703c8727110e9ee5aadce7a291287c698d986  mockups/live_flagship_03_rearm.png
+3f08ec233a22d59efa0b63deb948601b014c67af7d4fff4bf9a6758b78d9c8d7  docs/evidence/unified-telemetry-snapshots.json
+3a79e14b20e9b20ea591502601844dee19115f96208f9554833d60141ed945ac  docs/evidence/browser-provenance.json
+986f6021ce9e5fd331292c02dadccdd75d37a70e1e2c6ace104796b6ba82dc29  docs/evidence/qnx-build-receipt.txt
+bc41f5db925849a89040c2e377163a6c9dc2b2763d4be70f815b2ab63c9b10d9  docs/evidence/native-qnx-gates.txt
+7958e84df8e89b3d1a398994bb65791c7741e494af62b326d1024c0a7c554a3c  docs/evidence/native-qnx-gates-result.json
 ```
 
 ---
 
 ## Gate 1: Fail-Closed Boot, Confinement & Privileged RT Authority
 
-Booted `QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64` with fail-closed `/dev/urandom` session `0x1C22394B12A4D` (`aegis_sup_t -> random_t`), strict `DISARMED` power-on default (`0 mW`), and fixed-priority QNX privileged RT scheduling (`72f > 68f > 63 > 10`):
+Booted `QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64` with fail-closed `/dev/urandom` session `0x12141C859DAE4` (`aegis_sup_t -> random_t`), strict `DISARMED` power-on default (`0 mW`), and fixed-priority QNX privileged RT scheduling (`72f > 68f > 63 > 10`):
 
 ```text
 QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
-[supervisor_d pid=262160] spawned drv_pci_stage as pid=270353 type=aegis_drv_t session=0x1C22394B12A4D
+[supervisor_d pid=262160] spawned drv_pci_stage as pid=270353 type=aegis_drv_t session=0x12141C859DAE4
 [drv_pci_stage pid=270353] SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
 [drv_pci_stage pid=270353] secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
 [drv_pci_stage pid=270353] Initialized double-buffered CRC32 /aegis_stage_shm checkpoint
@@ -58,10 +58,10 @@ QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
 [drv_pci_stage pid=270353] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
 [drv_pci_stage pid=270353] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
 [drv_pci_stage pid=270353] Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
-[supervisor_d pid=262160] spawned safety_arbiter as pid=270354 type=aegis_arb_t session=0x1C22394B12A4D
+[supervisor_d pid=262160] spawned safety_arbiter as pid=270354 type=aegis_arb_t session=0x12141C859DAE4
 [safety_arbiter pid=270354] [safety_arbiter] SYSTEM_BOOT (Held): Boot DISARMED (0 mW); drv pid=270353 BAR0 0x010000ED irq=259; explicit operator arm required
-[supervisor_d pid=262160] spawned ai_planner as pid=270355 type=aegis_ai_t session=0x1C22394B12A4D
-[supervisor_d pid=262160] spawned telemetry_gw as pid=270356 type=aegis_net_t session=0x1C22394B12A4D
+[supervisor_d pid=262160] spawned ai_planner as pid=270355 type=aegis_ai_t session=0x12141C859DAE4
+[supervisor_d pid=262160] spawned telemetry_gw as pid=270356 type=aegis_net_t session=0x12141C859DAE4
 
 $ pidin -F '%a %b %p %H %N' | grep -E 'supervisor_d|drv_pci_stage|safety_arbiter|ai_planner|telemetry_gw'
   262160   1  10r                      supervisor_d
@@ -85,8 +85,8 @@ $ pidin -F '%a %b %p %H %N' | grep -E 'supervisor_d|drv_pci_stage|safety_arbiter
 Executing `ai_planner` under its confined type `aegis_sup_t__aegis_ai_t` against hardware, operator, and privileged RT scheduling boundaries triggers deterministic `EPERM (errno=1, Operation not permitted)` rejections at kernel and resource-manager boundaries (`OP_OPEN_DENIED`, `OP_CMD_DENIED`), and sending an unprimed instant `rearm` increments `rearm_rejections_count` cleanly without inflating `secpol_denials_count`:
 
 ```text
-[safety_arbiter pid=270354] [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=819217 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
-[safety_arbiter pid=270354] [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=819217 (is_ai=1) -> EPERM
+[safety_arbiter pid=270354] [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=819215 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
+[safety_arbiter pid=270354] [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=819215 (is_ai=1) -> EPERM
 [safety_arbiter pid=270354] [safety_arbiter] REARM_REJECTED (Denied): Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin
 ```
 
@@ -94,45 +94,46 @@ Executing `ai_planner` under its confined type `aegis_sup_t__aegis_ai_t` against
 
 ## Gate 4 & Gate 4b: Frame-Bound MLP + QP CBF, Stale-Epoch Replay & Planner-Freeze Lease Hold
 
-After trusted server-side 1051 ms hold (`rearm_begin -> rearm`, `req=verify-qnx-1`), `safety_arbiter` validates `planner_mode < AEGIS_PLANNER_MODE_COUNT` (`AEGIS_REJECT_INVALID_MODE` + `invalid_mode_rejections` with zero bitwise mode aliasing), records `last_accepted_frame_mode`, `last_actuated_frame_mode`, and per-mode counters (`mode_cbf_projections[4]`, `mode_stale_rejections[4]`), asserts `boot_session` invariance and mandatory integer `invalid_mode_rejections == 0` on both the initial `boot_snap` (before normalization) and every subsequent normalization and Gate 4..5b packet, binds every `CBF_PROJECTION` and `FRAME_REJECTED` event to its processed `motion_frame_t.planner_mode`, rejects stale-epoch `mode=3` frames while confirming `last_actuated_seq=2420 < 2421`, enforces multi-capsule TV-CBF filtering across both carotid capsules and the `28.0 mm` rigid shaft (`breaches=0`), and in Gate 4b tracks `pre_seq=2425 -> final_seq=2426` (`mode=0, epoch=5, lease=187ms`) across an unannounced OS-level `kill -STOP 270355` against `ai_planner`, asserting `revoked_epoch == 5`, `authority_epoch == 6`, and `last_actuated_seq == final_seq` at native `250 ms LEASE_EXPIRED` hold (`+214ms`, `0 mW` confirmed, held across `SIGCONT` with `+25` resumed `mode=0` rejections) until explicit operator re-arm (`verify-qnx-1b`):
+After trusted server-side 1052 ms hold (`rearm_begin -> rearm`, `req=verify-qnx-1`), `safety_arbiter` validates `planner_mode < AEGIS_PLANNER_MODE_COUNT` (`AEGIS_REJECT_INVALID_MODE` + `invalid_mode_rejections` with zero bitwise mode aliasing), records `last_accepted_frame_mode`, `last_actuated_frame_mode`, and per-mode counters (`mode_cbf_projections[4]`, `mode_stale_rejections[4]`), asserts `boot_session` invariance and mandatory integer `invalid_mode_rejections == 0` on both the initial `boot_snap` (before normalization) and every subsequent normalization and Gate 4..5b packet, binds every `CBF_PROJECTION` and `FRAME_REJECTED` event to its processed `motion_frame_t.planner_mode`, rejects stale-epoch `mode=3` frames while confirming `last_actuated_seq=3888 < 3889`, enforces multi-capsule TV-CBF filtering across both carotid capsules and the `28.0 mm` rigid shaft (`breaches=0`), and in Gate 4b tracks `pre_seq=3892 -> final_seq=3892` (`mode=0, epoch=5, lease=195ms`) across an unannounced OS-level `kill -STOP 270355` against `ai_planner`, asserting `revoked_epoch == 5`, `authority_epoch == 6`, and `last_actuated_seq == final_seq` at native `250 ms LEASE_EXPIRED` hold (`+196ms`, `0 mW` confirmed, held across `SIGCONT` with `+23` resumed `mode=0` rejections) until explicit operator re-arm (`verify-qnx-1b`):
 
 ```text
-[safety_arbiter pid=270354] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 5 (prev 4 revoked, held 1051 ms) req=verify-qnx-1
-[safety_arbiter pid=270354] [safety_arbiter] CBF_PROJECTION (Projected): seq=2418 mode=1 branch=branch h=+0.17mm r_dot=+0.78; projected safe velocity (0 mW)
-[safety_arbiter pid=270354] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=2421 mode=3 epoch=4 cur_epoch=5 rejected: Stale Authority Epoch
-[safety_arbiter pid=270354] [safety_arbiter] CBF_PROJECTION (Projected): seq=2483 mode=0 branch=branch h=+0.11mm r_dot=+0.54; projected safe velocity (0 mW)
+[safety_arbiter pid=270354] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 5 (prev 4 revoked, held 1052 ms) req=verify-qnx-1
+[safety_arbiter pid=270354] [safety_arbiter] CBF_PROJECTION (Projected): seq=3885 mode=1 branch=branch h=+0.20mm r_dot=-0.77; projected safe velocity (0 mW)
+[safety_arbiter pid=270354] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=3889 mode=3 epoch=4 cur_epoch=5 rejected: Stale Authority Epoch
+[safety_arbiter pid=270354] [safety_arbiter] CBF_PROJECTION (Projected): seq=3892 mode=0 branch=branch h=+0.24mm r_dot=+0.29; projected safe velocity (0 mW)
 [safety_arbiter pid=270354] [drv_pci_stage] LEASE_EXPIRED (Inhibited): 250 ms lease expired; 0 mW confirmed latch; epoch 5 revoked
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=2418 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=2421 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=2420 < 2421, +1 post-ack mode_stale_rejections[3]) verified
-[PASS] Gate 4b: Frame receipt (pre_seq=2425 final_seq=2426 mode=0 epoch=5, lease=187ms) -> OS SIGSTOP (pid=270355, rc=0) -> LEASE_EXPIRED hold (+214ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +25 resumed mode=0 proposals rejected while held)
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=3885 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=3889 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=3888 < 3889, +1 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (pre_seq=3892 final_seq=3892 mode=0 epoch=5, lease=195ms) -> OS SIGSTOP (pid=270355, rc=0) -> LEASE_EXPIRED hold (+196ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +23 resumed mode=0 proposals rejected while held)
 ```
 
 ---
 
 ## Gate 5 & Gate 5b: `SIGSEGV` Fault Containment, Autonomous Watchdog (`SIGSTOP`) & CRC32 Recovery
 
-Injecting `kill -11 774146` into live `drv_pci_stage` triggers bounded `devctl_timeout` disconnect handling (`cmd latch off (output unconfirmed)` with `actuator_output_confirmed=false`), double-buffered CRC32 shared-memory recovery (`lost=0`), and confirmed `0 mW` inhibit upon replacement respawn (`pid=847874`) held until explicit 1045 ms operator rearm (`verify-qnx-2`). Then suspending `safety_arbiter pid=270354` via `kill -STOP` while laser power is active (`850 mW`) proves `drv_pci_stage`'s `100 ms` periodic watchdog timer detects expiration of the `200 ms` frame lease (`250 ms` protocol ceiling; nominal `<= 300 ms` design bound, not a measured OS scheduling guarantee), verified with section-scoped `[GATE5B_RAW]` raw evidence (exact `pidin -p 270354 -F '%a %b %J %N'` `STOPPED` line, before/during watchdog counts `0 -> 1`, timestamped PID-scoped `slog2info` `AUTONOMOUS_LEASE_INHIBIT` line preserved specifically in the strict `1..10`-record post-gate `$ slog2info` output block, `cont_rc=0`, and post-resume confirmed `0 mW` frame `seq=2585`):
+Injecting `kill -11 774146` into live `drv_pci_stage` triggers bounded `devctl_timeout` disconnect handling (`cmd latch off (output unconfirmed)` with `actuator_output_confirmed=false`), double-buffered CRC32 shared-memory recovery (`lost=0`), and confirmed `0 mW` inhibit upon replacement respawn (`pid=847874`) held until explicit 1046 ms operator rearm (`verify-qnx-2`). Then suspending `safety_arbiter pid=270354` via `kill -STOP` while laser power is active (`850 mW`) proves `drv_pci_stage`'s `100 ms` periodic watchdog timer detects expiration of the `200 ms` frame lease (`250 ms` protocol ceiling; nominal `<= 300 ms` design bound, not a measured OS scheduling guarantee), verified with section-scoped `[GATE5B_RAW]` raw evidence (exact `pidin -p 270354 -F '%a %b %J %N'` `STOPPED` line, before/during watchdog counts `0 -> 1`, timestamped PID-scoped `slog2info` `AUTONOMOUS_LEASE_INHIBIT` line preserved specifically in the strict `1..10`-record post-gate `$ slog2info` output block, `cont_rc=0`, and post-resume confirmed `0 mW` frame `seq=4053`) followed by live QNX `reset_demo` boot-session minimum preservation (`0.011 mm -> 0.011 mm`):
 
 ```text
 [safety_arbiter pid=270354] [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=774146 (devctl_timeout); cmd latch off (output unconfirmed); epoch 7 revoked
-[drv_pci_stage pid=847874] Recovered CRC32 /aegis_stage_shm slot=0 gen=1397 prev_pid=774146 new_pid=847874 steps=1157 lost=0
-[safety_arbiter pid=270354] [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=774146 -> 847874; CRC gen=1400 steps=1157 lost=0 (authority stays held)
-[safety_arbiter pid=270354] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 9 (prev 8 revoked, held 1045 ms) req=verify-qnx-2
+[drv_pci_stage pid=847874] Recovered CRC32 /aegis_stage_shm slot=0 gen=71 prev_pid=774146 new_pid=847874 steps=52 lost=0
+[safety_arbiter pid=270354] [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=774146 -> 847874; CRC gen=74 steps=52 lost=0 (authority stays held)
+[safety_arbiter pid=270354] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 9 (prev 8 revoked, held 1046 ms) req=verify-qnx-2
 [GATE5B_RAW] stop_cmd: kill -STOP 270354 -> STOP5B_RC=0
 [GATE5B_RAW] pidin_stopped: 270354   1 STOPPED        safety_arbiter
 [GATE5B_RAW] watchdog_counts: before=0 during=1
-[GATE5B_RAW] watchdog_event: Dec 01 09:27:42.412           aegis_drv_pci.847874             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
+[GATE5B_RAW] watchdog_event: Dec 01 10:04:52.030           aegis_drv_pci.847874             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
 [GATE5B_RAW] cont_cmd: kill -CONT 270354 -> CONT5B_RC=0
-[GATE5B_RAW] post_resume_confirmed: seq=2585 mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true
+[GATE5B_RAW] post_resume_confirmed: seq=4053 mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true
 [PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=847874) inhibited 850 mW -> 0 mW while safety_arbiter pid=270354 was SIGSTOPped (stop_rc=0, state=STOPPED, cont_rc=0)
+[PASS] reset_demo minimum preservation: boot_session=0x12141C859DAE4 min_cbf_h=0.011mm -> 0.011mm (min_clearance=2.011mm -> 2.011mm)
 ```
 
-All three flagship UI screenshots ([`mockups/live_flagship_01_daylight.png`](../mockups/live_flagship_01_daylight.png), [`mockups/live_flagship_02_dark_fault.png`](../mockups/live_flagship_02_dark_fault.png), [`mockups/live_flagship_03_rearm.png`](../mockups/live_flagship_03_rearm.png)) were captured atomically via the standalone Playwright Chromium runner ([`scripts/capture-evidence.mjs`](../scripts/capture-evidence.mjs)) using synchronous WebSocket frame locking alongside rendered DOM state (including `disarm_button_disabled === false` assertions on Shots 1 and 3 and `READY TO RE-ARM` after SIGSEGV driver respawn on Shot 2) and exact-frame [`docs/evidence/unified-telemetry-snapshots.json`](evidence/unified-telemetry-snapshots.json) over live WebSocket during the exact same `0x1C22394B12A4D` `qnx_8_0_qemu_target` boot session immediately prior to running `./scripts/verify-gates.sh --mode qnx --reuse-session --json-out`.
+All three flagship UI screenshots ([`mockups/live_flagship_01_daylight.png`](../mockups/live_flagship_01_daylight.png), [`mockups/live_flagship_02_dark_fault.png`](../mockups/live_flagship_02_dark_fault.png), [`mockups/live_flagship_03_rearm.png`](../mockups/live_flagship_03_rearm.png)) were captured atomically via the standalone Playwright Chromium runner ([`scripts/capture-evidence.mjs`](../scripts/capture-evidence.mjs)) using synchronous WebSocket frame locking alongside rendered DOM state (including `disarm_button_disabled === false` assertions on Shots 1 and 3 and `READY TO RE-ARM` after SIGSEGV driver respawn on Shot 2) and exact-frame [`docs/evidence/unified-telemetry-snapshots.json`](evidence/unified-telemetry-snapshots.json) over live WebSocket during the exact same `0x12141C859DAE4` `qnx_8_0_qemu_target` boot session immediately prior to running `./scripts/verify-gates.sh --mode qnx --reuse-session --json-out`.
 
 ## Verification Workflows: Pinned Submission Artifacts vs Clean-Room Local Reproduction
 
 ### Workflow A: Verify This Repository's Pinned Submission Artifacts
 On any Linux or macOS clone (even without QNX SDP 8.0 installed):
-1. Run the full host + frontend + Playwright disarm (`tests/operatorDisarm.spec.mjs`, 7/7 including delayed-ack pending-rearm disarm, 5-state authority uncertainty persistence across timeout/gateway `target_unavailable`/WS reconnect/uncorrelated `rearm_rejections_count`, full-console 5-phase coherence with Diagnostics open, stale held telemetry Disarm preservation, `<= 250 ms` dispatch bound, and SIGSEGV same-epoch respawn recovery) + `--check-dist` + evidence suite (`25/25` `--self-test`): `./scripts/verify-gates.sh --mode host`.
+1. Run the full host + frontend + Playwright disarm (`tests/operatorDisarm.spec.mjs`, 9/9 including delayed-ack pending-rearm disarm, 5-state authority uncertainty persistence across timeout/gateway `target_unavailable`/WS reconnect/uncorrelated `rearm_rejections_count`, full-console 5-phase coherence with Diagnostics open, stale held telemetry Disarm preservation, contradictory active packet fail-closed fallback, delayed historical stream rejection until live hold confirmation, `<= 250 ms` dispatch bound, and SIGSEGV same-epoch respawn recovery) + `--check-dist` + evidence suite (`25/25` `--self-test`): `./scripts/verify-gates.sh --mode host`.
 2. Optionally run standalone `console/web/dist` provenance verification directly against [`docs/evidence/browser-provenance.json`](evidence/browser-provenance.json): `./scripts/verify-evidence.sh --check-dist`.
 3. Only on the original submission build host (holding the exact `/root/aegis-cbf-build/qemu-vm` build directory and `merged.secpol`), run `./scripts/verify-evidence.sh --allow-no-git --qnx-artifacts --image-dir /root/aegis-cbf-build/qemu-vm --policy /root/aegis-cbf-build/merged.secpol` (plus `--strict-preboot-disk` pre-boot).
 
@@ -175,11 +176,12 @@ ANALYTICAL_REPULSION_200 breaches=0 min_h=+0.0794mm feasible_lt1mm=101/101 (100.
 AEGIS_CBF_MLP_200 continuous_8x_breaches=0 min_h=+0.1621mm feasible_lt1mm=101/101 (100.00%)
 AEGIS_CBF_ANALYTICAL_200 continuous_8x_breaches=0 min_h=+0.1621mm feasible_lt1mm=101/101 (100.00%)
 [PASS] host_bounds_rejection_selftest: epoch=1->2 state=HOLD_DRIVER_RECOVERY mode=MOTION_INHIBITED laser=0mW event=BOUNDS_REJECTED
+[PASS] host_poll_lifecycle_selftest: partial_tx=OK simultaneous_hangup_replace=OK live_replace=OK
 [PASS] host_daemon: schema=2 boot_epoch=0->1 mode=1 breaches=0
-[PASS] gateway.test.mjs: 6/6 tests passing (strict loopback Origin allowlist, optional operator token, strict numeric coordinate + command schema, per-socket TCP frame cleanup across reconnects, target_unavailable & target_write_failed reporting)
-[PASS] e2e_behavior.test.mjs: 1/1 end-to-end WebSocket stream, unknown cmd rejection, unprimed rearm denial, and crash recovery passing
-[PASS] truthContract.test.mjs: 9/9 tests passing (strict integer & receipt schema validation + |d-2.0-h|<=0.015, unrounded minor breach precision 1.999->-0.001, strict hex check, telemetry gap equality, 5-state authority contract & resolveAuthorityPresentation across console)
-[PASS] operatorDisarm.spec.mjs: 7/7 passing (5 monotonic timestamps + <=250 ms bounds, delayed-ack pending-rearm disarm, 5-state uncertainty across timeout/gateway_error/WS reconnect, uncorrelated rearm_rejections_count hold retention, SIGSEGV same-epoch respawn recovery, full-console 5-phase coherence with Diagnostics open, stale held telemetry Disarm preservation)
-[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 7/7 parsed QNX gates matched unified boot_session=0x1C22394B12A4D
+[PASS] gateway.test.mjs: 8/8 tests passing (strict loopback Origin allowlist, optional operator token, strict numeric coordinate + command schema, oversized TCP frame disconnect + burst coalescing, slow-consumer ws.bufferedAmount isolation without blocking Disarm dispatch, per-socket TCP frame cleanup across reconnects, target_unavailable & target_write_failed reporting)
+[PASS] e2e_behavior.test.mjs: 1/1 end-to-end WebSocket stream, unknown cmd rejection, unprimed rearm denial, crash recovery, and reset_demo minimum preservation passing
+[PASS] truthContract.test.mjs: 10/10 tests passing (Number.isSafeInteger + contradictory active authority rejection + receipt schema validation + |d-2.0-h|<=0.015, unrounded minor breach precision 1.999->-0.001, strict hex check, anchored source-time freshness contract, 5-state authority contract & resolveAuthorityPresentation across console)
+[PASS] operatorDisarm.spec.mjs: 9/9 passing (5 monotonic timestamps + <=250 ms bounds, delayed-ack pending-rearm disarm, 5-state uncertainty across timeout/gateway_error/WS reconnect, uncorrelated rearm_rejections_count hold retention, SIGSEGV same-epoch respawn recovery, full-console 5-phase coherence with Diagnostics open, stale held telemetry Disarm preservation, contradictory active packet fail-closed fallback, delayed historical stream rejection until live hold confirmation)
+[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 7/7 parsed QNX gates matched unified boot_session=0x12141C859DAE4
 [PASS] verify-evidence --self-test: 25/25 negative tamper tests rejected fail-closed
 ```
