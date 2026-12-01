@@ -8,6 +8,8 @@ export const FRESHNESS_FRESH_MS = 250;
 export const FRESHNESS_DELAYED_MS = 1000;
 export const SOURCE_CLOCK_UNCERTAINTY_MS = 60;
 export const SOURCE_CLOCK_MAX_DRIFT_PPM = 1000;
+export const SYNC_CHALLENGE_RETRY_MS = 350;
+export const SYNC_REFRESH_INTERVAL_MS = 15000;
 export const REARM_TIMEOUT_MS = 3000;
 export const EXPECTED_BAR0_ID = "0x010000ED";
 export const EXPECTED_BAR0_LIVENESS = "0x5AA50FF0";
@@ -28,63 +30,115 @@ export interface RegisterVerification {
   ok: boolean;
 }
 
+export interface PendingSyncChallenge {
+  nonce: string;
+  sentAtRxMs: number;
+}
+
+export interface VerifiedSyncChallenge {
+  nonce: string;
+  sentAtRxMs: number;
+  ackRxMs: number;
+  targetElapsedMs: number;
+  rttMs: number;
+}
+
 export interface SourceFreshnessState {
   bootSession: string;
-  anchorOffsetMs: number;
+  anchorOffsetMs: number | null;
   anchorRxMs: number;
   lastRxMs: number;
   lastElapsedMs: number;
   sampleCount: number;
   sourceLagMs: number;
   sourceSynced: boolean;
+  challengeVerified: boolean;
+  challengeStartRxMs: number | null;
+  verifiedChallenge: VerifiedSyncChallenge | null;
+}
+
+export function resetConnectionFreshness(
+  prev: SourceFreshnessState | null,
+  startRxMs: number
+): SourceFreshnessState | null {
+  if (!prev) return null;
+  return {
+    ...prev,
+    sourceSynced: false,
+    challengeVerified: false,
+    challengeStartRxMs: startRxMs,
+    verifiedChallenge: null,
+  };
 }
 
 export function updateSourceFreshness(
   prev: SourceFreshnessState | null,
   bootSession: string,
   elapsedMs: number,
-  rxMs: number
+  rxMs: number,
+  syncAck?: { nonce: string; elapsed_ms: number } | null,
+  pendingChallenge?: PendingSyncChallenge | null
 ): SourceFreshnessState {
+  const isSameBoot = Boolean(prev && prev.bootSession === bootSession);
   const offsetMs = rxMs - elapsedMs;
-  if (!prev || prev.bootSession !== bootSession) {
-    return {
-      bootSession,
-      anchorOffsetMs: offsetMs,
-      anchorRxMs: rxMs,
-      lastRxMs: rxMs,
-      lastElapsedMs: elapsedMs,
-      sampleCount: 1,
-      sourceLagMs: 0,
-      sourceSynced: false,
-    };
+
+  let anchorOffsetMs = isSameBoot && prev ? prev.anchorOffsetMs : null;
+  let anchorRxMs = isSameBoot && prev ? prev.anchorRxMs : rxMs;
+  let challengeVerified = isSameBoot && prev ? prev.challengeVerified : false;
+  let challengeStartRxMs = isSameBoot && prev
+    ? prev.challengeStartRxMs
+    : (pendingChallenge?.sentAtRxMs ?? rxMs);
+  let verifiedChallenge = isSameBoot && prev ? prev.verifiedChallenge : null;
+
+  if (
+    pendingChallenge &&
+    syncAck &&
+    syncAck.nonce === pendingChallenge.nonce &&
+    (!verifiedChallenge || verifiedChallenge.nonce !== pendingChallenge.nonce)
+  ) {
+    const rttMs = rxMs - pendingChallenge.sentAtRxMs;
+    const ackAgeOnTargetMs = elapsedMs - syncAck.elapsed_ms;
+    if (
+      Number.isFinite(rttMs) &&
+      rttMs >= 0 &&
+      rttMs <= FRESHNESS_FRESH_MS &&
+      Number.isFinite(ackAgeOnTargetMs) &&
+      ackAgeOnTargetMs >= 0 &&
+      ackAgeOnTargetMs <= FRESHNESS_FRESH_MS
+    ) {
+      challengeVerified = true;
+      challengeStartRxMs = null;
+      verifiedChallenge = {
+        nonce: pendingChallenge.nonce,
+        sentAtRxMs: pendingChallenge.sentAtRxMs,
+        ackRxMs: rxMs,
+        targetElapsedMs: syncAck.elapsed_ms,
+        rttMs: Math.round(rttMs),
+      };
+    }
   }
 
-  let anchorOffsetMs = prev.anchorOffsetMs;
-  let anchorRxMs = prev.anchorRxMs;
   let rawLagMs = 0;
-  if (offsetMs <= prev.anchorOffsetMs) {
-    anchorOffsetMs = offsetMs;
-    anchorRxMs = rxMs;
-    rawLagMs = 0;
-  } else {
-    rawLagMs = offsetMs - prev.anchorOffsetMs;
+  if (challengeVerified) {
+    if (anchorOffsetMs === null || offsetMs <= anchorOffsetMs) {
+      anchorOffsetMs = offsetMs;
+      anchorRxMs = rxMs;
+      rawLagMs = 0;
+    } else {
+      rawLagMs = offsetMs - anchorOffsetMs;
+    }
+  } else if (anchorOffsetMs !== null) {
+    rawLagMs = Math.max(0, offsetMs - anchorOffsetMs);
   }
 
   const anchorAgeMs = Math.max(0, rxMs - anchorRxMs);
   const driftBudgetMs = (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
-  const sourceLagMs = Math.max(
-    0,
-    Math.round(rawLagMs - (SOURCE_CLOCK_UNCERTAINTY_MS + driftBudgetMs))
-  );
+  const sourceLagMs =
+    anchorOffsetMs === null
+      ? 0
+      : Math.max(0, Math.round(rawLagMs - (SOURCE_CLOCK_UNCERTAINTY_MS + driftBudgetMs)));
 
-  const dtRx = rxMs - prev.lastRxMs;
-  const dtElapsed = elapsedMs - prev.lastElapsedMs;
-  const pacingConfirmed =
-    dtRx >= 15 &&
-    dtElapsed > 0 &&
-    Math.abs(dtElapsed - dtRx) <= SOURCE_CLOCK_UNCERTAINTY_MS;
-  const sourceSynced =
-    prev.sourceSynced || (pacingConfirmed && sourceLagMs <= FRESHNESS_FRESH_MS);
+  const sourceSynced = challengeVerified && sourceLagMs <= FRESHNESS_FRESH_MS;
 
   return {
     bootSession,
@@ -92,9 +146,12 @@ export function updateSourceFreshness(
     anchorRxMs,
     lastRxMs: rxMs,
     lastElapsedMs: elapsedMs,
-    sampleCount: prev.sampleCount + 1,
+    sampleCount: isSameBoot && prev ? prev.sampleCount + 1 : 1,
     sourceLagMs,
     sourceSynced,
+    challengeVerified,
+    challengeStartRxMs,
+    verifiedChallenge,
   };
 }
 
@@ -104,20 +161,40 @@ export function computeEffectiveSampleAgeMs(
 ): number {
   if (!state) return 9999;
   const receiveAgeMs = Math.max(0, nowMs - state.lastRxMs);
-  if (!state.sourceSynced) {
-    return Math.round(Math.max(receiveAgeMs, FRESHNESS_FRESH_MS + 1));
+
+  let projectedAnchorAgeMs = 0;
+  if (state.anchorOffsetMs !== null) {
+    const anchorAgeMs = Math.max(0, nowMs - state.anchorRxMs);
+    const driftBudgetMs = (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
+    const rawProjectedLagMs = Math.max(
+      0,
+      (nowMs - state.anchorOffsetMs) - state.lastElapsedMs
+    );
+    projectedAnchorAgeMs = Math.max(
+      0,
+      rawProjectedLagMs - (SOURCE_CLOCK_UNCERTAINTY_MS + driftBudgetMs)
+    );
   }
-  const anchorAgeMs = Math.max(0, nowMs - state.anchorRxMs);
-  const driftBudgetMs = (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
-  const rawProjectedLagMs = Math.max(
+
+  if (!state.challengeVerified || !state.verifiedChallenge) {
+    const waitMs =
+      state.challengeStartRxMs !== null ? Math.max(0, nowMs - state.challengeStartRxMs) : 0;
+    return Math.round(
+      Math.max(receiveAgeMs, state.sourceLagMs, projectedAnchorAgeMs, FRESHNESS_FRESH_MS + 1, waitMs)
+    );
+  }
+
+  const challengeElapsedWallMs = Math.max(0, nowMs - state.verifiedChallenge.sentAtRxMs);
+  const challengeDriftMs = (challengeElapsedWallMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
+  const targetAdvanceMs = Math.max(0, state.lastElapsedMs - state.verifiedChallenge.targetElapsedMs);
+  const challengeUpperAgeMs = Math.max(
     0,
-    (nowMs - state.anchorOffsetMs) - state.lastElapsedMs
+    challengeElapsedWallMs - targetAdvanceMs - challengeDriftMs
   );
-  const projectedSourceAgeMs = Math.max(
-    0,
-    rawProjectedLagMs - (SOURCE_CLOCK_UNCERTAINTY_MS + driftBudgetMs)
+
+  return Math.round(
+    Math.max(receiveAgeMs, state.sourceLagMs, projectedAnchorAgeMs, challengeUpperAgeMs)
   );
-  return Math.round(Math.max(receiveAgeMs, state.sourceLagMs, projectedSourceAgeMs));
 }
 
 export function classifyFreshness(
@@ -607,6 +684,24 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
   if ((r.new_epoch as number) === 0 && ((r.prev_epoch as number) !== 0 || r.request_id.length > 0)) {
     return false;
   }
+  if (obj.sync !== undefined) {
+    if (!obj.sync || typeof obj.sync !== "object" || Array.isArray(obj.sync)) {
+      return false;
+    }
+    const sy = obj.sync as Record<string, unknown>;
+    if (
+      typeof sy.nonce !== "string" ||
+      sy.nonce.length > 32 ||
+      (sy.nonce.length > 0 && !/^[A-Za-z0-9_-]{1,32}$/.test(sy.nonce)) ||
+      !isNonNegInt(sy.elapsed_ms) ||
+      (sy.elapsed_ms as number) > (obj.elapsed_ms as number)
+    ) {
+      return false;
+    }
+    if (sy.nonce.length === 0 && (sy.elapsed_ms as number) !== 0) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -707,7 +802,11 @@ export function resolveAuthorityPresentation(params: {
     snapshot &&
     !isConfirmedActiveAuthority(snapshot)
       ? "AUTHORITY_UNCONFIRMED"
-      : params.authorityPhase;
+      : params.authorityPhase === "HELD_CONFIRMED" &&
+          snapshot &&
+          !isConfirmedHeldAuthority(snapshot)
+        ? "AUTHORITY_UNCONFIRMED"
+        : params.authorityPhase;
   const isUnresolved =
     authorityPhase === "REARM_PENDING" ||
     authorityPhase === "DISARM_PENDING" ||

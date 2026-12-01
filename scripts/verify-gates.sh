@@ -741,6 +741,29 @@ print(
     f"(min_clearance={pre_reset_min_clr:.3f}mm -> {post_reset_min_clr:.3f}mm)"
 )
 
+sync_nonce = "verify-qnx-sync-v27"
+sync_pre_seq = int(reset_snap["event_seq"])
+sync_pre_epoch = int(reset_snap["authority_epoch"])
+sync_t0 = time.monotonic()
+sock.sendall(f'{{"cmd":"sync_clock","nonce":"{sync_nonce}"}}\n'.encode("utf-8"))
+sync_snap = None
+for _ in range(45):
+    snap = read_qnx_snap()
+    sy = snap.get("sync") or {}
+    if sy.get("nonce") == sync_nonce:
+        sync_snap = snap
+        break
+sync_rtt_ms = (time.monotonic() - sync_t0) * 1000.0
+check(sync_snap is not None, "Live QNX sync_clock challenge did not echo nonce")
+sync_elapsed = int(sync_snap["sync"]["elapsed_ms"])
+check(0 <= sync_elapsed <= int(sync_snap["elapsed_ms"]), f"Invalid QNX sync.elapsed_ms={sync_elapsed} vs elapsed_ms={sync_snap['elapsed_ms']}")
+check(int(sync_snap["event_seq"]) == sync_pre_seq, f"QNX sync_clock pushed event unexpectedly: {sync_pre_seq} -> {sync_snap['event_seq']}")
+check(int(sync_snap["authority_epoch"]) == sync_pre_epoch, f"QNX sync_clock mutated authority_epoch: {sync_pre_epoch} -> {sync_snap['authority_epoch']}")
+print(
+    f"[PASS] Gate 7b: Live QNX sync_clock round-trip verified "
+    f"(nonce={sync_nonce}, sync_elapsed_ms={sync_elapsed}, rtt_ms={sync_rtt_ms:.1f})"
+)
+
 if json_out:
     out_dir = os.path.dirname(os.path.abspath(json_out))
     if out_dir:

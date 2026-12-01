@@ -319,6 +319,8 @@ typedef struct {
     uint64_t receipt_prev_epoch;
     uint64_t receipt_new_epoch;
     int64_t  receipt_elapsed_ms;
+    char     sync_nonce[40];
+    int64_t  sync_elapsed_ms;
     uint32_t last_accepted_frame_mode;
     uint32_t last_actuated_frame_mode;
     uint64_t last_actuated_frame_epoch;

@@ -13,10 +13,14 @@ import {
   isConfirmedActiveAuthority,
   isConfirmedHeldAuthority,
   isValidTelemetryPacket,
+  type PendingSyncChallenge,
   REARM_TIMEOUT_MS,
+  resetConnectionFreshness,
   shouldAcceptBootSession,
   SOURCE_CLOCK_UNCERTAINTY_MS,
   type SourceFreshnessState,
+  SYNC_CHALLENGE_RETRY_MS,
+  SYNC_REFRESH_INTERVAL_MS,
   updateSourceFreshness,
 } from "../lib/truthContract";
 
@@ -51,8 +55,32 @@ export function useAegisTelemetry() {
   } | null>(null);
   const lastSnapshotRef = useRef<AegisTelemetrySnapshot | null>(null);
   const sourceFreshnessRef = useRef<SourceFreshnessState | null>(null);
+  const bootFreshnessMapRef = useRef<Map<string, SourceFreshnessState>>(new Map());
+  const pendingChallengeRef = useRef<PendingSyncChallenge | null>(null);
+  const syncSeqRef = useRef<number>(0);
   const initialSyncPendingRef = useRef<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
+
+  const issueSyncChallenge = useCallback((ws: WebSocket | null, nowMs: number) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    syncSeqRef.current += 1;
+    let randHex = "";
+    const cryptoObj = typeof window !== "undefined" ? window.crypto : undefined;
+    if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+      const buf = new Uint32Array(2);
+      cryptoObj.getRandomValues(buf);
+      randHex = `${buf[0].toString(36)}${buf[1].toString(36)}`;
+    } else {
+      randHex = Math.random().toString(36).slice(2, 10) || "0";
+    }
+    const nonce = `sc-${syncSeqRef.current}-${randHex}`.slice(0, 32);
+    pendingChallengeRef.current = { nonce, sentAtRxMs: nowMs };
+    try {
+      ws.send(JSON.stringify({ cmd: "sync_clock", nonce }));
+    } catch {
+      pendingChallengeRef.current = null;
+    }
+  }, []);
 
   const setAuthorityPhaseSync = useCallback((next: OperatorAuthorityPhase) => {
     authorityPhaseRef.current = next;
@@ -80,8 +108,16 @@ export function useAegisTelemetry() {
 
       ws.onopen = () => {
         if (alive) {
+          const openMs = performance.now();
           wsConnectedRef.current = true;
           setWsConnected(true);
+          if (sourceFreshnessRef.current) {
+            sourceFreshnessRef.current = {
+              ...sourceFreshnessRef.current,
+              challengeStartRxMs: openMs,
+            };
+          }
+          issueSyncChallenge(ws, openMs);
         }
       };
 
@@ -96,6 +132,10 @@ export function useAegisTelemetry() {
           ) {
             const errObj = parsed as { gateway_error: string; cmd?: unknown };
             const errCmd = typeof errObj.cmd === "string" ? errObj.cmd : null;
+            if (errCmd === "sync_clock") {
+              pendingChallengeRef.current = null;
+              return;
+            }
             if (rearmTimerRef.current !== null) {
               window.clearTimeout(rearmTimerRef.current);
               rearmTimerRef.current = null;
@@ -131,8 +171,7 @@ export function useAegisTelemetry() {
               parsed &&
               typeof parsed === "object" &&
               (parsed as { schema?: unknown }).schema === 2 &&
-              (authorityPhaseRef.current === "ACTIVE_CONFIRMED" ||
-                authorityPhaseRef.current === "REARM_PENDING")
+              authorityPhaseRef.current !== "DISARM_PENDING"
             ) {
               if (rearmTimerRef.current !== null) {
                 window.clearTimeout(rearmTimerRef.current);
@@ -189,16 +228,37 @@ export function useAegisTelemetry() {
           const isNewBoot = Boolean(prevBoot && prevBoot !== data.boot_session);
           if (isNewBoot) {
             retiredBootSessionsRef.current.add(prevBoot);
+            bootFreshnessMapRef.current.delete(prevBoot);
+            sourceFreshnessRef.current = null;
+            pendingChallengeRef.current = null;
             setTrail([]);
             setHistory([]);
+            issueSyncChallenge(ws, nowMs);
           }
-          sourceFreshnessRef.current = updateSourceFreshness(
-            isNewBoot ? null : sourceFreshnessRef.current,
+          const prevFreshness =
+            sourceFreshnessRef.current?.bootSession === data.boot_session
+              ? sourceFreshnessRef.current
+              : (bootFreshnessMapRef.current.get(data.boot_session) ?? null);
+          if (!prevFreshness?.challengeVerified && !pendingChallengeRef.current) {
+            issueSyncChallenge(ws, nowMs);
+          }
+          const nextFreshness = updateSourceFreshness(
+            isNewBoot ? null : prevFreshness,
             data.boot_session,
             data.elapsed_ms,
-            nowMs
+            nowMs,
+            data.sync ?? null,
+            pendingChallengeRef.current
           );
-          const effectiveAgeMs = computeEffectiveSampleAgeMs(sourceFreshnessRef.current, nowMs);
+          if (
+            pendingChallengeRef.current &&
+            nextFreshness.verifiedChallenge?.nonce === pendingChallengeRef.current.nonce
+          ) {
+            pendingChallengeRef.current = null;
+          }
+          sourceFreshnessRef.current = nextFreshness;
+          bootFreshnessMapRef.current.set(data.boot_session, nextFreshness);
+          const effectiveAgeMs = computeEffectiveSampleAgeMs(nextFreshness, nowMs);
           setSampleAgeMs(effectiveAgeMs);
           const packetFreshness = classifyFreshness(true, true, effectiveAgeMs);
           lastBootRef.current = data.boot_session;
@@ -256,16 +316,16 @@ export function useAegisTelemetry() {
               rearmBaselineRef.current = null;
               setPendingRearmId(null);
               initialSyncPendingRef.current =
-                !sourceFreshnessRef.current.sourceSynced && isActiveConfirmed;
+                !nextFreshness.challengeVerified && isActiveConfirmed;
               disarmBaselineRef.current = {
                 bootSession: data.boot_session,
                 minEpoch: data.authority_epoch,
                 allowSameEpochHeldConfirm: true,
               };
               setRearmNotice(
-                sourceFreshnessRef.current.sourceSynced
+                nextFreshness.challengeVerified
                   ? "Target rebooted with delayed telemetry; authority unconfirmed"
-                  : "Establishing source-time pacing after reboot; authority unconfirmed"
+                  : "Awaiting target clock challenge after reboot; authority unconfirmed"
               );
               setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
             } else if (authorityPhaseRef.current === "ACTIVE_CONFIRMED") {
@@ -277,24 +337,28 @@ export function useAegisTelemetry() {
               };
               setRearmNotice("Telemetry source lag exceeded 250 ms; authority state unconfirmed.");
               setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
-            } else if (authorityPhaseRef.current === "HELD_CONFIRMED" && !isHeldConfirmed) {
+            } else if (
+              authorityPhaseRef.current === "HELD_CONFIRMED" &&
+              (!isHeldConfirmed || !nextFreshness.challengeVerified)
+            ) {
               initialSyncPendingRef.current =
-                !sourceFreshnessRef.current.sourceSynced && isActiveConfirmed;
+                !nextFreshness.challengeVerified && isActiveConfirmed;
               disarmBaselineRef.current = {
                 bootSession: data.boot_session,
                 minEpoch: data.authority_epoch,
                 allowSameEpochHeldConfirm: true,
               };
               setRearmNotice(
-                sourceFreshnessRef.current.sourceSynced
+                nextFreshness.challengeVerified
                   ? "Delayed telemetry stream detected; authority state unconfirmed."
-                  : "Establishing source-time pacing; authority state unconfirmed."
+                  : "Awaiting target clock challenge; authority state unconfirmed."
               );
               setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
             } else if (
               authorityPhaseRef.current === "AUTHORITY_UNCONFIRMED" &&
               isActiveConfirmed &&
-              !sourceFreshnessRef.current.sourceSynced
+              !nextFreshness.challengeVerified &&
+              (disarmBaselineRef.current?.allowSameEpochHeldConfirm ?? true)
             ) {
               initialSyncPendingRef.current = true;
             }
@@ -437,8 +501,14 @@ export function useAegisTelemetry() {
 
       ws.onclose = () => {
         if (!alive) return;
+        const closedMs = performance.now();
         wsConnectedRef.current = false;
-        sourceFreshnessRef.current = null;
+        const preserved = resetConnectionFreshness(sourceFreshnessRef.current, closedMs);
+        sourceFreshnessRef.current = preserved;
+        if (preserved) {
+          bootFreshnessMapRef.current.set(preserved.bootSession, preserved);
+        }
+        pendingChallengeRef.current = null;
         initialSyncPendingRef.current = false;
         setWsConnected(false);
         const phase = authorityPhaseRef.current;
@@ -480,12 +550,30 @@ export function useAegisTelemetry() {
     connect();
 
     const ageTimer = window.setInterval(() => {
+      const nowMs = performance.now();
+      const ws = wsRef.current;
+      if (wsConnectedRef.current && ws && ws.readyState === WebSocket.OPEN) {
+        const sf = sourceFreshnessRef.current;
+        const pending = pendingChallengeRef.current;
+        if (!sf?.challengeVerified) {
+          if (!pending || nowMs - pending.sentAtRxMs >= SYNC_CHALLENGE_RETRY_MS) {
+            issueSyncChallenge(ws, nowMs);
+          }
+        } else if (
+          sf.verifiedChallenge &&
+          nowMs - sf.verifiedChallenge.sentAtRxMs >= SYNC_REFRESH_INTERVAL_MS &&
+          (!pending || nowMs - pending.sentAtRxMs >= SYNC_CHALLENGE_RETRY_MS)
+        ) {
+          issueSyncChallenge(ws, nowMs);
+        }
+      }
+
       if (lastPacketAtRef.current === 0 || !sourceFreshnessRef.current) {
         setSampleAgeMs(9999);
       } else {
         const effectiveAgeMs = computeEffectiveSampleAgeMs(
           sourceFreshnessRef.current,
-          performance.now()
+          nowMs
         );
         setSampleAgeMs(effectiveAgeMs);
         if (
@@ -513,7 +601,7 @@ export function useAegisTelemetry() {
       if (rearmTimerRef.current !== null) window.clearTimeout(rearmTimerRef.current);
       wsRef.current?.close();
     };
-  }, []);
+  }, [clearPendingRearm, issueSyncChallenge, setAuthorityPhaseSync]);
 
   const sendCommand = useCallback(
     (payload: Record<string, unknown>) => {
@@ -587,7 +675,9 @@ export function useAegisTelemetry() {
       schema_version: 2,
       truth_contract: "aegis-cbf-v2",
       source_reported_qnx: sourceInfo.isLiveQnx,
-      freshness_basis: "anchored_source_monotonic_clock",
+      freshness_basis: "bounded_rtt_challenge_and_anchored_source_clock",
+      challenge_verified: sourceFreshnessRef.current?.challengeVerified ?? false,
+      challenge_rtt_ms: sourceFreshnessRef.current?.verifiedChallenge?.rttMs ?? null,
       source_synced: sourceFreshnessRef.current?.sourceSynced ?? false,
       source_lag_ms: sourceFreshnessRef.current?.sourceLagMs ?? null,
       clock_uncertainty_ms: SOURCE_CLOCK_UNCERTAINTY_MS,

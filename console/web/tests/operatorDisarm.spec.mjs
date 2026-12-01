@@ -123,6 +123,10 @@ function makePacket(st) {
     mode_cbf_projections: [0, 0, 0, 0],
     mode_stale_rejections: [0, 0, 0, 0],
     invalid_mode_rejections: 0,
+    sync: {
+      nonce: st.syncNonce || "",
+      elapsed_ms: st.syncNonce ? (st.syncElapsedMs ?? st.elapsedMs) : 0,
+    },
     receipt: {
       request_id: st.reqId,
       prev_epoch: st.prevEpoch,
@@ -131,6 +135,18 @@ function makePacket(st) {
     },
     events: [],
   };
+}
+
+function handleSyncClock(st, parsed, pushFn) {
+  if (!parsed || parsed.cmd !== "sync_clock" || typeof parsed.nonce !== "string") {
+    return false;
+  }
+  if (!st.blockSyncClock) {
+    st.syncNonce = parsed.nonce;
+    st.syncElapsedMs = st.elapsedMs;
+    if (pushFn) pushFn();
+  }
+  return true;
 }
 
 test("Disarm stays enabled immediately on re-arm while suppressing originating release bounce", async () => {
@@ -176,6 +192,9 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
           return;
         }
         receivedCmds.push(parsed);
+        if (handleSyncClock(state, parsed, push)) {
+          return;
+        }
         if (parsed.cmd === "rearm") {
           syntheticServerGrantMs = performance.now();
           state.prevEpoch = state.epoch;
@@ -346,6 +365,9 @@ test("Disarm stays available and dispatches immediately during delayed re-arm ac
           return;
         }
         receivedCmds.push(parsed);
+        if (handleSyncClock(state, parsed, push)) {
+          return;
+        }
         if (parsed.cmd === "rearm") {
           rearmReceivedAtMs = performance.now();
           // Intentionally delay active-state acknowledgement by 750 ms while still streaming MOTION_INHIBITED frames
@@ -486,6 +508,9 @@ test("Unresolved authority phases persist across re-arm timeout, withheld disarm
         try {
           parsed = JSON.parse(String(msg));
         } catch {
+          return;
+        }
+        if (handleSyncClock(state, parsed, push)) {
           return;
         }
         if (parsed.cmd === "rearm") {
@@ -672,6 +697,9 @@ test("Uncorrelated rearm_rejections_count increment retains disarm in AUTHORITY_
         } catch {
           return;
         }
+        if (handleSyncClock(state, parsed, pushFn)) {
+          return;
+        }
         if (parsed.cmd === "rearm") {
           // Do not correlate this request_id; next step simulates an unrelated cumulative rejection bump
           return;
@@ -806,6 +834,12 @@ test("Driver SIGSEGV unconfirmed hold resolves to HELD_CONFIRMED on same-epoch r
       pushFn();
       timer = setInterval(pushFn, 40);
 
+      ws.onMessage((raw) => {
+        try {
+          handleSyncClock(state, JSON.parse(String(raw)), pushFn);
+        } catch {}
+      });
+
       ws.onClose(() => {
         if (timer) {
           clearInterval(timer);
@@ -936,6 +970,9 @@ test("Viewport, Diagnostics drawer, header badge, and AuthorityCard stay coheren
         try {
           parsed = JSON.parse(raw);
         } catch {
+          return;
+        }
+        if (handleSyncClock(state, parsed, pushFn)) {
           return;
         }
         if (parsed.cmd === "set_target") {
@@ -1141,6 +1178,9 @@ test("Stale held telemetry preserves best-effort Disarm over connected WebSocket
         } catch {
           return;
         }
+        if (handleSyncClock(state, parsed, pushFn)) {
+          return;
+        }
         if (parsed.cmd === "disarm") {
           disarmCount += 1;
           setTimeout(() => {
@@ -1167,7 +1207,11 @@ test("Stale held telemetry preserves best-effort Disarm over connected WebSocket
     const card = page.locator('[data-testid="authority-card"]');
     const rearmBtn = page.locator('[data-testid="rearm-button"]');
     const disarmBtn = page.locator('[data-testid="disarm-button"]');
-    await rearmBtn.waitFor({ state: "visible", timeout: 10000 });
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const b = document.querySelector('[data-testid="rearm-button"]');
+      return c?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" && Boolean(b && !b.hasAttribute("disabled"));
+    }, undefined, { timeout: 10000 });
     assert.equal(await card.getAttribute("data-authority-phase"), "HELD_CONFIRMED");
 
     // Halt telemetry without closing WS until sample age makes feed stale/unavailable
@@ -1233,7 +1277,9 @@ test("Contradictory active authority telemetry falls back fail-closed to AUTHORI
       timer = setInterval(push, 40);
       ws.onMessage((raw) => {
         try {
-          if (JSON.parse(raw).cmd === "set_target") setTargetSent += 1;
+          const parsed = JSON.parse(raw);
+          if (handleSyncClock(state, parsed, push)) return;
+          if (parsed.cmd === "set_target") setTargetSent += 1;
         } catch {}
       });
       ws.onClose(() => {
@@ -1345,7 +1391,9 @@ test("Delayed historical active telemetry triggers AUTHORITY_UNCONFIRMED until l
       timer = setInterval(push, 50);
       ws.onMessage((raw) => {
         try {
-          if (JSON.parse(raw).cmd === "set_target") setTargetSent += 1;
+          const parsed = JSON.parse(raw);
+          if (!delayedMode && handleSyncClock(state, parsed, push)) return;
+          if (parsed.cmd === "set_target") setTargetSent += 1;
         } catch {}
       });
       ws.onClose(() => {
@@ -1382,6 +1430,258 @@ test("Delayed historical active telemetry triggers AUTHORITY_UNCONFIRMED until l
     // Switch back to real-time Epoch 2 HELD_CONFIRMED delivery -> resolves cleanly to E2 HELD · E1 REVOKED
     delayedMode = false;
     state.lagOffsetMs = 0;
+    state.prevEpoch = 1;
+    state.revokedEpoch = 1;
+    state.epoch = 2;
+    state.inhibited = true;
+    state.motionMode = "MOTION_INHIBITED";
+    state.rearmEligible = true;
+    state.appliedLaserMw = 0;
+    state.eventSeq += 1;
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent?.trim();
+      return (
+        card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
+        badge === "E2 HELD · E1 REVOKED"
+      );
+    }, undefined, { timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Contradictory held schema-2 telemetry rejects re-arm into AUTHORITY_UNCONFIRMED until fresh epoch hold (P1-V26-01)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: true,
+    motionMode: "MOTION_INHIBITED",
+    epoch: 0,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 1,
+    elapsedMs: 1200,
+    ticks: 20,
+    seq: 200,
+    heldSeq: 200,
+    reqId: "",
+    driverOnline: true,
+    actuatorConfirmed: true,
+    rearmEligible: true,
+    appliedLaserMw: 0,
+  };
+  let timer = null;
+  let pushRawFn = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      pushRawFn = (pkt) => {
+        try {
+          ws.send(JSON.stringify(pkt));
+        } catch {}
+      };
+      const push = () => pushRawFn(makePacket(state));
+      push();
+      timer = setInterval(push, 40);
+      ws.onMessage((raw) => {
+        try {
+          handleSyncClock(state, JSON.parse(String(raw)), push);
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    const rearmBtn = page.locator('[data-testid="rearm-button"]');
+    const disarmBtn = page.locator('[data-testid="disarm-button"]');
+    const card = page.locator('[data-testid="authority-card"]');
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const b = document.querySelector('[data-testid="rearm-button"]');
+      return c?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" && Boolean(b && !b.hasAttribute("disabled"));
+    }, undefined, { timeout: 10000 });
+    assert.equal(await card.getAttribute("data-authority-phase"), "HELD_CONFIRMED");
+
+    // Halt valid 30 Hz ticks and inject contradictory held schema-2 packet (inhibited + applied_laser_mw=850)
+    clearInterval(timer);
+    timer = null;
+    const badHeld = makePacket(state);
+    badHeld.motion_mode = "MOTION_INHIBITED";
+    badHeld.actuator_output_confirmed = true;
+    badHeld.laser_latched_off = true;
+    badHeld.applied_laser_mw = 850;
+    badHeld.rearm_eligible = true;
+    badHeld.event_seq += 1;
+    pushRawFn(badHeld);
+
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const r = document.querySelector('[data-testid="rearm-button"]');
+      const d = document.querySelector('[data-testid="disarm-button"]');
+      return (
+        c?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        !r &&
+        Boolean(d && !d.hasAttribute("disabled")) &&
+        (c?.textContent || "").includes("Contradictory telemetry packet rejected")
+      );
+    }, undefined, { timeout: 3000 });
+
+    assert.equal(await rearmBtn.count(), 0, "Re-arm must stay unmounted after contradictory held packet");
+    assert.equal(await disarmBtn.isDisabled(), false, "Disarm must remain enabled after contradictory held packet");
+
+    // Advance epoch with clean held telemetry -> recovers to HELD_CONFIRMED with Re-arm restored
+    state.prevEpoch = 0;
+    state.epoch = 1;
+    state.revokedEpoch = 0;
+    state.eventSeq += 2;
+    pushRawFn(makePacket(state));
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const r = document.querySelector('[data-testid="rearm-button"]');
+      return c?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" && Boolean(r && !r.hasAttribute("disabled"));
+    }, undefined, { timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm authority without bounded sync_clock (P1-V26-02)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 2,
+    elapsedMs: 1000,
+    ticks: 50,
+    seq: 400,
+    heldSeq: 350,
+    reqId: "cap-rearm-1",
+    lagOffsetMs: 5000,
+    blockSyncClock: true,
+    rearmEligible: false,
+    appliedLaserMw: 850,
+  };
+  let timer = null;
+  let activeWs = null;
+  let wsCount = 0;
+  let setTargetSent = 0;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      wsCount += 1;
+      activeWs = ws;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 33);
+      ws.onMessage((raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (handleSyncClock(state, parsed, push)) return;
+          if (parsed.cmd === "set_target") setTargetSent += 1;
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED",
+      undefined,
+      { timeout: 10000 }
+    );
+
+    // Part A: Cold start receiving 30 Hz frames 5000 ms delayed with no valid sync_clock echo must stay unconfirmed and escalate to unavailable.
+    await page.waitForFunction(() => {
+      const vpStatus = document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim();
+      const park = document.querySelector('[data-testid="park-safe-btn"]');
+      const disarm = document.querySelector('[data-testid="disarm-button"]');
+      return (
+        vpStatus === "State unconfirmed" &&
+        Boolean(park?.hasAttribute("disabled")) &&
+        Boolean(disarm && !disarm.hasAttribute("disabled"))
+      );
+    }, undefined, { timeout: 3000 });
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 0, "Cold-start 5000 ms delayed 30 Hz stream must never allow target dragging");
+
+    // Unblock live sync_clock and catch up stream -> transitions cleanly to ACTIVE_CONFIRMED
+    state.lagOffsetMs = 0;
+    state.blockSyncClock = false;
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED",
+      undefined,
+      { timeout: 3000 }
+    );
+
+    // Part B: Drop WS, keep same boot_session, replay 5000 ms delayed 30 Hz active frames across reconnect without sync_clock.
+    const prevWsCount = wsCount;
+    state.lagOffsetMs = 5000;
+    state.blockSyncClock = true;
+    state.syncNonce = "";
+    state.syncElapsedMs = 0;
+    activeWs.close();
+
+    const deadline = Date.now() + 5000;
+    while (wsCount < prevWsCount + 1 && Date.now() < deadline) {
+      await page.waitForTimeout(40);
+    }
+    assert.ok(wsCount >= prevWsCount + 1, "Expected WS reconnect in Part B");
+
+    await page.waitForTimeout(250);
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const vpStatus = document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim();
+      const park = document.querySelector('[data-testid="park-safe-btn"]');
+      return (
+        card?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        vpStatus === "State unconfirmed" &&
+        Boolean(park?.hasAttribute("disabled"))
+      );
+    }, undefined, { timeout: 3000 });
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 0, "Post-reconnect 5000 ms delayed 30 Hz stream must remain unconfirmed");
+
+    // Catch up to real-time Epoch 2 HELD -> resolves cleanly to HELD_CONFIRMED
+    state.lagOffsetMs = 0;
+    state.blockSyncClock = false;
     state.prevEpoch = 1;
     state.revokedEpoch = 1;
     state.epoch = 2;

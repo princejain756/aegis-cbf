@@ -105,6 +105,8 @@ typedef struct {
     uint64_t last_receipt_prev_epoch;
     uint64_t last_receipt_new_epoch;
     int64_t last_receipt_elapsed_ms;
+    char sync_nonce[40];
+    int64_t sync_elapsed_ms;
 
     aegis_event_row_t ring[AEGIS_MAX_EVENTS_RING];
     int ring_count;
@@ -200,6 +202,20 @@ static void extract_json_string(const char *line, const char *key, char *out, si
     size_t i = 0;
     while (*p && *p != '"' && i + 1 < cap) out[i++] = *p++;
     out[i] = '\0';
+}
+
+static bool is_valid_sync_nonce(const char *s) {
+    if (!s || s[0] == '\0') return false;
+    size_t len = 0u;
+    for (; s[len] != '\0'; len++) {
+        char c = s[len];
+        bool ok = (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-';
+        if (!ok || len >= 32u) return false;
+    }
+    return len >= 1u && len <= 32u;
 }
 
 static void handle_command(const char *line, int64_t now) {
@@ -333,6 +349,13 @@ static void handle_command(const char *line, int64_t now) {
         /* Preserve boot_session, boot_ns, min_clearance_mm, and min_cbf_h_mm across reset_demo. */
         compute_wall_witness();
         push_event(now, "operatord", "DEMO_RESET", "Held", "Stage reset; system held DISARMED until explicit arm");
+    } else if (strcmp(cmd, "sync_clock") == 0) {
+        char nonce[40];
+        extract_json_string(line, "nonce", nonce, sizeof(nonce));
+        if (is_valid_sync_nonce(nonce)) {
+            snprintf(g_sim.sync_nonce, sizeof(g_sim.sync_nonce), "%s", nonce);
+            g_sim.sync_elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
+        }
     }
 }
 
@@ -531,6 +554,7 @@ static int send_snapshot(int client_fd, int64_t now) {
         "\"edu_irq_count\":0,\"edu_irq_raised_count\":0,\"edu_irq_handled_count\":0,"
         "\"edu_irq_vector\":-1,\"edu_irq_attached\":false,"
         "\"ckpt_generation\":%llu,\"ckpt_crc_valid\":true,"
+        "\"sync\":{\"nonce\":\"%s\",\"elapsed_ms\":%lld},"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         AEGIS_PROTO_VERSION,
@@ -587,6 +611,8 @@ static int send_snapshot(int client_fd, int64_t now) {
         (unsigned long long)g_sim.planner_seq,
         (unsigned long long)g_sim.actuated_seq,
         (unsigned long long)g_sim.ckpt_gen,
+        g_sim.sync_nonce,
+        (long long)g_sim.sync_elapsed_ms,
         g_sim.last_receipt_req_id,
         (unsigned long long)g_sim.last_receipt_prev_epoch,
         (unsigned long long)g_sim.last_receipt_new_epoch,

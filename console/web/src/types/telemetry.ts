@@ -14,6 +14,11 @@ export interface AegisReceipt {
   elapsed_ms: number;
 }
 
+export interface AegisSyncAck {
+  nonce: string;
+  elapsed_ms: number;
+}
+
 export type PlannerModeId =
   | "mlp_resection"
   | "adversarial_shortcut"
@@ -104,6 +109,7 @@ export interface AegisTelemetrySnapshot {
   edu_irq_attached: boolean;
   ckpt_generation: number;
   ckpt_crc_valid: boolean;
+  sync?: AegisSyncAck;
   receipt: AegisReceipt;
   events: AegisEventRow[];
 }

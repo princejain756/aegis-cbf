@@ -22,6 +22,7 @@ import {
   resolveAuthorityPresentation,
   resolveCanonicalClearance,
   resolveSessionMinH,
+  resetConnectionFreshness,
   shouldAcceptBootSession,
   updateSourceFreshness,
   verifyBar0Id,
@@ -353,6 +354,11 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   );
   assert.equal(isValidEventRow({ seq: 1, elapsed_ms: 10, source: "s", event: "E", outcome: "Ok", detail: "d" }), true);
   assert.equal(isValidTelemetryPacket({ ...validPacket, signed_dist_mm: 2.5, cbf_h_mm: 0.1 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, sync: { nonce: "sc-1-ok", elapsed_ms: 400 } }), true);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, sync: { nonce: "", elapsed_ms: 0 } }), true);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, sync: { nonce: "", elapsed_ms: 10 } }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, sync: { nonce: "sc-1-bad", elapsed_ms: 421 } }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, sync: { nonce: "bad nonce!", elapsed_ms: 10 } }), false);
 
   const minorBreach = resolveCanonicalClearance({
     signed_dist_mm: 1.999,
@@ -605,35 +611,106 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(unconfirmedOutputActivePres.canDragTarget, false);
   assert.equal(unconfirmedOutputActivePres.canParkSafe, false);
   assert.equal(unconfirmedOutputActivePres.viewportStatusText, "Authority unconfirmed");
+
+  for (const badHeldPatch of [
+    { applied_laser_mw: 850 },
+    { actuator_output_confirmed: false },
+    { driver_online: false },
+    { laser_latched_off: false },
+  ]) {
+    const inconsistentHeldPres = resolveAuthorityPresentation({
+      snapshot: {
+        motion_mode: "MOTION_INHIBITED",
+        authority_epoch: 1,
+        revoked_epoch: 0,
+        rearm_eligible: true,
+        driver_online: true,
+        actuator_output_confirmed: true,
+        laser_latched_off: true,
+        applied_laser_mw: 0,
+        receipt: { request_id: "" },
+        ...badHeldPatch,
+      },
+      freshness: "fresh",
+      authorityPhase: "HELD_CONFIRMED",
+    });
+    assert.equal(inconsistentHeldPres.motionHeadline, "Authority unconfirmed");
+    assert.equal(inconsistentHeldPres.canRearm, false);
+    assert.equal(inconsistentHeldPres.showDisarm, true);
+    assert.equal(inconsistentHeldPres.disarmLabel, "Disarm (state unconfirmed)");
+    assert.equal(inconsistentHeldPres.viewportStatusText, "Authority unconfirmed");
+  }
 });
 
-test("Source-time freshness rejects cold bursts and delayed streams despite fresh packet arrival", () => {
-  let sf = updateSourceFreshness(null, "0xS1", 1000, 100);
+test("Bounded-RTT clock challenge and preserved boot anchor reject cold-start and reconnect delayed streams", () => {
+  const ch1 = { nonce: "sc-1", sentAtRxMs: 90 };
+  // Packet 1 without echo cannot confirm freshness even if paced at 30 Hz afterwards.
+  let sf = updateSourceFreshness(null, "0xS1", 1000, 100, { nonce: "", elapsed_ms: 0 }, ch1);
+  assert.equal(sf.challengeVerified, false);
   assert.equal(sf.sourceSynced, false);
   assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 100)), "delayed");
 
-  // Fast 1 ms burst replay on cold start must not satisfy 15 ms pacing confirmation
-  sf = updateSourceFreshness(sf, "0xS1", 1040, 101);
-  assert.equal(sf.sourceSynced, false);
+  // 30 Hz paced frames WITHOUT matching bounded-RTT challenge stay unconfirmed and turn unavailable after 1000 ms.
+  for (let i = 1; i <= 30; i += 1) {
+    const rx = 100 + i * 33;
+    sf = updateSourceFreshness(sf, "0xS1", 1000 + i * 33, rx, { nonce: "", elapsed_ms: 0 }, ch1);
+    assert.equal(sf.challengeVerified, false);
+    assert.equal(sf.sourceSynced, false);
+    assert.notEqual(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, rx)), "fresh");
+  }
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 1090)), "unavailable");
 
-  // Genuine 40 ms paced arrival confirms source-time sync
-  sf = updateSourceFreshness(sf, "0xS1", 1080, 141);
+  // Challenge echo arriving late (rtt = 5000 ms > 250 ms) is rejected.
+  sf = updateSourceFreshness(
+    sf,
+    "0xS1",
+    1090,
+    5090,
+    { nonce: "sc-1", elapsed_ms: 1090 },
+    ch1
+  );
+  assert.equal(sf.challengeVerified, false);
+
+  // Genuine live challenge completing within 45 ms RTT anchors boot clock cleanly.
+  const ch2 = { nonce: "sc-2", sentAtRxMs: 5100 };
+  sf = updateSourceFreshness(
+    sf,
+    "0xS1",
+    6040,
+    5145,
+    { nonce: "sc-2", elapsed_ms: 6010 },
+    ch2
+  );
+  assert.equal(sf.challengeVerified, true);
   assert.equal(sf.sourceSynced, true);
-  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 141)), "fresh");
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 5145)), "fresh");
 
-  // 1000 ppm bounded clock drift over 30 s stays fresh without false alarms (30,000 ms wall, 29,985 ms source)
-  sf = updateSourceFreshness(sf, "0xS1", 31065, 30141);
-  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 30141)), "fresh");
+  // 1000 ppm bounded clock drift over 30 s stays fresh without false alarms (30,000 ms wall, 29,985 ms source).
+  sf = updateSourceFreshness(sf, "0xS1", 36025, 35145, { nonce: "sc-2", elapsed_ms: 6010 }, null);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 35145)), "fresh");
 
-  // Delayed 420 ms historical snapshots arriving at t=30561 with zero receive age are flagged delayed
-  sf = updateSourceFreshness(sf, "0xS1", 31100, 30561);
-  const delayedAge = computeEffectiveSampleAgeMs(sf, 30561);
+  // Delayed 420 ms historical snapshots arriving with zero receive gap are flagged delayed.
+  sf = updateSourceFreshness(sf, "0xS1", 36060, 35565, { nonce: "sc-2", elapsed_ms: 6010 }, null);
+  const delayedAge = computeEffectiveSampleAgeMs(sf, 35565);
   assert.ok(delayedAge > 250, `Expected delayed source age > 250 ms, got ${delayedAge}`);
   assert.equal(classifyFreshness(true, true, delayedAge), "delayed");
 
-  // Live catch-up frame re-anchors cleanly to fresh
-  sf = updateSourceFreshness(sf, "0xS1", 31540, 30601);
-  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 30601)), "fresh");
+  // WebSocket drop & reconnect on SAME boot_session preserves anchorOffsetMs while requiring fresh challenge.
+  sf = resetConnectionFreshness(sf, 35600);
+  assert.equal(sf.challengeVerified, false);
+  assert.notEqual(sf.anchorOffsetMs, null);
+
+  // Reconnect replays 5000 ms old frames at 30 Hz; preserved boot anchor marks unavailable immediately.
+  const ch3 = { nonce: "sc-3", sentAtRxMs: 35600 };
+  sf = updateSourceFreshness(sf, "0xS1", 31500, 35610, { nonce: "", elapsed_ms: 0 }, ch3);
+  const reconnectStaleAge = computeEffectiveSampleAgeMs(sf, 35610);
+  assert.ok(reconnectStaleAge >= 4900, `Expected reconnect delayed age >= 4900 ms, got ${reconnectStaleAge}`);
+  assert.equal(classifyFreshness(true, true, reconnectStaleAge), "unavailable");
+
+  // Catch-up live frame + bounded-RTT echo resolves cleanly to fresh.
+  sf = updateSourceFreshness(sf, "0xS1", 36550, 35655, { nonce: "sc-3", elapsed_ms: 36540 }, ch3);
+  assert.equal(sf.challengeVerified, true);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 35655)), "fresh");
 });
 
 test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {

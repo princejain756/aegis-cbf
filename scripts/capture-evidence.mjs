@@ -67,12 +67,22 @@ const { chromium } = await import(PW_MODULE_URL);
 const WS_INTERCEPTOR_SOURCE = `(() => {
   if (window.__aegisCaptureBridge) return;
   const OrigWS = window.WebSocket;
+  const origPerfNow = performance.now.bind(performance);
   window.__aegisCaptureBridge = true;
   window.__aegisHold = false;
+  window.__aegisHoldStartMs = null;
   window.__aegisQueued = [];
   window.__aegisLastPacket = null;
   window.__aegisLastPacketMs = 0;
   window.__aegisFrameId = 0;
+
+  // Pause performance.now() strictly during atomic PNG capture hold so Chromium PNG encoding time does not synthesize a false telemetry outage while WS delivery is paused.
+  try {
+    performance.now = () =>
+      window.__aegisHold && window.__aegisHoldStartMs !== null
+        ? window.__aegisHoldStartMs
+        : origPerfNow();
+  } catch {}
 
   window.__aegisMatchesPredicate = (pkt, kind) => {
     if (!pkt || pkt.schema !== 2) return false;
@@ -137,15 +147,24 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
   Object.assign(window.WebSocket, OrigWS);
 
   window.__aegisSetHold = (flag) => {
-    window.__aegisHold = Boolean(flag);
-    if (!window.__aegisHold && window.__aegisQueued.length > 0) {
+    const next = Boolean(flag);
+    if (next) {
+      if (!window.__aegisHold) {
+        window.__aegisHoldStartMs = origPerfNow();
+      }
+      window.__aegisHold = true;
+      return;
+    }
+    window.__aegisHold = false;
+    window.__aegisHoldStartMs = null;
+    if (window.__aegisQueued.length > 0) {
       const queued = window.__aegisQueued.splice(0);
       for (const item of queued) {
         try {
           const parsed = JSON.parse(String(item.ev.data));
           if (parsed && parsed.schema === 2) {
             window.__aegisLastPacket = parsed;
-            window.__aegisLastPacketMs = performance.now();
+            window.__aegisLastPacketMs = origPerfNow();
             window.__aegisFrameId += 1;
           }
         } catch {}
@@ -159,9 +178,10 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
     if (!pkt || !window.__aegisCaptureBridge || window.__aegisHold) {
       return { locked: false };
     }
-    const age = performance.now() - (window.__aegisLastPacketMs || 0);
+    const age = origPerfNow() - (window.__aegisLastPacketMs || 0);
     if (age > maxAgeMs) return { locked: false };
     if (!window.__aegisMatchesPredicate(pkt, kind)) return { locked: false };
+    window.__aegisHoldStartMs = origPerfNow();
     window.__aegisHold = true;
     return { locked: true, frameId: window.__aegisFrameId };
   };

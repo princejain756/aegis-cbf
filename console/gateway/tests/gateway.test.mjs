@@ -64,6 +64,14 @@ test("validateCommandMessage enforces strict allowlist, bounds, and readOnly gua
   assert.equal(validateCommandMessage('{"cmd":"set_target","x":1.5,"y":4,"z":-2}').ok, true);
   assert.equal(validateCommandMessage("x".repeat(600)).ok, false);
   assert.equal(validateCommandMessage('{"cmd":"disarm"}', { readOnly: true }).ok, false);
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"sync_clock","nonce":"sc-1-abcd"}', { readOnly: true }),
+    { ok: true, line: '{"cmd":"sync_clock","nonce":"sc-1-abcd"}' }
+  );
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"sync_clock","nonce":"bad nonce!"}', { readOnly: true }),
+    { ok: false, reason: "invalid_nonce" }
+  );
 });
 
 test("startGateway reports target_unavailable when upstream TCP target is disconnected", async () => {
@@ -370,6 +378,159 @@ test("startGateway isolates slow WebSocket consumers without blocking fast consu
     );
     fastClient.close();
   } finally {
+    await wss.shutdown();
+  }
+});
+
+test("startGateway applies outbound backpressure and eviction to control_error replies (P2-V26-01)", async () => {
+  const probe = net.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const closedPort = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: closedPort,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    maxWsBufferedBytes: 64,
+    maxWsHardBufferedBytes: 4096,
+    maxWsStalledDrops: 3,
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const connectClient = () =>
+      new Promise((resolve, reject) => {
+        const c = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+          headers: { Origin: "http://127.0.0.1:4173" },
+        });
+        c.once("open", () => resolve(c));
+        c.once("error", reject);
+      });
+
+    const slowClient = await connectClient();
+    const healthyClient = await connectClient();
+    const slowMsgs = [];
+    const healthyMsgs = [];
+    slowClient.on("message", (b) => slowMsgs.push(JSON.parse(b.toString("utf8"))));
+    healthyClient.on("message", (b) => healthyMsgs.push(JSON.parse(b.toString("utf8"))));
+
+    const clients = Array.from(wss.clients);
+    const serverSlowWs = clients[0];
+    Object.defineProperty(serverSlowWs, "bufferedAmount", {
+      configurable: true,
+      get: () => 256,
+    });
+
+    const slowClosed = new Promise((resolve) => {
+      slowClient.once("close", () => resolve(true));
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      slowClient.send(JSON.stringify({ cmd: "nonexistent_cmd" }));
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await slowClosed;
+
+    assert.equal(slowMsgs.length, 0, "Stalled client error flood must not grow outbound queue");
+    healthyClient.send(JSON.stringify({ cmd: "disarm" }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(healthyMsgs, [{ gateway_error: "target_unavailable", cmd: "disarm" }]);
+    healthyClient.close();
+  } finally {
+    await wss.shutdown();
+  }
+});
+
+test("startGateway queue ageing uses monotonic nowMs invariant under Date.now wall jumps (P2-V26-02)", async () => {
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+  };
+  stubSock.write = (_data, cb) => {
+    if (cb) queueMicrotask(() => cb(null));
+    return true;
+  };
+
+  let monoMs = 10000;
+  let fakeBuffered = 2048;
+  const origDateNow = Date.now;
+  let wallOffsetMs = 0;
+  Date.now = () => origDateNow() + wallOffsetMs;
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    maxWsBufferedBytes: 64,
+    maxWsStalledDrops: 10,
+    maxQueueAgeMs: 250,
+    nowMs: () => monoMs,
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const client = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+    await new Promise((resolve, reject) => {
+      client.once("open", resolve);
+      client.once("error", reject);
+    });
+
+    const received = [];
+    client.on("message", (b) => received.push(JSON.parse(b.toString("utf8"))));
+
+    const serverWs = Array.from(wss.clients)[0];
+    Object.defineProperty(serverWs, "bufferedAmount", {
+      configurable: true,
+      get: () => fakeBuffered,
+    });
+
+    // Queue seq=1 at monoMs=10000 while backed up, then jump Date.now +10 minutes forward;
+    // monotonic elapsed time is only +80 ms, so pending frame MUST flush when buffer clears.
+    stubSock.emit("data", Buffer.from('{"schema":2,"seq":1}\n'));
+    wallOffsetMs = 600000;
+    monoMs += 80;
+    fakeBuffered = 0;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.deepEqual(received.map((m) => m.seq), [1], "Forward Date.now jump must not prematurely expire fresh monotonic queue");
+
+    // Queue seq=2 at monoMs=10080, jump Date.now -10 minutes backward, advance monoMs +300 ms (>250 ms TTL);
+    // frame MUST be dropped despite backward wall-clock jump.
+    fakeBuffered = 2048;
+    stubSock.emit("data", Buffer.from('{"schema":2,"seq":2}\n'));
+    wallOffsetMs = -600000;
+    monoMs += 300;
+    fakeBuffered = 0;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.deepEqual(received.map((m) => m.seq), [1], "Backward Date.now jump must not keep stale monotonic frame alive");
+
+    client.close();
+  } finally {
+    Date.now = origDateNow;
     await wss.shutdown();
   }
 });

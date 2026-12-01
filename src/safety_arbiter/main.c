@@ -105,6 +105,8 @@ typedef struct {
     uint64_t          receipt_prev_epoch;
     uint64_t          receipt_new_epoch;
     int64_t           receipt_elapsed_ms;
+    char              sync_nonce[40];
+    int64_t           sync_elapsed_ms;
 
     unsigned          ai_type_derived;
     unsigned          ai_type_plain;
@@ -540,6 +542,20 @@ static void extract_json_string(const char *line, const char *key, char *out, si
     out[i] = '\0';
 }
 
+static bool is_valid_sync_nonce(const char *s) {
+    if (!s || s[0] == '\0') return false;
+    size_t len = 0u;
+    for (; s[len] != '\0'; len++) {
+        char c = s[len];
+        bool ok = (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-';
+        if (!ok || len >= 32u) return false;
+    }
+    return len >= 1u && len <= 32u;
+}
+
 static void handle_operator_cmd(const char *line, int64_t now) {
     char cmd[48];
     extract_json_string(line, "cmd", cmd, sizeof(cmd));
@@ -694,6 +710,13 @@ static void handle_operator_cmd(const char *line, int64_t now) {
         /* Preserve boot-session minimums across reset_demo because boot_session does not change. */
         compute_wall_witness();
         push_event(now, "operatord", "DEMO_RESET", "Held", "Stage reset; system held DISARMED until explicit arm");
+    } else if (strcmp(cmd, "sync_clock") == 0) {
+        char nonce[40];
+        extract_json_string(line, "nonce", nonce, sizeof(nonce));
+        if (is_valid_sync_nonce(nonce)) {
+            snprintf(g_arb.sync_nonce, sizeof(g_arb.sync_nonce), "%s", nonce);
+            g_arb.sync_elapsed_ms = (now - g_arb.boot_ns) / 1000000LL;
+        }
     }
 }
 
@@ -787,6 +810,8 @@ static void populate_snapshot(aegis_full_snapshot_t *snap, int64_t now) {
     snap->receipt_prev_epoch = g_arb.receipt_prev_epoch;
     snap->receipt_new_epoch = g_arb.receipt_new_epoch;
     snap->receipt_elapsed_ms = g_arb.receipt_elapsed_ms;
+    snprintf(snap->sync_nonce, sizeof(snap->sync_nonce), "%s", g_arb.sync_nonce);
+    snap->sync_elapsed_ms = g_arb.sync_elapsed_ms;
     snap->last_accepted_frame_mode = g_arb.last_accepted_frame_mode;
     snap->last_actuated_frame_mode = g_arb.last_actuated_frame_mode;
     snap->last_actuated_frame_epoch = g_arb.last_actuated_frame_epoch;

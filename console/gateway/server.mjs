@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import net from "node:net";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 
@@ -65,9 +66,6 @@ export function isAuthorizedRequest(req, expectedToken = OPERATOR_TOKEN) {
 
 export function validateCommandMessage(raw, options = {}) {
   const readOnly = Boolean(options.readOnly);
-  if (readOnly) {
-    return { ok: false, reason: "gateway_readonly" };
-  }
   const text = String(raw ?? "").trim();
   if (!text || text.length > 512) {
     return { ok: false, reason: "invalid_size" };
@@ -84,6 +82,18 @@ export function validateCommandMessage(raw, options = {}) {
   const cmd = parsed.cmd;
   if (typeof cmd !== "string") {
     return { ok: false, reason: "missing_cmd" };
+  }
+
+  // Non-mutating freshness challenge probe is permitted even in read-only gateway mode.
+  if (cmd === "sync_clock") {
+    if (typeof parsed.nonce !== "string" || !/^[A-Za-z0-9_-]{1,32}$/.test(parsed.nonce)) {
+      return { ok: false, reason: "invalid_nonce" };
+    }
+    return { ok: true, line: JSON.stringify({ cmd: "sync_clock", nonce: parsed.nonce }) };
+  }
+
+  if (readOnly) {
+    return { ok: false, reason: "gateway_readonly" };
   }
 
   if (ALLOWED_SIMPLE_CMDS.has(cmd)) {
@@ -151,6 +161,7 @@ export function startGateway(opts = {}) {
   const maxWsHardBufferedBytes = opts.maxWsHardBufferedBytes ?? DEFAULT_MAX_WS_HARD_BUFFERED_BYTES;
   const maxWsStalledDrops = opts.maxWsStalledDrops ?? DEFAULT_MAX_WS_STALLED_DROPS;
   const maxQueueAgeMs = opts.maxQueueAgeMs ?? DEFAULT_MAX_QUEUE_AGE_MS;
+  const nowMs = typeof opts.nowMs === "function" ? opts.nowMs : () => performance.now();
 
   const wss = new WebSocketServer({
     host: "127.0.0.1",
@@ -198,6 +209,15 @@ export function startGateway(opts = {}) {
     return st;
   }
 
+  function terminateClient(ws) {
+    clearClientState(ws);
+    try {
+      ws.terminate();
+    } catch {
+      // Ignore already-closed client sockets.
+    }
+  }
+
   function flushPending(ws) {
     const st = clientStates.get(ws);
     if (!st) return;
@@ -205,19 +225,14 @@ export function startGateway(opts = {}) {
     if (ws.readyState !== 1 || !st.pendingLine) {
       return;
     }
-    const pendingAgeMs = Date.now() - st.pendingAtMs;
+    const pendingAgeMs = nowMs() - st.pendingAtMs;
     if (pendingAgeMs > maxQueueAgeMs) {
       st.pendingLine = null;
       return;
     }
     const buffered = ws.bufferedAmount || 0;
     if (buffered > maxWsHardBufferedBytes) {
-      clearClientState(ws);
-      try {
-        ws.terminate();
-      } catch {
-        // Ignore already-closed client sockets.
-      }
+      terminateClient(ws);
       return;
     }
     if (buffered <= maxWsBufferedBytes) {
@@ -228,45 +243,44 @@ export function startGateway(opts = {}) {
     }
   }
 
-  function broadcast(line) {
-    for (const ws of wss.clients) {
-      if (ws.readyState !== 1) continue;
-      const st = getClientState(ws);
-      const buffered = ws.bufferedAmount || 0;
-      if (buffered > maxWsHardBufferedBytes) {
-        clearClientState(ws);
-        try {
-          ws.terminate();
-        } catch {
-          // Ignore already-closed client sockets.
-        }
-        continue;
+  function sendBounded(ws, payload, { kind = "telemetry" } = {}) {
+    if (ws.readyState !== 1) return false;
+    const st = getClientState(ws);
+    const buffered = ws.bufferedAmount || 0;
+    if (buffered > maxWsHardBufferedBytes) {
+      terminateClient(ws);
+      return false;
+    }
+    if (buffered > maxWsBufferedBytes) {
+      st.stalledDrops += 1;
+      if (st.stalledDrops >= maxWsStalledDrops) {
+        terminateClient(ws);
+        return false;
       }
-      if (buffered > maxWsBufferedBytes) {
-        st.stalledDrops += 1;
-        st.pendingLine = line;
-        st.pendingAtMs = Date.now();
-        if (st.stalledDrops >= maxWsStalledDrops) {
-          clearClientState(ws);
-          try {
-            ws.terminate();
-          } catch {
-            // Ignore already-closed client sockets.
-          }
-          continue;
-        }
+      if (kind === "telemetry") {
+        st.pendingLine = payload;
+        st.pendingAtMs = nowMs();
         if (!st.drainTimer) {
           st.drainTimer = setTimeout(() => flushPending(ws), 35);
         }
-        continue;
       }
-      st.stalledDrops = 0;
+      return false;
+    }
+    st.stalledDrops = 0;
+    if (kind === "telemetry") {
       st.pendingLine = null;
       if (st.drainTimer) {
         clearTimeout(st.drainTimer);
         st.drainTimer = null;
       }
-      ws.send(line);
+    }
+    ws.send(payload);
+    return true;
+  }
+
+  function broadcast(line) {
+    for (const ws of wss.clients) {
+      sendBounded(ws, line, { kind: "telemetry" });
     }
   }
 
@@ -330,7 +344,7 @@ export function startGateway(opts = {}) {
     ws.on("message", (raw) => {
       const res = validateCommandMessage(raw, { readOnly });
       if (!res.ok) {
-        ws.send(JSON.stringify({ gateway_error: res.reason }));
+        sendBounded(ws, JSON.stringify({ gateway_error: res.reason }), { kind: "control_error" });
         return;
       }
       let cmdName = null;
@@ -343,12 +357,16 @@ export function startGateway(opts = {}) {
         cmdName = null;
       }
       if (!tcpSock || tcpSock.destroyed || tcpSock.connecting || !tcpSock.writable) {
-        ws.send(JSON.stringify({ gateway_error: "target_unavailable", cmd: cmdName }));
+        sendBounded(ws, JSON.stringify({ gateway_error: "target_unavailable", cmd: cmdName }), {
+          kind: "control_error",
+        });
         return;
       }
       tcpSock.write(res.line + "\n", (err) => {
         if (err && ws.readyState === 1) {
-          ws.send(JSON.stringify({ gateway_error: "target_write_failed", cmd: cmdName }));
+          sendBounded(ws, JSON.stringify({ gateway_error: "target_write_failed", cmd: cmdName }), {
+            kind: "control_error",
+          });
         }
       });
     });

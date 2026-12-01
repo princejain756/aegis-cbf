@@ -71,6 +71,17 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     assert.equal(boot.motion_mode, "MOTION_INHIBITED");
     assert.equal(boot.actuator_output_confirmed, true);
 
+    // 0. Non-mutating target-origin sync_clock challenge echoes nonce + target elapsed_ms
+    const preSyncEpoch = boot.authority_epoch;
+    ws.send(JSON.stringify({ cmd: "sync_clock", nonce: "e2e-sync-01" }));
+    const syncSnap = await waitForPacket(
+      packets,
+      (p) => p.sync && p.sync.nonce === "e2e-sync-01"
+    );
+    assert.equal(isValidTelemetryPacket(syncSnap), true, "Post-sync snapshot must pass isValidTelemetryPacket()");
+    assert.ok(syncSnap.sync.elapsed_ms >= 0 && syncSnap.sync.elapsed_ms <= syncSnap.elapsed_ms);
+    assert.equal(syncSnap.authority_epoch, preSyncEpoch, "sync_clock must not mutate authority_epoch");
+
     // 1. Invalid command rejected cleanly by WS gateway without killing telemetry
     ws.send(JSON.stringify({ cmd: "nonexistent_cmd" }));
     await sleep(120);

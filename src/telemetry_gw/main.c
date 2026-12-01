@@ -19,19 +19,25 @@
 
 #include "aegis_protocol.h"
 
-static bool gw_cmd_allowed(const char *line) {
+static bool gw_extract_cmd(const char *line, char *cmd, size_t cap) {
+    cmd[0] = '\0';
     const char *p = strstr(line, "\"cmd\":");
     if (!p) return false;
     p += 6;
     while (*p == ' ' || *p == '\t') p++;
     if (*p != '"') return false;
     p++;
-    char cmd[48];
     size_t i = 0;
-    while (*p && *p != '"' && i + 1 < sizeof(cmd)) {
+    while (*p && *p != '"' && i + 1 < cap) {
         cmd[i++] = *p++;
     }
     cmd[i] = '\0';
+    return cmd[0] != '\0';
+}
+
+static bool gw_cmd_allowed(const char *line) {
+    char cmd[48];
+    if (!gw_extract_cmd(line, cmd, sizeof(cmd))) return false;
     return (strcmp(cmd, "set_target") == 0 ||
             strcmp(cmd, "set_planner_mode") == 0 ||
             strcmp(cmd, "set_mode") == 0 ||
@@ -43,7 +49,8 @@ static bool gw_cmd_allowed(const char *line) {
             strcmp(cmd, "rearm_begin") == 0 ||
             strcmp(cmd, "rearm") == 0 ||
             strcmp(cmd, "reset_demo") == 0 ||
-            strcmp(cmd, "drop_telemetry") == 0);
+            strcmp(cmd, "drop_telemetry") == 0 ||
+            strcmp(cmd, "sync_clock") == 0);
 }
 
 static bool gw_set_nonblocking(int fd) {
@@ -193,9 +200,16 @@ static int64_t monotonic_ns(void) {
 static int64_t g_drop_until_ns = 0;
 static bool g_read_only = false;
 
+static bool gw_cmd_is_sync_clock(const char *line) {
+    char cmd[48];
+    if (!gw_extract_cmd(line, cmd, sizeof(cmd))) return false;
+    return strcmp(cmd, "sync_clock") == 0;
+}
+
 static void qnx_on_cmd(const char *line, void *ctx) {
     int *op_fd = (int *)ctx;
-    if (!g_read_only && gw_cmd_allowed(line)) {
+    bool is_sync = gw_cmd_is_sync_clock(line);
+    if ((!g_read_only || is_sync) && gw_cmd_allowed(line)) {
         if (strstr(line, "\"drop_telemetry\"") != NULL) {
             g_drop_until_ns = monotonic_ns() + 1800000000LL;
         } else if (*op_fd >= 0) {
@@ -268,6 +282,7 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
         "\"mode_cbf_projections\":[%llu,%llu,%llu,%llu],"
         "\"mode_stale_rejections\":[%llu,%llu,%llu,%llu],"
         "\"invalid_mode_rejections\":%llu,"
+        "\"sync\":{\"nonce\":\"%s\",\"elapsed_ms\":%lld},"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         s->base.schema_version,
@@ -344,6 +359,8 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
         (unsigned long long)s->mode_stale_rejections[2],
         (unsigned long long)s->mode_stale_rejections[3],
         (unsigned long long)s->invalid_mode_rejections,
+        s->sync_nonce,
+        (long long)s->sync_elapsed_ms,
         s->receipt_req_id,
         (unsigned long long)s->receipt_prev_epoch,
         (unsigned long long)s->receipt_new_epoch,
