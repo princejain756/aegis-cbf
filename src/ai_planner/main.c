@@ -63,7 +63,10 @@ static int probe_operator_boundaries(int intent_fd) {
     if (intent_fd >= 0) {
         aegis_cmd_req_t cmd;
         memset(&cmd, 0, sizeof(cmd));
+        cmd.magic = AEGIS_PROTO_MAGIC;
+        cmd.version = AEGIS_PROTO_VERSION;
         snprintf(cmd.json_line, sizeof(cmd.json_line), "{\"cmd\":\"rearm\",\"request_id\":\"rogue-ai\"}");
+        aegis_parse_operator_cmd_json(cmd.json_line, false, &cmd.parsed);
         int rc = devctl(intent_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL);
         cmd_err = (rc == EOK) ? 0 : rc;
     }

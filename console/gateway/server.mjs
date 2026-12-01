@@ -64,6 +64,25 @@ export function isAuthorizedRequest(req, expectedToken = OPERATOR_TOKEN) {
   return crypto.timingSafeEqual(a, b);
 }
 
+function parseOptionalAuthorityFence(parsed) {
+  const fields = {};
+  if (Object.prototype.hasOwnProperty.call(parsed, "expected_epoch")) {
+    const ep = parsed.expected_epoch;
+    if (typeof ep !== "number" || !Number.isSafeInteger(ep) || ep < 0) {
+      return { ok: false, reason: "invalid_expected_epoch" };
+    }
+    fields.expected_epoch = ep;
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed, "expected_boot_session")) {
+    const bs = parsed.expected_boot_session;
+    if (typeof bs !== "string" || !/^0x[0-9A-Fa-f]{1,16}$/.test(bs) || BigInt(bs) === 0n) {
+      return { ok: false, reason: "invalid_expected_boot_session" };
+    }
+    fields.expected_boot_session = bs;
+  }
+  return { ok: true, fields };
+}
+
 export function validateCommandMessage(raw, options = {}) {
   const readOnly = Boolean(options.readOnly);
   const text = String(raw ?? "").trim();
@@ -100,18 +119,26 @@ export function validateCommandMessage(raw, options = {}) {
     return { ok: true, line: JSON.stringify({ cmd }) };
   }
 
+  const fence = parseOptionalAuthorityFence(parsed);
+  if (!fence.ok) {
+    return { ok: false, reason: fence.reason };
+  }
+
   if (cmd === "rearm_begin" || cmd === "rearm") {
     if (typeof parsed.request_id !== "string" || !/^[A-Za-z0-9_-]{1,48}$/.test(parsed.request_id)) {
       return { ok: false, reason: "invalid_request_id" };
     }
-    return { ok: true, line: JSON.stringify({ cmd, request_id: parsed.request_id }) };
+    return {
+      ok: true,
+      line: JSON.stringify({ cmd, request_id: parsed.request_id, ...fence.fields }),
+    };
   }
 
   if (cmd === "set_planner_mode") {
     if (typeof parsed.mode !== "string" || !ALLOWED_PLANNER_MODES.has(parsed.mode)) {
       return { ok: false, reason: "invalid_planner_mode" };
     }
-    return { ok: true, line: JSON.stringify({ cmd, mode: parsed.mode }) };
+    return { ok: true, line: JSON.stringify({ cmd, mode: parsed.mode, ...fence.fields }) };
   }
 
   if (cmd === "set_target") {
@@ -135,6 +162,7 @@ export function validateCommandMessage(raw, options = {}) {
         x: Math.max(-18.0, Math.min(18.0, x)),
         y: Math.max(-12.0, Math.min(15.0, y)),
         z: Math.max(-12.0, Math.min(12.0, z)),
+        ...fence.fields,
       }),
     };
   }
@@ -428,6 +456,9 @@ export function startGateway(opts = {}) {
     tcpSock = sock;
 
     sock.on("connect", () => {
+      if (typeof sock.setNoDelay === "function") {
+        sock.setNoDelay(true);
+      }
       console.log(`[gateway] connected to target ${targetHost}:${targetPort}`);
     });
 
@@ -519,11 +550,19 @@ export function startGateway(opts = {}) {
       const upstreamLen = tcpSock.writableLength || 0;
 
       if (cmdName === "disarm") {
-        // Emergency disarm always preempts noncritical traffic; queue only above hard socket cap.
+        // Application-queue preemption + TCP_NODELAY; end-to-end validity across TCP buffering is
+        // enforced natively by expected_epoch/expected_boot_session fencing and independent watchdogs.
+        pendingTarget = null;
+        for (let i = pendingControl.length - 1; i >= 0; i -= 1) {
+          const queued = pendingControl[i];
+          if (queued.cmd === "rearm_begin" || queued.cmd === "rearm") {
+            pendingControl.splice(i, 1);
+            notifyUpstreamError(queued, "disarm_preempted");
+          }
+        }
         if (upstreamLen <= maxUpstreamHardBytes) {
           writeUpstreamEntry(tcpSock, entry);
         } else {
-          pendingTarget = null;
           pendingSync = null;
           pendingDisarm = entry;
           upstreamPaused = true;

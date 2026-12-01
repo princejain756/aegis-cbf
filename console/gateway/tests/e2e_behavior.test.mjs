@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import net from "node:net";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 import WebSocket from "ws";
 import { isValidTelemetryPacket } from "../../web/src/lib/truthContract.ts";
@@ -180,5 +182,277 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
   } finally {
     gwProc.kill("SIGTERM");
     targetProc.kill("SIGTERM");
+  }
+});
+
+test("Real slow-reading TCP receiver: timestamped Disarm receipt/inhibition and epoch-fenced rejection of stale authority commands (P1-V28-01)", async () => {
+  const targetPort = 18990;
+  const wsPort = 18991;
+  const targetProc = spawn(path.join(ROOT, "build/host/aegis_target_host"), [String(targetPort)], {
+    stdio: "ignore",
+  });
+
+  // Wait until aegis_target_host accepts TCP connections before starting proxy + gateway.
+  for (let i = 0; i < 40; i++) {
+    const ready = await new Promise((resolve) => {
+      const probe = net.createConnection({ host: "127.0.0.1", port: targetPort });
+      probe.once("connect", () => {
+        probe.destroy();
+        resolve(true);
+      });
+      probe.once("error", () => resolve(false));
+    });
+    if (ready) break;
+    await sleep(50);
+  }
+
+  let slowMode = false;
+  let releasing = false;
+  const proxyQueued = [];
+  const forwardedCommands = [];
+  let activeTargetSock = null;
+
+  function flushSlowQueueTick() {
+    if (!releasing || !activeTargetSock || activeTargetSock.destroyed) return;
+    if (proxyQueued.length === 0) {
+      releasing = false;
+      return;
+    }
+    const item = proxyQueued.shift();
+    item.fwdMs = performance.now();
+    forwardedCommands.push(item);
+    activeTargetSock.write(item.raw + "\n");
+    setTimeout(flushSlowQueueTick, 25);
+  }
+
+  const proxyServer = net.createServer((gwSideSock) => {
+    const targetSideSock = net.createConnection({ host: "127.0.0.1", port: targetPort });
+    activeTargetSock = targetSideSock;
+    gwSideSock.setNoDelay(true);
+    targetSideSock.setNoDelay(true);
+
+    targetSideSock.on("data", (chunk) => {
+      if (!gwSideSock.destroyed) gwSideSock.write(chunk);
+    });
+
+    let lineBuf = "";
+    gwSideSock.on("data", (chunk) => {
+      lineBuf += chunk.toString("utf8");
+      let nl = lineBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (line) {
+          const rec = { raw: line, cmd: JSON.parse(line), proxyRxMs: performance.now(), fwdMs: null };
+          if (slowMode) {
+            proxyQueued.push(rec);
+          } else {
+            rec.fwdMs = rec.proxyRxMs;
+            forwardedCommands.push(rec);
+            if (!targetSideSock.destroyed) targetSideSock.write(line + "\n");
+          }
+        }
+        nl = lineBuf.indexOf("\n");
+      }
+    });
+
+    const closeBoth = () => {
+      if (!gwSideSock.destroyed) gwSideSock.destroy();
+      if (!targetSideSock.destroyed) targetSideSock.destroy();
+    };
+    gwSideSock.on("error", closeBoth);
+    gwSideSock.on("close", closeBoth);
+    targetSideSock.on("error", closeBoth);
+    targetSideSock.on("close", closeBoth);
+  });
+
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  const proxyPort = proxyServer.address().port;
+
+  const gwProc = spawn("node", [path.join(ROOT, "console/gateway/server.mjs")], {
+    env: {
+      ...process.env,
+      AEGIS_TARGET_HOST: "127.0.0.1",
+      AEGIS_TARGET_PORT: String(proxyPort),
+      AEGIS_WS_PORT: String(wsPort),
+    },
+    stdio: "ignore",
+  });
+
+  try {
+    let ws;
+    for (let i = 0; i < 40; i++) {
+      try {
+        ws = await new Promise((resolve, reject) => {
+          const sock = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+            headers: { Origin: "http://127.0.0.1:4173" },
+          });
+          sock.once("open", () => resolve(sock));
+          sock.once("error", reject);
+        });
+        break;
+      } catch {
+        await sleep(60);
+      }
+    }
+    assert.ok(ws, "Failed to connect to slow-proxy gateway");
+
+    const packets = [];
+    const errors = [];
+    ws.on("message", (buf) => {
+      const parsed = JSON.parse(String(buf));
+      if ("gateway_error" in parsed || "error" in parsed) errors.push(parsed);
+      else packets.push(parsed);
+    });
+
+    const boot = await waitForPacket(packets, (p) => p.schema === 2 && p.driver_online === true);
+    const bootSession = boot.boot_session;
+
+    // 1. Arm target cleanly with boot_session + epoch 0 fence -> armed epoch 1.
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "slow-arm-1",
+        expected_boot_session: bootSession,
+        expected_epoch: 0,
+      })
+    );
+    await sleep(850);
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "slow-arm-1",
+        expected_boot_session: bootSession,
+        expected_epoch: 0,
+      })
+    );
+    const armed = await waitForPacket(packets, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
+    const armedEpoch = armed.authority_epoch;
+    const baselineRejects = armed.rearm_rejections_count ?? 0;
+
+    // 2. Engage slow-reading TCP proxy and flood pre-disarm target updates, disarm, and stale epoch-1 commands.
+    slowMode = true;
+    const tPreTargetSubmit = performance.now();
+    for (let k = 0; k < 4; k += 1) {
+      ws.send(
+        JSON.stringify({
+          cmd: "set_target",
+          x: 2.0 + k * 0.2,
+          y: 3.0,
+          z: 0.0,
+          expected_boot_session: bootSession,
+          expected_epoch: armedEpoch,
+        })
+      );
+    }
+    await sleep(30);
+
+    const tDisarmSubmit = performance.now();
+    ws.send(JSON.stringify({ cmd: "disarm" }));
+    await sleep(30);
+
+    // Commands fenced to armedEpoch arriving behind disarm MUST fail natively even after slow TCP delivery.
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "stale-after-disarm",
+        expected_boot_session: bootSession,
+        expected_epoch: armedEpoch,
+      })
+    );
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "stale-after-disarm",
+        expected_boot_session: bootSession,
+        expected_epoch: armedEpoch,
+      })
+    );
+    ws.send(
+      JSON.stringify({
+        cmd: "set_target",
+        x: 14.0,
+        y: -9.0,
+        z: 5.0,
+        expected_boot_session: bootSession,
+        expected_epoch: armedEpoch,
+      })
+    );
+
+    // Wait until all commands sit inside the slow-reading TCP receiver queue.
+    const waitQueueDeadline = performance.now() + 2000;
+    while (proxyQueued.length < 8 && performance.now() < waitQueueDeadline) {
+      await sleep(15);
+    }
+    assert.ok(proxyQueued.length >= 8, `Expected >= 8 queued TCP commands in slow proxy, got ${proxyQueued.length}`);
+
+    // 3. Release queued TCP lines slowly (25 ms per line) into real aegis_target_host.
+    slowMode = false;
+    releasing = true;
+    flushSlowQueueTick();
+
+    const disarmSnap = await waitForPacket(
+      packets,
+      (p) =>
+        p.authority_epoch === armedEpoch + 1 &&
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0 &&
+        p.actuator_output_confirmed === true
+    );
+    const tDisarmConfirmed = performance.now();
+
+    const postDrainSnap = await waitForPacket(
+      packets,
+      (p) =>
+        (p.rearm_rejections_count ?? 0) >= baselineRejects + 2 &&
+        Array.isArray(p.events) &&
+        p.events.some((e) => e.event === "CMD_EPOCH_REJECTED")
+    );
+
+    const disarmRec = forwardedCommands.find((c) => c.cmd.cmd === "disarm");
+    assert.ok(disarmRec && disarmRec.fwdMs !== null, "Slow proxy must record native forward timestamp for disarm");
+    assert.ok(
+      tPreTargetSubmit <= tDisarmSubmit &&
+        tDisarmSubmit <= disarmRec.proxyRxMs &&
+        disarmRec.proxyRxMs <= disarmRec.fwdMs &&
+        disarmRec.fwdMs <= tDisarmConfirmed,
+      "Timestamp ordering failed across submit -> slow TCP proxy -> native target -> telemetry confirm"
+    );
+    assert.equal(disarmSnap.applied_laser_mw, 0);
+    assert.equal(postDrainSnap.authority_epoch, armedEpoch + 1, "Stale epoch-bound rearm must NOT advance epoch");
+    assert.equal(postDrainSnap.motion_mode, "MOTION_INHIBITED", "Authority must remain inhibited after stale commands");
+    assert.notEqual(Math.round(postDrainSnap.intent_target_mm[0]), 14, "Stale fenced set_target must NOT overwrite target");
+    assert.equal(errors.length, 0, `Unexpected gateway errors during slow-reader acceptance test: ${JSON.stringify(errors)}`);
+
+    // 4. Fresh rearm bound to the NEW post-disarm epoch succeeds cleanly.
+    const postDisarmEpoch = postDrainSnap.authority_epoch;
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "slow-arm-2",
+        expected_boot_session: bootSession,
+        expected_epoch: postDisarmEpoch,
+      })
+    );
+    await sleep(850);
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "slow-arm-2",
+        expected_boot_session: bootSession,
+        expected_epoch: postDisarmEpoch,
+      })
+    );
+    const rearmed = await waitForPacket(
+      packets,
+      (p) => p.authority_epoch === postDisarmEpoch + 1 && p.motion_mode !== "MOTION_INHIBITED"
+    );
+    assert.equal(rearmed.boundary_breaches_count, 0);
+
+    ws.close();
+  } finally {
+    gwProc.kill("SIGTERM");
+    targetProc.kill("SIGTERM");
+    await new Promise((resolve) => proxyServer.close(resolve));
   }
 });

@@ -50,6 +50,11 @@ export function useAegisTelemetry() {
   const rearmTimerRef = useRef<number | null>(null);
   const authorityPhaseRef = useRef<OperatorAuthorityPhase>("HELD_CONFIRMED");
   const pendingRearmIdRef = useRef<string | null>(null);
+  const pendingRearmBeginFenceRef = useRef<{
+    requestId: string;
+    bootSession: string;
+    epoch: number;
+  } | null>(null);
   const rearmBaselineRef = useRef<{ bootSession: string; epoch: number; rejections: number } | null>(null);
   const disarmBaselineRef = useRef<{
     bootSession: string;
@@ -96,6 +101,7 @@ export function useAegisTelemetry() {
       rearmTimerRef.current = null;
     }
     pendingRearmIdRef.current = null;
+    pendingRearmBeginFenceRef.current = null;
     setPendingRearmId(null);
     setRearmNotice(notice);
   }, []);
@@ -633,14 +639,55 @@ export function useAegisTelemetry() {
     (payload: Record<string, unknown>) => {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        if (payload.cmd === "rearm" && typeof payload.request_id === "string") {
+        const wirePayload: Record<string, unknown> = { ...payload };
+        const snapNow = lastSnapshotRef.current;
+        const stampFence = (bootSession: string | undefined, epoch: number | undefined) => {
+          if (
+            wirePayload.expected_boot_session === undefined &&
+            typeof bootSession === "string" &&
+            /^0x[0-9A-Fa-f]{1,16}$/.test(bootSession) &&
+            BigInt(bootSession) !== 0n
+          ) {
+            wirePayload.expected_boot_session = bootSession;
+          }
+          if (
+            wirePayload.expected_epoch === undefined &&
+            typeof epoch === "number" &&
+            Number.isSafeInteger(epoch) &&
+            epoch >= 0
+          ) {
+            wirePayload.expected_epoch = epoch;
+          }
+        };
+
+        if (payload.cmd === "rearm_begin" && typeof payload.request_id === "string") {
+          if (snapNow) {
+            stampFence(snapNow.boot_session, snapNow.authority_epoch);
+            pendingRearmBeginFenceRef.current = {
+              requestId: payload.request_id,
+              bootSession: snapNow.boot_session,
+              epoch: snapNow.authority_epoch,
+            };
+          } else {
+            pendingRearmBeginFenceRef.current = null;
+          }
+        } else if (payload.cmd === "rearm" && typeof payload.request_id === "string") {
+          const beginFence =
+            pendingRearmBeginFenceRef.current?.requestId === payload.request_id
+              ? pendingRearmBeginFenceRef.current
+              : null;
           clearPendingRearm(null);
+          if (beginFence) {
+            stampFence(beginFence.bootSession, beginFence.epoch);
+          } else if (snapNow) {
+            stampFence(snapNow.boot_session, snapNow.authority_epoch);
+          }
           pendingRearmIdRef.current = payload.request_id;
-          rearmBaselineRef.current = lastSnapshotRef.current
+          rearmBaselineRef.current = snapNow
             ? {
-                bootSession: lastSnapshotRef.current.boot_session,
-                epoch: lastSnapshotRef.current.authority_epoch,
-                rejections: lastSnapshotRef.current.rearm_rejections_count ?? 0,
+                bootSession: snapNow.boot_session,
+                epoch: snapNow.authority_epoch,
+                rejections: snapNow.rearm_rejections_count ?? 0,
               }
             : null;
           setPendingRearmId(payload.request_id);
@@ -648,6 +695,7 @@ export function useAegisTelemetry() {
           rearmTimerRef.current = window.setTimeout(() => {
             rearmTimerRef.current = null;
             pendingRearmIdRef.current = null;
+            pendingRearmBeginFenceRef.current = null;
             rearmBaselineRef.current = null;
             setPendingRearmId(null);
             const curBoot = lastBootRef.current || "";
@@ -660,6 +708,10 @@ export function useAegisTelemetry() {
             setRearmNotice("Re-arm receipt timed out (authority state unconfirmed)");
             setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
           }, REARM_TIMEOUT_MS);
+        } else if (payload.cmd === "set_target" || payload.cmd === "set_planner_mode") {
+          if (snapNow) {
+            stampFence(snapNow.boot_session, snapNow.authority_epoch);
+          }
         } else if (payload.cmd === "disarm") {
           clearPendingRearm(null);
           rearmBaselineRef.current = null;
@@ -675,7 +727,7 @@ export function useAegisTelemetry() {
           clearPendingRearm(null);
           rearmBaselineRef.current = null;
         }
-        ws.send(JSON.stringify(payload));
+        ws.send(JSON.stringify(wirePayload));
         return true;
       }
       if (payload.cmd === "disarm" || payload.cmd === "rearm") {

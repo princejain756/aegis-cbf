@@ -1,8 +1,12 @@
 #ifndef AEGIS_PROTOCOL_H
 #define AEGIS_PROTOCOL_H
 
+#include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -288,9 +292,454 @@ typedef union {
     aegis_propose_reply_t reply;
 } aegis_intent_devctl_t;
 
+typedef enum {
+    AEGIS_CMD_INVALID = 0,
+    AEGIS_CMD_SET_TARGET = 1,
+    AEGIS_CMD_SET_PLANNER_MODE = 2,
+    AEGIS_CMD_FREEZE_PLANNER = 3,
+    AEGIS_CMD_RESUME_PLANNER = 4,
+    AEGIS_CMD_CRASH_DRIVER = 5,
+    AEGIS_CMD_RUN_SECPOL_EXPLOIT = 6,
+    AEGIS_CMD_DISARM = 7,
+    AEGIS_CMD_REARM_BEGIN = 8,
+    AEGIS_CMD_REARM = 9,
+    AEGIS_CMD_RESET_DEMO = 10,
+    AEGIS_CMD_SYNC_CLOCK = 11,
+    AEGIS_CMD_DROP_TELEMETRY = 12
+} aegis_cmd_kind_t;
+
 typedef struct {
-    char json_line[AEGIS_CMD_LINE_MAX];
+    uint32_t kind;
+    uint32_t planner_mode;
+    uint8_t  has_x;
+    uint8_t  has_y;
+    uint8_t  has_z;
+    uint8_t  has_planner_mode;
+    uint8_t  has_expected_epoch;
+    uint8_t  has_expected_boot_session;
+    uint8_t  reserved_flags[2];
+    double   x;
+    double   y;
+    double   z;
+    uint64_t expected_epoch;
+    uint64_t expected_boot_session;
+    char     request_id[64];
+    char     nonce[40];
+} aegis_parsed_cmd_t;
+
+typedef struct {
+    uint32_t           magic;
+    uint32_t           version;
+    aegis_parsed_cmd_t parsed;
+    char               json_line[AEGIS_CMD_LINE_MAX];
 } aegis_cmd_req_t;
+
+static inline bool aegis_double_is_finite(double v) {
+    return (v == v) && ((v - v) == 0.0);
+}
+
+static inline const char *aegis_json_skip_ws(const char *p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+        p++;
+    }
+    return p;
+}
+
+static inline const char *aegis_json_scan_string(
+    const char *p,
+    char *out,
+    size_t cap,
+    bool *escaped_or_truncated
+) {
+    if (!p || *p != '"') return NULL;
+    p++;
+    size_t i = 0u;
+    while (*p && *p != '"') {
+        unsigned char uc = (unsigned char)*p;
+        if (uc < 0x20u) return NULL;
+        if (*p == '\\') {
+            if (escaped_or_truncated) *escaped_or_truncated = true;
+            p++;
+            if (!*p) return NULL;
+            p++;
+            continue;
+        }
+        if (out && cap > 0u) {
+            if (i + 1u < cap) {
+                out[i++] = *p;
+            } else if (escaped_or_truncated) {
+                *escaped_or_truncated = true;
+            }
+        }
+        p++;
+    }
+    if (*p != '"') return NULL;
+    if (out && cap > 0u) out[i] = '\0';
+    return p + 1;
+}
+
+static inline const char *aegis_json_skip_value(const char *p) {
+    p = aegis_json_skip_ws(p);
+    if (!p || !*p) return NULL;
+    if (*p == '"') {
+        return aegis_json_scan_string(p, NULL, 0u, NULL);
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = aegis_json_scan_string(p, NULL, 0u, NULL);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                depth--;
+                p++;
+                if (depth == 0) return p;
+                continue;
+            }
+            p++;
+        }
+        return NULL;
+    }
+    const char *start = p;
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return (p > start) ? p : NULL;
+}
+
+static inline bool aegis_is_valid_token_str(const char *s, size_t max_len) {
+    if (!s || !s[0] || max_len == 0u) return false;
+    size_t len = 0u;
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        bool ok = ((c >= 'A' && c <= 'Z') ||
+                   (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') ||
+                   c == '_' || c == '-');
+        if (!ok) return false;
+        len++;
+        if (len > max_len) return false;
+    }
+    return len >= 1u;
+}
+
+static inline bool aegis_parse_hex_u64_str(const char *s, uint64_t *out) {
+    if (!s || !out) return false;
+    if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return false;
+    const char *digits = s + 2;
+    if (!*digits) return false;
+    size_t len = 0u;
+    uint64_t acc = 0u;
+    for (const char *p = digits; *p; p++) {
+        char c = *p;
+        uint64_t nib = 0u;
+        if (c >= '0' && c <= '9') {
+            nib = (uint64_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            nib = (uint64_t)(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            nib = (uint64_t)(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        len++;
+        if (len > 16u) return false;
+        acc = (acc << 4u) | nib;
+    }
+    if (acc == 0u) return false;
+    *out = acc;
+    return true;
+}
+
+static inline bool aegis_json_parse_strict_double(
+    const char *p,
+    double *out,
+    const char **end_out
+) {
+    if (!p || !out || !end_out) return false;
+    const char *scan = p;
+    if (*scan == '-') scan++;
+    if (*scan == '0') {
+        scan++;
+        if (*scan >= '0' && *scan <= '9') return false;
+    } else if (*scan >= '1' && *scan <= '9') {
+        while (*scan >= '0' && *scan <= '9') scan++;
+    } else {
+        return false;
+    }
+    if (*scan == '.') {
+        scan++;
+        if (*scan < '0' || *scan > '9') return false;
+        while (*scan >= '0' && *scan <= '9') scan++;
+    }
+    if (*scan == 'e' || *scan == 'E') {
+        scan++;
+        if (*scan == '+' || *scan == '-') scan++;
+        if (*scan < '0' || *scan > '9') return false;
+        while (*scan >= '0' && *scan <= '9') scan++;
+    }
+    char *str_end = NULL;
+    errno = 0;
+    double val = strtod(p, &str_end);
+    if (str_end != scan || errno == ERANGE || !aegis_double_is_finite(val)) {
+        return false;
+    }
+    *out = val;
+    *end_out = scan;
+    return true;
+}
+
+static inline bool aegis_json_parse_strict_u64(
+    const char *p,
+    uint64_t *out,
+    const char **end_out
+) {
+    if (!p || !out || !end_out) return false;
+    const char *scan = p;
+    if (*scan == '0') {
+        scan++;
+        if (*scan >= '0' && *scan <= '9') return false;
+    } else if (*scan >= '1' && *scan <= '9') {
+        while (*scan >= '0' && *scan <= '9') scan++;
+    } else {
+        return false;
+    }
+    if (*scan == '.' || *scan == 'e' || *scan == 'E') {
+        return false;
+    }
+    char *str_end = NULL;
+    errno = 0;
+    unsigned long long val = strtoull(p, &str_end, 10);
+    if (str_end != scan || errno == ERANGE) {
+        return false;
+    }
+    *out = (uint64_t)val;
+    *end_out = scan;
+    return true;
+}
+
+static inline bool aegis_cmd_supports_authority_fence(uint32_t kind) {
+    return kind == AEGIS_CMD_SET_TARGET ||
+           kind == AEGIS_CMD_SET_PLANNER_MODE ||
+           kind == AEGIS_CMD_REARM_BEGIN ||
+           kind == AEGIS_CMD_REARM;
+}
+
+static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool read_only) {
+    if (!cmd) return false;
+    if (cmd->kind < AEGIS_CMD_SET_TARGET || cmd->kind > AEGIS_CMD_DROP_TELEMETRY) {
+        return false;
+    }
+    if (read_only && cmd->kind != AEGIS_CMD_SYNC_CLOCK) {
+        return false;
+    }
+    if ((cmd->has_expected_epoch || cmd->has_expected_boot_session) &&
+        !aegis_cmd_supports_authority_fence(cmd->kind)) {
+        return false;
+    }
+    if (cmd->has_expected_boot_session && cmd->expected_boot_session == 0u) {
+        return false;
+    }
+    if (cmd->kind == AEGIS_CMD_SYNC_CLOCK) {
+        return aegis_is_valid_token_str(cmd->nonce, 32u);
+    }
+    if (cmd->kind == AEGIS_CMD_REARM_BEGIN || cmd->kind == AEGIS_CMD_REARM) {
+        return aegis_is_valid_token_str(cmd->request_id, 48u);
+    }
+    if (cmd->kind == AEGIS_CMD_SET_TARGET) {
+        return cmd->has_x && cmd->has_y && cmd->has_z &&
+               aegis_double_is_finite(cmd->x) &&
+               aegis_double_is_finite(cmd->y) &&
+               aegis_double_is_finite(cmd->z);
+    }
+    if (cmd->kind == AEGIS_CMD_SET_PLANNER_MODE) {
+        return cmd->has_planner_mode && cmd->planner_mode < AEGIS_PLANNER_MODE_COUNT;
+    }
+    return true;
+}
+
+static inline bool aegis_cmd_matches_fence(
+    const aegis_parsed_cmd_t *cmd,
+    uint64_t boot_session,
+    uint64_t authority_epoch
+) {
+    if (!cmd) return false;
+    if (cmd->has_expected_boot_session && cmd->expected_boot_session != boot_session) {
+        return false;
+    }
+    if (cmd->has_expected_epoch && cmd->expected_epoch != authority_epoch) {
+        return false;
+    }
+    return true;
+}
+
+static inline bool aegis_parse_operator_cmd_json(
+    const char *line,
+    bool read_only,
+    aegis_parsed_cmd_t *out
+) {
+    if (!line || !out) return false;
+    memset(out, 0, sizeof(*out));
+
+    bool has_cmd = false;
+    bool has_nonce = false;
+    bool has_request_id = false;
+    bool has_mode_str = false;
+    bool has_mode_id = false;
+    bool has_extra_non_nonce = false;
+    uint32_t mode_from_str = 0u;
+    uint32_t mode_from_id = 0u;
+
+    const char *p = aegis_json_skip_ws(line);
+    if (*p != '{') return false;
+    p = aegis_json_skip_ws(p + 1);
+    if (*p == '}') return false;
+
+    while (*p) {
+        char key[48];
+        bool key_bad = false;
+        p = aegis_json_scan_string(p, key, sizeof(key), &key_bad);
+        if (!p || key_bad) return false;
+        p = aegis_json_skip_ws(p);
+        if (*p != ':') return false;
+        p = aegis_json_skip_ws(p + 1);
+
+        if (strcmp(key, "cmd") == 0) {
+            if (has_cmd) return false;
+            has_cmd = true;
+            char cmd_str[48];
+            bool val_bad = false;
+            p = aegis_json_scan_string(p, cmd_str, sizeof(cmd_str), &val_bad);
+            if (!p || val_bad || cmd_str[0] == '\0') return false;
+            if (strcmp(cmd_str, "set_target") == 0) out->kind = AEGIS_CMD_SET_TARGET;
+            else if (strcmp(cmd_str, "set_planner_mode") == 0) out->kind = AEGIS_CMD_SET_PLANNER_MODE;
+            else if (strcmp(cmd_str, "freeze_planner") == 0) out->kind = AEGIS_CMD_FREEZE_PLANNER;
+            else if (strcmp(cmd_str, "resume_planner") == 0) out->kind = AEGIS_CMD_RESUME_PLANNER;
+            else if (strcmp(cmd_str, "crash_driver") == 0) out->kind = AEGIS_CMD_CRASH_DRIVER;
+            else if (strcmp(cmd_str, "run_secpol_exploit") == 0) out->kind = AEGIS_CMD_RUN_SECPOL_EXPLOIT;
+            else if (strcmp(cmd_str, "disarm") == 0) out->kind = AEGIS_CMD_DISARM;
+            else if (strcmp(cmd_str, "rearm_begin") == 0) out->kind = AEGIS_CMD_REARM_BEGIN;
+            else if (strcmp(cmd_str, "rearm") == 0) out->kind = AEGIS_CMD_REARM;
+            else if (strcmp(cmd_str, "reset_demo") == 0) out->kind = AEGIS_CMD_RESET_DEMO;
+            else if (strcmp(cmd_str, "sync_clock") == 0) out->kind = AEGIS_CMD_SYNC_CLOCK;
+            else if (strcmp(cmd_str, "drop_telemetry") == 0) out->kind = AEGIS_CMD_DROP_TELEMETRY;
+            else return false;
+        } else if (strcmp(key, "nonce") == 0) {
+            if (has_nonce) return false;
+            has_nonce = true;
+            bool val_bad = false;
+            p = aegis_json_scan_string(p, out->nonce, sizeof(out->nonce), &val_bad);
+            if (!p || val_bad || !aegis_is_valid_token_str(out->nonce, 32u)) return false;
+        } else if (strcmp(key, "request_id") == 0) {
+            has_extra_non_nonce = true;
+            if (has_request_id) return false;
+            has_request_id = true;
+            bool val_bad = false;
+            p = aegis_json_scan_string(p, out->request_id, sizeof(out->request_id), &val_bad);
+            if (!p || val_bad || !aegis_is_valid_token_str(out->request_id, 48u)) return false;
+        } else if (strcmp(key, "mode") == 0) {
+            has_extra_non_nonce = true;
+            if (has_mode_str) return false;
+            has_mode_str = true;
+            char mode_str[40];
+            bool val_bad = false;
+            p = aegis_json_scan_string(p, mode_str, sizeof(mode_str), &val_bad);
+            if (!p || val_bad) return false;
+            if (strcmp(mode_str, "mlp_resection") == 0) mode_from_str = AEGIS_MODE_MLP_RESECTION;
+            else if (strcmp(mode_str, "adversarial_shortcut") == 0) mode_from_str = AEGIS_MODE_ADVERSARIAL_SHORTCUT;
+            else if (strcmp(mode_str, "tangential_saturation") == 0) mode_from_str = AEGIS_MODE_TANGENTIAL_SATURATION;
+            else if (strcmp(mode_str, "stale_epoch_replay") == 0) mode_from_str = AEGIS_MODE_STALE_EPOCH_REPLAY;
+            else return false;
+        } else if (strcmp(key, "mode_id") == 0) {
+            has_extra_non_nonce = true;
+            if (has_mode_id) return false;
+            has_mode_id = true;
+            uint64_t mid = 0u;
+            const char *end = NULL;
+            if (!aegis_json_parse_strict_u64(p, &mid, &end) || mid >= AEGIS_PLANNER_MODE_COUNT) {
+                return false;
+            }
+            mode_from_id = (uint32_t)mid;
+            p = end;
+        } else if (strcmp(key, "x") == 0) {
+            has_extra_non_nonce = true;
+            if (out->has_x) return false;
+            out->has_x = 1u;
+            const char *end = NULL;
+            if (!aegis_json_parse_strict_double(p, &out->x, &end)) return false;
+            p = end;
+        } else if (strcmp(key, "y") == 0) {
+            has_extra_non_nonce = true;
+            if (out->has_y) return false;
+            out->has_y = 1u;
+            const char *end = NULL;
+            if (!aegis_json_parse_strict_double(p, &out->y, &end)) return false;
+            p = end;
+        } else if (strcmp(key, "z") == 0) {
+            has_extra_non_nonce = true;
+            if (out->has_z) return false;
+            out->has_z = 1u;
+            const char *end = NULL;
+            if (!aegis_json_parse_strict_double(p, &out->z, &end)) return false;
+            p = end;
+        } else if (strcmp(key, "expected_epoch") == 0) {
+            has_extra_non_nonce = true;
+            if (out->has_expected_epoch) return false;
+            out->has_expected_epoch = 1u;
+            const char *end = NULL;
+            if (!aegis_json_parse_strict_u64(p, &out->expected_epoch, &end)) return false;
+            p = end;
+        } else if (strcmp(key, "expected_boot_session") == 0) {
+            has_extra_non_nonce = true;
+            if (out->has_expected_boot_session) return false;
+            out->has_expected_boot_session = 1u;
+            char sess_str[32];
+            bool val_bad = false;
+            p = aegis_json_scan_string(p, sess_str, sizeof(sess_str), &val_bad);
+            if (!p || val_bad || !aegis_parse_hex_u64_str(sess_str, &out->expected_boot_session)) {
+                return false;
+            }
+        } else {
+            has_extra_non_nonce = true;
+            p = aegis_json_skip_value(p);
+            if (!p) return false;
+        }
+
+        p = aegis_json_skip_ws(p);
+        if (*p == ',') {
+            p = aegis_json_skip_ws(p + 1);
+            if (*p == '}' || !*p) return false;
+            continue;
+        }
+        if (*p == '}') {
+            p = aegis_json_skip_ws(p + 1);
+            if (*p != '\0') return false;
+            break;
+        }
+        return false;
+    }
+
+    if (!has_cmd) return false;
+    if (out->kind == AEGIS_CMD_SYNC_CLOCK && has_extra_non_nonce) return false;
+    if (out->kind == AEGIS_CMD_SET_PLANNER_MODE) {
+        if (has_mode_str && has_mode_id && mode_from_str != mode_from_id) return false;
+        if (has_mode_str) {
+            out->has_planner_mode = 1u;
+            out->planner_mode = mode_from_str;
+        } else if (has_mode_id) {
+            out->has_planner_mode = 1u;
+            out->planner_mode = mode_from_id;
+        } else {
+            return false;
+        }
+    }
+    return aegis_validate_parsed_cmd(out, read_only);
+}
 
 typedef struct {
     telemetry_snapshot_t base;

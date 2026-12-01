@@ -741,62 +741,95 @@ print(
     f"(min_clearance={pre_reset_min_clr:.3f}mm -> {post_reset_min_clr:.3f}mm)"
 )
 
-sync_nonce = "verify-qnx-sync-v28"
-sync_pre_seq = int(reset_snap["event_seq"])
-sync_pre_epoch = int(reset_snap["authority_epoch"])
-sync_t0 = time.monotonic()
-sock.sendall(f'{{"cmd":"sync_clock","nonce":"{sync_nonce}"}}\n'.encode("utf-8"))
-sync_snap = None
-for _ in range(45):
-    snap = read_qnx_snap()
-    sy = snap.get("sync") or {}
-    if sy.get("nonce") == sync_nonce:
-        sync_snap = snap
-        break
-sync_rtt_ms = (time.monotonic() - sync_t0) * 1000.0
-check(sync_snap is not None, "Live QNX sync_clock challenge did not echo nonce")
-check(
-    int(sync_snap["boot_session"], 16) == int(boot_session, 16),
-    f"Live QNX sync_clock boot_session mismatch: {sync_snap.get('boot_session')} != {boot_session}",
+pre_fence_ep = int(reset_snap["authority_epoch"])
+pre_fence_rej = int(reset_snap.get("rearm_rejections_count", 0))
+check(pre_fence_ep > 0, f"Expected positive post-reset authority_epoch before fence check, got {pre_fence_ep}")
+sock.sendall(
+    f'{{ "cmd" : "rearm_begin" , "request_id" : "qnx-stale-fence" , "expected_epoch" : 0 , "expected_boot_session" : "{boot_session}" }}\n'.encode("utf-8")
 )
-sync_elapsed = int(sync_snap["sync"]["elapsed_ms"])
-sync_snap_elapsed = int(sync_snap["elapsed_ms"])
-sync_target_age_ms = sync_snap_elapsed - sync_elapsed
-check(0 <= sync_elapsed <= sync_snap_elapsed, f"Invalid QNX sync.elapsed_ms={sync_elapsed} vs elapsed_ms={sync_snap_elapsed}")
-check(0 <= sync_target_age_ms <= 250, f"Gate 7b target-side age {sync_target_age_ms} ms exceeded 250 ms")
-check(0.0 <= sync_rtt_ms <= 250.0, f"Gate 7b sync_clock RTT {sync_rtt_ms:.1f} ms exceeded 250 ms")
-sync_post_seq = int(sync_snap["event_seq"])
-sync_post_epoch = int(sync_snap["authority_epoch"])
-check(sync_post_seq == sync_pre_seq, f"QNX sync_clock pushed event unexpectedly: {sync_pre_seq} -> {sync_post_seq}")
-check(sync_post_epoch == sync_pre_epoch, f"QNX sync_clock mutated authority_epoch: {sync_pre_epoch} -> {sync_post_epoch}")
-
-# Negative exact-dispatch verification: nonce containing reserved command name "drop_telemetry" must echo cleanly.
-drop_nonce = "drop_telemetry"
-drop_t0 = time.monotonic()
-sock.sendall(f'{{"cmd":"sync_clock","nonce":"{drop_nonce}"}}\n'.encode("utf-8"))
-drop_nonce_snap = None
+fence_snap = None
 for _ in range(45):
     snap = read_qnx_snap()
-    sy = snap.get("sync") or {}
-    if sy.get("nonce") == drop_nonce:
-        drop_nonce_snap = snap
+    if (
+        int(snap.get("rearm_rejections_count", 0)) >= pre_fence_rej + 1
+        and isinstance(snap.get("events"), list)
+        and any(ev.get("event") == "REARM_REJECTED" for ev in snap["events"])
+    ):
+        fence_snap = snap
         break
-drop_nonce_rtt_ms = (time.monotonic() - drop_t0) * 1000.0
-check(drop_nonce_snap is not None, "Live QNX sync_clock with reserved nonce='drop_telemetry' dropped or stalled telemetry")
-drop_target_age_ms = int(drop_nonce_snap["elapsed_ms"]) - int(drop_nonce_snap["sync"]["elapsed_ms"])
-check(0 <= drop_target_age_ms <= 250, f"Gate 7b reserved-nonce target age {drop_target_age_ms} ms exceeded 250 ms")
-check(0.0 <= drop_nonce_rtt_ms <= 250.0, f"Gate 7b reserved-nonce RTT {drop_nonce_rtt_ms:.1f} ms exceeded 250 ms")
-check(int(drop_nonce_snap["event_seq"]) == sync_pre_seq, "Gate 7b reserved-nonce mutated event_seq")
-check(int(drop_nonce_snap["authority_epoch"]) == sync_pre_epoch, "Gate 7b reserved-nonce mutated authority_epoch")
-
-sync_rtt_rounded = round(sync_rtt_ms, 1)
-drop_nonce_rtt_rounded = round(drop_nonce_rtt_ms, 1)
+check(fence_snap is not None, "Live QNX stale-epoch rearm_begin fence was not rejected as expected")
+check(int(fence_snap["authority_epoch"]) == pre_fence_ep, "Live QNX stale-epoch fence mutated authority_epoch")
+check(fence_snap["motion_mode"] == "MOTION_INHIBITED" and fence_snap["applied_laser_mw"] == 0, "Live QNX authority did not stay inhibited")
 print(
-    f"[PASS] Gate 7b: Live QNX sync_clock round-trip verified "
-    f"(session={boot_session}, nonce={sync_nonce}, sync_elapsed_ms={sync_elapsed}, "
-    f"snap_elapsed_ms={sync_snap_elapsed}, target_age_ms={sync_target_age_ms}, rtt_ms={sync_rtt_rounded:.1f}, "
-    f"event_seq={sync_pre_seq}->{sync_post_seq}, epoch={sync_pre_epoch}->{sync_post_epoch}, "
-    f"reserved_nonce_rtt_ms={drop_nonce_rtt_rounded:.1f})"
+    f"[PASS] live_qnx_epoch_fence: session={boot_session} stale_expected_epoch=0 "
+    f"cur_epoch={pre_fence_ep} rejections={pre_fence_rej}->{fence_snap['rearm_rejections_count']}"
+)
+
+
+def run_qnx_sync_probe(probe_kind, nonce, send_spaced_json=False):
+    pre_snap = read_qnx_snap()
+    pre_seq = int(pre_snap["event_seq"])
+    pre_ep = int(pre_snap["authority_epoch"])
+    t0 = time.monotonic()
+    if send_spaced_json:
+        payload = f'{{ "cmd" : "sync_clock" , "nonce" : "{nonce}" }}\n'
+    else:
+        payload = f'{{"cmd":"sync_clock","nonce":"{nonce}"}}\n'
+    sock.sendall(payload.encode("utf-8"))
+    matched = None
+    for _ in range(45):
+        snap = read_qnx_snap()
+        sy = snap.get("sync") or {}
+        if sy.get("nonce") == nonce:
+            matched = snap
+            break
+    rtt_ms = (time.monotonic() - t0) * 1000.0
+    check(matched is not None, f"Live QNX sync_clock ({probe_kind}, nonce={nonce}) did not echo nonce")
+    snap_boot = matched.get("boot_session") or ""
+    check(
+        int(snap_boot, 16) == int(boot_session, 16),
+        f"Live QNX sync_clock ({probe_kind}) boot_session mismatch: {snap_boot} != {boot_session}",
+    )
+    sy_el = int(matched["sync"]["elapsed_ms"])
+    sn_el = int(matched["elapsed_ms"])
+    tgt_age = sn_el - sy_el
+    check(0 <= sy_el <= sn_el, f"Invalid QNX {probe_kind} sync.elapsed_ms={sy_el} vs elapsed_ms={sn_el}")
+    check(0 <= tgt_age <= 250, f"Gate 7b {probe_kind} target-side age {tgt_age} ms exceeded 250 ms")
+    check(0.0 <= rtt_ms <= 250.0, f"Gate 7b {probe_kind} sync_clock RTT {rtt_ms:.1f} ms exceeded 250 ms")
+    post_seq = int(matched["event_seq"])
+    post_ep = int(matched["authority_epoch"])
+    check(post_seq == pre_seq, f"QNX {probe_kind} sync_clock mutated event_seq: {pre_seq} -> {post_seq}")
+    check(post_ep == pre_ep, f"QNX {probe_kind} sync_clock mutated authority_epoch: {pre_ep} -> {post_ep}")
+    return {
+        "kind": probe_kind,
+        "boot_session": snap_boot,
+        "nonce": nonce,
+        "sync_elapsed_ms": sy_el,
+        "snap_elapsed_ms": sn_el,
+        "target_age_ms": tgt_age,
+        "rtt_ms": round(rtt_ms, 1),
+        "pre_event_seq": pre_seq,
+        "post_event_seq": post_seq,
+        "pre_epoch": pre_ep,
+        "post_epoch": post_ep,
+    }
+
+
+probe_standard = run_qnx_sync_probe("standard", "verify-qnx-sync-v29", False)
+probe_reserved = run_qnx_sync_probe("reserved_nonce", "drop_telemetry", True)
+
+print(
+    "[PASS] Gate 7b: Live QNX sync_clock probes verified | "
+    f"standard(session={probe_standard['boot_session']}, nonce={probe_standard['nonce']}, "
+    f"sync_elapsed_ms={probe_standard['sync_elapsed_ms']}, snap_elapsed_ms={probe_standard['snap_elapsed_ms']}, "
+    f"target_age_ms={probe_standard['target_age_ms']}, rtt_ms={probe_standard['rtt_ms']:.1f}, "
+    f"event_seq={probe_standard['pre_event_seq']}->{probe_standard['post_event_seq']}, "
+    f"epoch={probe_standard['pre_epoch']}->{probe_standard['post_epoch']}) | "
+    f"reserved_nonce(session={probe_reserved['boot_session']}, nonce={probe_reserved['nonce']}, "
+    f"sync_elapsed_ms={probe_reserved['sync_elapsed_ms']}, snap_elapsed_ms={probe_reserved['snap_elapsed_ms']}, "
+    f"target_age_ms={probe_reserved['target_age_ms']}, rtt_ms={probe_reserved['rtt_ms']:.1f}, "
+    f"event_seq={probe_reserved['pre_event_seq']}->{probe_reserved['post_event_seq']}, "
+    f"epoch={probe_reserved['pre_epoch']}->{probe_reserved['post_epoch']})"
 )
 
 if json_out:
@@ -847,17 +880,7 @@ if json_out:
         "reset_demo_min_h_before": pre_reset_min_h,
         "reset_demo_min_h_after": post_reset_min_h,
         "reset_demo_min_preserved": True,
-        "gate7b_nonce": sync_nonce,
-        "gate7b_sync_elapsed_ms": sync_elapsed,
-        "gate7b_snap_elapsed_ms": sync_snap_elapsed,
-        "gate7b_target_age_ms": sync_target_age_ms,
-        "gate7b_rtt_ms": sync_rtt_rounded,
-        "gate7b_pre_event_seq": sync_pre_seq,
-        "gate7b_post_event_seq": sync_post_seq,
-        "gate7b_pre_epoch": sync_pre_epoch,
-        "gate7b_post_epoch": sync_post_epoch,
-        "gate7b_reserved_nonce_rtt_ms": drop_nonce_rtt_rounded,
-        "gate7b_reserved_nonce_ok": True,
+        "gate7b_probes": [probe_standard, probe_reserved],
         "all_gates_passed": True,
     }
     with open(json_out, "w", encoding="utf-8") as jf:

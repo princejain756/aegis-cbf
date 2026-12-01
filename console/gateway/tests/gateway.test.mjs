@@ -720,3 +720,101 @@ test("startGateway fails closed and destroys upstream socket on sustained upstre
     await wss.shutdown();
   }
 });
+
+test("validateCommandMessage and startGateway enforce authority fence fields and disarm queue preemption (P1-V28-01)", async () => {
+  const validRearm = validateCommandMessage(
+    JSON.stringify({
+      cmd: "rearm",
+      request_id: "fence-1",
+      expected_epoch: 2,
+      expected_boot_session: "0x1AC4D78F6EF27",
+    })
+  );
+  assert.equal(validRearm.ok, true);
+  assert.deepEqual(JSON.parse(validRearm.line), {
+    cmd: "rearm",
+    request_id: "fence-1",
+    expected_epoch: 2,
+    expected_boot_session: "0x1AC4D78F6EF27",
+  });
+
+  assert.deepEqual(
+    validateCommandMessage(JSON.stringify({ cmd: "rearm_begin", request_id: "f1", expected_epoch: -1 })),
+    { ok: false, reason: "invalid_expected_epoch" }
+  );
+  assert.deepEqual(
+    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: 1, y: 2, z: 3, expected_boot_session: "0x0" })),
+    { ok: false, reason: "invalid_expected_boot_session" }
+  );
+
+  const upstreamWrites = [];
+  let sockWritableLen = 0;
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  Object.defineProperty(stubSock, "writableLength", {
+    configurable: true,
+    get: () => sockWritableLen,
+  });
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+  };
+  stubSock.write = (data, cb) => {
+    upstreamWrites.push(String(data).trim());
+    sockWritableLen += Buffer.byteLength(String(data), "utf8");
+    if (cb) queueMicrotask(() => cb(null));
+    return false;
+  };
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    maxUpstreamBufferedBytes: 16,
+    maxUpstreamHardBytes: 4096,
+    maxUpstreamStallMs: 5000,
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const client = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+    await new Promise((resolve, reject) => {
+      client.once("open", resolve);
+      client.once("error", reject);
+    });
+
+    const errors = [];
+    client.on("message", (b) => errors.push(JSON.parse(b.toString("utf8"))));
+
+    // Put socket under backpressure, queue rearm_begin + rearm, then send disarm.
+    client.send(JSON.stringify({ cmd: "freeze_planner" }));
+    client.send(JSON.stringify({ cmd: "rearm_begin", request_id: "q-rearm", expected_epoch: 1 }));
+    client.send(JSON.stringify({ cmd: "rearm", request_id: "q-rearm", expected_epoch: 1 }));
+    client.send(JSON.stringify({ cmd: "disarm" }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(upstreamWrites.length, 2);
+    assert.equal(JSON.parse(upstreamWrites[1]).cmd, "disarm");
+    const preempted = errors.filter((m) => m.gateway_error === "disarm_preempted").map((m) => m.cmd);
+    assert.deepEqual(preempted.sort(), ["rearm", "rearm_begin"]);
+
+    client.close();
+  } finally {
+    await wss.shutdown();
+  }
+});

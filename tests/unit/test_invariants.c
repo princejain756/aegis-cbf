@@ -543,6 +543,62 @@ static void test_continuous_swept_clearance_dense_audit(void) {
            breaches);
 }
 
+/* Suite 13: Canonical JSON command parser differential and fail-closed rejection checks */
+static void test_canonical_command_parser_differential(void) {
+    aegis_parsed_cmd_t a, b;
+
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\"}", false, &a));
+    assert(aegis_parse_operator_cmd_json(" { \t\"cmd\"\n : \"disarm\"\r } ", false, &b));
+    assert(a.kind == AEGIS_CMD_DISARM && memcmp(&a, &b, sizeof(a)) == 0);
+    assert(aegis_validate_parsed_cmd(&a, false));
+    assert(!aegis_validate_parsed_cmd(&a, true));
+
+    assert(aegis_parse_operator_cmd_json(
+        "{\"cmd\":\"set_target\",\"x\":1.5,\"y\":-2.25,\"z\":0.5,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
+        false, &a));
+    assert(aegis_parse_operator_cmd_json(
+        " { \"expected_boot_session\" : \"0x1AC4D78F6EF27\" , \"z\" : 5.0e-1 , \"cmd\" : \"set_target\" , \"y\" : -2.25 , \"expected_epoch\" : 4 , \"x\" : 1.5 } ",
+        false, &b));
+    assert(a.kind == AEGIS_CMD_SET_TARGET && memcmp(&a, &b, sizeof(a)) == 0);
+    assert(aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u));
+    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 5u));
+    assert(!aegis_cmd_matches_fence(&a, 0x2ULL, 4u));
+
+    assert(aegis_parse_operator_cmd_json(
+        "{\"cmd\":\"rearm\",\"request_id\":\"op-12\",\"expected_epoch\":2,\"expected_boot_session\":\"0xABCDEF\"}",
+        false, &a));
+    assert(aegis_parse_operator_cmd_json(
+        "\t{\"request_id\"\t:\t\"op-12\",\n\"expected_epoch\" : 2 , \"cmd\" : \"rearm\" , \"expected_boot_session\" : \"0xABCDEF\"}\n",
+        false, &b));
+    assert(a.kind == AEGIS_CMD_REARM && memcmp(&a, &b, sizeof(a)) == 0);
+
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\"}", false, &a));
+    assert(aegis_parse_operator_cmd_json("{\"mode\":\"adversarial_shortcut\",\"mode_id\":1,\"cmd\":\"set_planner_mode\"}", false, &b));
+    assert(a.kind == AEGIS_CMD_SET_PLANNER_MODE && memcmp(&a, &b, sizeof(a)) == 0);
+
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"drop_telemetry\"}", true, &a));
+    assert(aegis_parse_operator_cmd_json(" { \"nonce\" : \"drop_telemetry\" , \"cmd\" : \"sync_clock\" } ", true, &b));
+    assert(a.kind == AEGIS_CMD_SYNC_CLOCK && memcmp(&a, &b, sizeof(a)) == 0);
+
+    /* Fail-closed negative cases */
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\"} trailing", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"cmd\":\"disarm\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":true,\"z\":0}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":-1}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1.5}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_boot_session\":\"1234\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_boot_session\":\"0x0\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_mode\",\"mode\":\"mlp_resection\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"mode_id\":1}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"n1\",\"expected_epoch\":0}", true, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"n1\",\"extra\":1}", true, &a));
+
+    printf("[PASS] test_canonical_command_parser_differential: compact_vs_spaced=OK fences=OK negative_14=OK\n");
+}
+
 int main(void) {
     test_cbf_50k_bifurcation_and_shaft_strict();
     test_held_state_full_cardiac_cycle();
@@ -556,6 +612,7 @@ int main(void) {
     test_cbf_exact_2constraint_qp_kkt();
     test_driver_actuation_bounds_defense_in_depth();
     test_continuous_swept_clearance_dense_audit();
+    test_canonical_command_parser_differential();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }
