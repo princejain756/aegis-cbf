@@ -84,20 +84,32 @@ export function AuthorityCard({
   /* Disarm stays available whenever operator command link is active */
   const canDisarm = wsConnected && !!snapshot && snapshot.motion_mode !== "MOTION_INHIBITED";
 
-  /* 500ms post-grant guard lockout prevents accidental hold-release bounce disarm */
-  const [rearmGuard, setRearmGuard] = useState(false);
-  const prevInhibitedRef = useRef(isInhibited);
+  /* Suppress only the originating re-arm release bounce without locking out fresh disarm clicks */
+  const awaitingRearmReleaseRef = useRef<boolean>(false);
   useEffect(() => {
-    let guardTimer: number | null = null;
-    if (prevInhibitedRef.current && !isInhibited) {
-      setRearmGuard(true);
-      guardTimer = window.setTimeout(() => setRearmGuard(false), 500);
-    }
-    prevInhibitedRef.current = isInhibited;
-    return () => {
-      if (guardTimer !== null) window.clearTimeout(guardTimer);
+    let clearTimer: number | null = null;
+    const scheduleClear = () => {
+      if (!awaitingRearmReleaseRef.current) return;
+      if (clearTimer !== null) window.clearTimeout(clearTimer);
+      clearTimer = window.setTimeout(() => {
+        awaitingRearmReleaseRef.current = false;
+        clearTimer = null;
+      }, 0);
     };
-  }, [isInhibited]);
+    window.addEventListener("pointerup", scheduleClear, true);
+    window.addEventListener("mouseup", scheduleClear, true);
+    window.addEventListener("pointercancel", scheduleClear, true);
+    window.addEventListener("keyup", scheduleClear, true);
+    window.addEventListener("blur", scheduleClear, true);
+    return () => {
+      if (clearTimer !== null) window.clearTimeout(clearTimer);
+      window.removeEventListener("pointerup", scheduleClear, true);
+      window.removeEventListener("mouseup", scheduleClear, true);
+      window.removeEventListener("pointercancel", scheduleClear, true);
+      window.removeEventListener("keyup", scheduleClear, true);
+      window.removeEventListener("blur", scheduleClear, true);
+    };
+  }, []);
 
   useEffect(() => {
     const hardInvalid =
@@ -127,6 +139,7 @@ export function AuthorityCard({
   const startHold = useCallback(() => {
     if (!canRearm || holdStartRef.current !== null) return;
     holdStartRef.current = performance.now();
+    awaitingRearmReleaseRef.current = true;
     firedRef.current = false;
     const reqId = `rearm-${Date.now().toString(36)}`;
     pendingReqIdRef.current = reqId;
@@ -446,8 +459,19 @@ export function AuthorityCard({
                 key="disarm-cta"
                 type="button"
                 data-testid="disarm-button"
-                disabled={!canDisarm || rearmGuard}
-                onClick={onDisarm}
+                disabled={!canDisarm}
+                onPointerDown={() => {
+                  awaitingRearmReleaseRef.current = false;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === " " || e.code === "Space" || e.key === "Enter") {
+                    awaitingRearmReleaseRef.current = false;
+                  }
+                }}
+                onClick={() => {
+                  if (awaitingRearmReleaseRef.current) return;
+                  onDisarm();
+                }}
                 className="hardware-switch w-full h-[38px] rounded-md px-3 flex items-center justify-between text-[12px] font-semibold bg-[#991B1B]/10 text-[#7F1D1D] border-[1.5px] border-[#991B1B]/70 hover:bg-[#991B1B]/18 dark:bg-[#EE8A82]/16 dark:text-[#FFE4E1] dark:border-[#F87171]/80 dark:hover:bg-[#EE8A82]/24 cursor-pointer transition-colors disabled:opacity-45"
               >
                 <span className="truncate">Disarm stage &amp; laser</span>

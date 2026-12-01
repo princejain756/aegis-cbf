@@ -162,16 +162,17 @@ PY
   node --test "$ROOT_DIR/console/gateway/tests/gateway.test.mjs"
   node --test "$ROOT_DIR/console/gateway/tests/e2e_behavior.test.mjs"
 
-  echo "[verify-gates] (5/6) Verifying frontend TypeScript build and truthContract tests..."
+  echo "[verify-gates] (5/6) Verifying frontend TypeScript build, truthContract, and Playwright disarm regression tests..."
   (
     cd "$ROOT_DIR/console/web"
     npx tsc --noEmit
     npm run build
     node --experimental-strip-types --test tests/truthContract.test.mjs
+    node --test tests/operatorDisarm.spec.mjs
   )
   if [[ "$SKIP_EVIDENCE" -eq 0 ]]; then
-    echo "[verify-gates] (6/6) Verifying cryptographic evidence manifest, session binding, and tamper rejection..."
-    "$ROOT_DIR/scripts/verify-evidence.sh"
+    echo "[verify-gates] (6/6) Verifying cryptographic evidence manifest, console/dist provenance, session binding, and tamper rejection..."
+    "$ROOT_DIR/scripts/verify-evidence.sh" --check-dist
     "$ROOT_DIR/scripts/verify-evidence.sh" --self-test
   else
     echo "[verify-gates] (6/6) Skipping verify-evidence (--skip-evidence set)."
@@ -272,6 +273,12 @@ if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_sna
     sock.sendall(b'{"cmd":"disarm"}\n{"cmd":"set_planner_mode","mode":"mlp_resection"}\n')
     for _ in range(45):
         cand = json.loads(stream.readline())
+        check(
+            "invalid_mode_rejections" in cand
+            and type(cand["invalid_mode_rejections"]) is int
+            and cand["invalid_mode_rejections"] == 0,
+            f"Invalid or non-zero invalid_mode_rejections during baseline normalization: {cand.get('invalid_mode_rejections')!r}",
+        )
         if cand["motion_mode"] == "MOTION_INHIBITED" and cand["applied_laser_mw"] == 0 and cand["planner_mode"] == 0:
             boot_snap = cand
             break
@@ -627,8 +634,19 @@ drv_pid_new = held_snap["driver_pid"]
 pre_mw = armed_snap["applied_laser_mw"]
 pre_wdog = run_cmd(f"slog2info | grep -c 'aegis_drv_pci.{drv_pid_new}.*AUTONOMOUS_LEASE_INHIBIT' || true", 0.7)
 pre_cnt = max([int(x) for x in pre_wdog.splitlines() if x.strip().isdigit()] + [0])
+stop5b_rc = None
+cont5b_rc = None
+obs_5b_state = ""
 try:
-    run_cmd(f"kill -STOP {arb_pid}", 0.5)
+    stop5b_out = run_cmd(f"kill -STOP {arb_pid}; echo STOP5B_RC=$?", 0.5)
+    check("STOP5B_RC=0" in stop5b_out, f"Gate 5b SIGSTOP failed on safety_arbiter pid={arb_pid}:\n{stop5b_out}")
+    stop5b_rc = 0
+    arb_state_out = run_cmd(f"pidin -p {arb_pid} -F '%a %b %J %N'", 0.8)
+    check(
+        str(arb_pid) in arb_state_out and "STOPPED" in arb_state_out,
+        f"Gate 5b expected safety_arbiter pid={arb_pid} in STOPPED state in pidin:\n{arb_state_out}",
+    )
+    obs_5b_state = "STOPPED"
     time.sleep(0.55)
     post_wdog = run_cmd(f"slog2info | grep -c 'aegis_drv_pci.{drv_pid_new}.*AUTONOMOUS_LEASE_INHIBIT' || true", 0.8)
     post_cnt = max([int(x) for x in post_wdog.splitlines() if x.strip().isdigit()] + [0])
@@ -636,7 +654,9 @@ try:
     check(post_cnt > pre_cnt and f"aegis_drv_pci.{drv_pid_new}" in wdog_line, \
         f"Gate 5b failed: no new PID-scoped AUTONOMOUS_LEASE_INHIBIT event (pre={pre_cnt}, post={post_cnt}):\n{wdog_line}")
 finally:
-    run_cmd(f"kill -CONT {arb_pid}", 0.5)
+    cont5b_out = run_cmd(f"kill -CONT {arb_pid}; echo CONT5B_RC=$?", 0.5)
+check("CONT5B_RC=0" in cont5b_out, f"Gate 5b SIGCONT failed on safety_arbiter pid={arb_pid}:\n{cont5b_out}")
+cont5b_rc = 0
 post_wdog_ok = False
 for _ in range(60):
     snap = read_qnx_snap()
@@ -644,7 +664,10 @@ for _ in range(60):
         post_wdog_ok = True
         break
 check(post_wdog_ok, "Gate 5b failed: arbiter did not confirm 0 mW inhibit after SIGCONT")
-print(f"[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid={drv_pid_new}) inhibited {pre_mw} mW -> 0 mW while safety_arbiter pid={arb_pid} was SIGSTOPped")
+print(
+    f"[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid={drv_pid_new}) inhibited {pre_mw} mW -> 0 mW "
+    f"while safety_arbiter pid={arb_pid} was SIGSTOPped (stop_rc={stop5b_rc}, state={obs_5b_state}, cont_rc={cont5b_rc})"
+)
 
 if json_out:
     out_dir = os.path.dirname(os.path.abspath(json_out))
@@ -680,6 +703,9 @@ if json_out:
         "gate5b_arbiter_pid": arb_pid,
         "gate5b_pre_laser_mw": pre_mw,
         "gate5b_post_laser_mw": 0,
+        "gate5b_stop_rc": stop5b_rc,
+        "gate5b_observed_state": obs_5b_state,
+        "gate5b_cont_rc": cont5b_rc,
         "all_gates_passed": True,
     }
     with open(json_out, "w", encoding="utf-8") as jf:

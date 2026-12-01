@@ -310,6 +310,8 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
 
   assert.equal(authority.includes('key="disarm-cta"'), true);
   assert.equal(authority.includes('key="rearm-cta"'), true);
+  assert.equal(authority.includes("rearmGuard"), false);
+  assert.equal(chart.includes("10s sample min"), true);
   assert.equal(authority.includes("wsConnected"), true);
   assert.equal(authority.includes("hold active"), false);
   assert.equal(chart.includes(': "0 mW"'), false);

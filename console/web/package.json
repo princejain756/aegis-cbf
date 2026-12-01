@@ -23,6 +23,7 @@
     "@types/react-dom": "^19.1.2",
     "@types/three": "^0.175.0",
     "@vitejs/plugin-react": "^4.4.1",
+    "playwright": "1.65.1",
     "tailwindcss": "^4.1.4",
     "typescript": "^7.0.2"
   }

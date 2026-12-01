@@ -550,12 +550,12 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
           ctx.closePath();
           ctx.stroke();
           ctx.fill();
-          const minTxt = `min ${formatMarginMm(minSampleVal)}`;
+          const minTxt = `10s sample min ${formatMarginMm(minSampleVal)}`;
           ctx.font = '600 9.5px "Geist Mono", ui-monospace, monospace';
           const twM = ctx.measureText(minTxt).width + 6;
           const thM = 13;
-          const placeRight = mx <= padL + plotW - 84;
-          const rxM = placeRight ? mx + 5 : mx - 5 - twM;
+          const placeRight = mx <= padL + plotW - (twM + 10);
+          const rxM = Math.max(padL + 2, Math.min(padL + plotW - twM - 2, placeRight ? mx + 5 : mx - 5 - twM));
           const ryM = Math.max(l2Top + 2, my - thM - 3);
           ctx.fillStyle = bg;
           ctx.beginPath();

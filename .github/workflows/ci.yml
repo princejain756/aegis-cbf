@@ -23,7 +23,7 @@ jobs:
       - name: Install gateway and web dependencies
         run: |
           cd console/gateway && npm ci
-          cd ../web && npm ci
+          cd ../web && npm ci && npx playwright install chromium --with-deps
 
       - name: Run full host invariant, daemon, WS security, and UI truth-contract gates
         run: ./scripts/verify-gates.sh --mode host

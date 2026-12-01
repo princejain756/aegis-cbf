@@ -1,30 +1,68 @@
 #!/usr/bin/env node
 /**
  * Atomic UI + QNX WebSocket telemetry evidence capture for AEGIS-CBF.
- * Intended to execute via `$HOME/.local/bin/ego-lock ego-browser nodejs < scripts/capture-evidence.mjs`.
- * Freezes browser WS packet delivery briefly during each PNG screenshot and asserts
- * pre-screenshot DOM === post-screenshot DOM === delivered QNX telemetry packet.
+ * Runs cleanly under standard Node.js using pinned Playwright Chromium:
+ *   node scripts/capture-evidence.mjs [--config /path/to/config.json]
+ * Synchronously locks browser WS packet delivery per frame during each PNG screenshot
+ * and asserts pre-screenshot DOM === post-screenshot DOM === delivered QNX telemetry packet.
  */
 
 const fs = await import("node:fs/promises");
 const net = await import("node:net");
 const path = await import("node:path");
+const { pathToFileURL } = await import("node:url");
+
+const argv = process.argv.slice(2);
+let cliConfigPath = "";
+for (let i = 0; i < argv.length; i += 1) {
+  const arg = argv[i];
+  if (arg === "-h" || arg === "--help") {
+    console.log(`Usage: node scripts/capture-evidence.mjs [--config <path>] [--help]
+
+Captures 3 atomic 1440x900 PNGs and docs/evidence/unified-telemetry-snapshots.json
+against a live QNX 8.0 target + local gateway + console/web server.
+
+Config JSON / environment variables:
+  repoRoot               / AEGIS_OUT_DIR     Repository root (default: cwd or parent of scripts/)
+  webUrl                 / AEGIS_WEB_URL     Console web URL (default: http://127.0.0.1:4173)
+  wsUrl                  / AEGIS_WS_URL      Gateway WS URL (default: ws://127.0.0.1:8081)
+  serialHost             / AEGIS_SERIAL_HOST QNX serial host (default: 127.0.0.1)
+  serialPort             / AEGIS_SERIAL_PORT QNX serial port (default: 22223)
+  chromiumExecutablePath / CHROMIUM_PATH     Optional custom Chromium binary path`);
+    process.exit(0);
+  }
+  if (arg === "--config") {
+    cliConfigPath = argv[i + 1] || "";
+    i += 1;
+  } else {
+    console.error(`Unknown argument: ${arg}`);
+    process.exit(2);
+  }
+}
 
 let fileCfg = {};
+const cfgPath = cliConfigPath || process.env.AEGIS_CAPTURE_CONFIG || "/tmp/aegis_capture_config.json";
 try {
-  fileCfg = JSON.parse(await fs.readFile("/tmp/aegis_capture_config.json", "utf8"));
-} catch {
+  fileCfg = JSON.parse(await fs.readFile(cfgPath, "utf8"));
+} catch (err) {
+  if (cliConfigPath) {
+    throw new Error(`Failed reading --config ${cliConfigPath}: ${err.message}`);
+  }
   fileCfg = {};
 }
 
-const REPO_ROOT = fileCfg.repoRoot || process.env.AEGIS_OUT_DIR || process.cwd();
+const DEFAULT_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const REPO_ROOT = fileCfg.repoRoot || process.env.AEGIS_OUT_DIR || DEFAULT_ROOT;
 const WEB_URL = fileCfg.webUrl || process.env.AEGIS_WEB_URL || "http://127.0.0.1:4173";
 const WS_URL = fileCfg.wsUrl || process.env.AEGIS_WS_URL || "ws://127.0.0.1:8081";
 const SERIAL_HOST = fileCfg.serialHost || process.env.AEGIS_SERIAL_HOST || "127.0.0.1";
 const SERIAL_PORT = Number(fileCfg.serialPort || process.env.AEGIS_SERIAL_PORT || 22223);
-const WS_MODULE_URL = `file://${path.join(REPO_ROOT, "console/gateway/node_modules/ws/wrapper.mjs")}`;
+const CHROMIUM_EXECUTABLE_PATH = fileCfg.chromiumExecutablePath || process.env.CHROMIUM_PATH || "";
+const WS_MODULE_URL = pathToFileURL(path.join(REPO_ROOT, "console/gateway/node_modules/ws/wrapper.mjs")).href;
+const PW_MODULE_URL = pathToFileURL(path.join(REPO_ROOT, "console/web/node_modules/playwright/index.mjs")).href;
 
 const { WebSocket } = await import(WS_MODULE_URL);
+const { chromium } = await import(PW_MODULE_URL);
 
 const WS_INTERCEPTOR_SOURCE = `(() => {
   if (window.__aegisCaptureBridge) return;
@@ -267,9 +305,7 @@ async function waitForWsCondition(state, pred, desc, timeoutMs = 15000) {
 async function ensureDark(page, wantDark) {
   const isDark = await page.evaluate(() => document.documentElement.classList.contains("dark"));
   if (isDark !== wantDark) {
-    await page.click('[data-testid="theme-toggle"]', {
-      label: wantDark ? "Switch to Dark room theme" : "Switch to Daylight theme",
-    });
+    await page.click('[data-testid="theme-toggle"]');
     await page.waitForFunction(
       (expected) => document.documentElement.classList.contains("dark") === expected,
       wantDark,
@@ -337,6 +373,10 @@ const READ_DOM_AND_PACKET_FN = () => {
       drawer_revoked_epoch: txt('[data-testid="drawer-revoked-epoch"]'),
       drawer_epoch_chain: txt('[data-testid="drawer-epoch-chain"]'),
       drawer_plan_act_seq: txt('[data-testid="drawer-plan-act-seq"]'),
+      disarm_button_disabled: (() => {
+        const b = q('[data-testid="disarm-button"]');
+        return b ? Boolean(b.disabled) : null;
+      })(),
       theme: document.documentElement.classList.contains("dark") ? "dark_room" : "daylight",
       viewport_width: window.innerWidth,
       viewport_height: window.innerHeight,
@@ -368,6 +408,11 @@ async function captureAtomicFrame(page, pngRel, label, predCfg) {
 
       if (!matchesShotPredicateNode(packet, predCfg.kind)) {
         lastErr = new Error(`${label} attempt ${attempt}: locked packet failed Node predicate check`);
+        continue;
+      }
+
+      if ((predCfg.kind === "shot1" || predCfg.kind === "shot3") && domBefore.disarm_button_disabled !== false) {
+        lastErr = new Error(`${label} attempt ${attempt}: disarm-button was disabled on active frame`);
         continue;
       }
 
@@ -436,7 +481,8 @@ async function captureAtomicFrame(page, pngRel, label, predCfg) {
   throw lastErr || new Error(`${label}: exhausted atomic capture retries`);
 }
 
-let task = null;
+let browser = null;
+let context = null;
 let wsCmd = null;
 try {
   wsCmd = await openCommandWs();
@@ -460,18 +506,16 @@ try {
     );
   }
 
-  task = await taskSpace("aegis-v19-capture");
-  const page = task.page("p1");
-  await page.cdp("Page.enable");
-  await page.cdp("Emulation.setDeviceMetricsOverride", {
-    width: 1440,
-    height: 900,
+  browser = await chromium.launch({
+    headless: true,
+    ...(CHROMIUM_EXECUTABLE_PATH ? { executablePath: CHROMIUM_EXECUTABLE_PATH } : {}),
+  });
+  context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
-    mobile: false,
   });
-  await page.cdp("Page.addScriptToEvaluateOnNewDocument", {
-    source: WS_INTERCEPTOR_SOURCE,
-  });
+  await context.addInitScript(WS_INTERCEPTOR_SOURCE);
+  const page = await context.newPage();
 
   await page.goto(WEB_URL);
   await page.waitForSelector('[data-testid="authority-card"]', { timeout: 15000 });
@@ -484,9 +528,9 @@ try {
 
   // Shot 1: Swiss Ceramic Daylight - armed active CBF projection.
   await ensureDark(page, false);
-  wsCmd.send({ cmd: "rearm_begin", request_id: "v19-cap-1" });
+  wsCmd.send({ cmd: "rearm_begin", request_id: "cap-rearm-1" });
   await sleep(1050);
-  wsCmd.send({ cmd: "rearm", request_id: "v19-cap-1" });
+  wsCmd.send({ cmd: "rearm", request_id: "cap-rearm-1" });
   await waitForWsCondition(
     wsCmd,
     (p) =>
@@ -540,13 +584,13 @@ try {
     "Shot 3 secpol + arbiter EPERM counters",
     10000
   );
-  wsCmd.send({ cmd: "rearm_begin", request_id: "v19-cap-2" });
+  wsCmd.send({ cmd: "rearm_begin", request_id: "cap-rearm-2" });
   await sleep(1050);
-  wsCmd.send({ cmd: "rearm", request_id: "v19-cap-2" });
+  wsCmd.send({ cmd: "rearm", request_id: "cap-rearm-2" });
   await waitForWsCondition(
     wsCmd,
     (p) =>
-      p.receipt?.request_id === "v19-cap-2" &&
+      p.receipt?.request_id === "cap-rearm-2" &&
       p.motion_mode === "MOTION_LIMITED" &&
       p.cbf_active === true &&
       p.authority_epoch === 3 &&
@@ -554,7 +598,7 @@ try {
     "Shot 3 re-arm epoch 3 active",
     15000
   );
-  await page.click('[data-testid="inspect-trace-btn"]', { label: "Open Diagnostics drawer" });
+  await page.click('[data-testid="inspect-trace-btn"]');
   await page.waitForSelector('[data-testid="drawer-boot-session"]', { timeout: 5000 });
   const cap03 = await captureAtomicFrame(page, "mockups/live_flagship_03_rearm.png", "03_rearm", {
     kind: "shot3",
@@ -583,9 +627,14 @@ try {
   console.log(`[capture-evidence] Wrote atomic snapshots + dom_captures to ${outPath}`);
 } finally {
   if (wsCmd) wsCmd.close();
-  if (task) {
+  if (context) {
     try {
-      await task.finish({ keep: [] });
+      await context.close();
+    } catch {}
+  }
+  if (browser) {
+    try {
+      await browser.close();
     } catch {}
   }
 }

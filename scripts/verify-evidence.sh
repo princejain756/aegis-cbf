@@ -82,6 +82,7 @@ EXPECTED_BROWSER_FILES = {
     "console/web/src/main.tsx",
     "console/web/src/types/telemetry.ts",
     "console/web/src/vite-env.d.ts",
+    "console/web/tests/operatorDisarm.spec.mjs",
     "console/web/tests/truthContract.test.mjs",
     "console/web/tsconfig.json",
     "console/web/vite.config.ts",
@@ -117,7 +118,7 @@ EXPECTED_SCREENSHOTS = {
 EXPECTED_GATES = ["Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 4b", "Gate 5", "Gate 5b"]
 
 EXPECTED_PUBLIC_TOTAL = 28
-EXPECTED_BROWSER_TOTAL = 30
+EXPECTED_BROWSER_TOTAL = 31
 EXPECTED_RECEIPT_TOTAL = 32
 EXPECTED_SNAPSHOT_TOTAL = 3
 EXPECTED_GATES_TOTAL = 7
@@ -312,6 +313,11 @@ def verify_all(
             dom.get("witness_source") == "canvas_dataset_sync_not_pixel_ocr",
             f"{snap_key} dom_captures unexpected witness_source: {dom.get('witness_source')!r}",
         )
+        if snap_key in ("01_daylight", "03_rearm"):
+            check(
+                dom.get("disarm_button_disabled") is False,
+                f"{snap_key} disarm-button must be enabled on active frame (disarm_button_disabled={dom.get('disarm_button_disabled')!r})",
+            )
         check(dom.get("feed_live") is True, f"{snap_key} dom_captures shows non-live feed")
         check(dom.get("viewport_width") == 1440 and dom.get("viewport_height") == 900, f"{snap_key} viewport != 1440x900")
         check(meta.get("theme") == dom.get("theme"), f"{snap_key} theme mismatch: manifest={meta.get('theme')} dom={dom.get('theme')}")
@@ -503,14 +509,47 @@ def verify_all(
         "gate4b_post_sigcont_mode0_rejections",
         "gate4b_planner_sigstop_pid",
         "gate5b_arbiter_pid",
+        "gate5b_stop_rc",
+        "gate5b_observed_state",
+        "gate5b_cont_rc",
         "lost_encoder_steps",
     ):
         check(
             gate_res.get(fld) == gates_meta.get(fld),
             f"Gate result JSON mismatch for {fld}: json={gate_res.get(fld)!r} manifest={gates_meta.get(fld)!r}",
         )
+    for pos_fld in (
+        "gate4_mode1_frame_seq",
+        "gate4_mode1_post_ack_projections",
+        "gate4_mode3_rejected_seq",
+        "gate4_mode3_post_ack_rejections",
+        "gate4_last_actuated_seq_frozen",
+        "gate4b_pre_freeze_act_seq",
+        "gate4b_final_pre_freeze_act_seq",
+        "gate4b_pre_freeze_lease_ms",
+        "gate4b_lease_expired_delta_ms",
+        "gate4b_post_sigcont_mode0_rejections",
+        "gate4b_planner_sigstop_pid",
+        "gate5b_driver_pid",
+        "gate5b_arbiter_pid",
+        "gate5b_pre_laser_mw",
+    ):
+        val = gate_res.get(pos_fld)
+        check(
+            isinstance(val, int) and not isinstance(val, bool) and val > 0,
+            f"Gate result JSON field {pos_fld} must be strictly positive int, got {val!r}",
+        )
     check(
-        gate_res.get("gate4b_invalid_mode_rejections") == 0,
+        gate_res["gate4b_final_pre_freeze_act_seq"] >= gate_res["gate4b_pre_freeze_act_seq"],
+        "Gate 4b final_pre_freeze_act_seq must be >= pre_freeze_act_seq",
+    )
+    check(
+        gate_res["gate4b_pre_freeze_lease_ms"] >= 140 and gate_res["gate4b_lease_expired_delta_ms"] >= 140,
+        "Gate 4b lease window / expiry delta below 140 ms bound",
+    )
+    check(
+        gate_res.get("gate4b_invalid_mode_rejections") == 0
+        and not isinstance(gate_res.get("gate4b_invalid_mode_rejections"), bool),
         f"Gate 4b invalid_mode_rejections != 0: {gate_res.get('gate4b_invalid_mode_rejections')!r}",
     )
     check(
@@ -526,8 +565,18 @@ def verify_all(
         gate_res.get("gate5_driver_pid_before") == shot_drv_pids["02_dark_fault"],
         f"Gate 5 before PID {gate_res.get('gate5_driver_pid_before')} != 02_dark_fault driver PID {shot_drv_pids['02_dark_fault']}",
     )
+    check(
+        gate_res.get("gate5_driver_pid_before") != gate_res.get("gate5_driver_pid_after"),
+        "Gate 5 driver respawn PID did not change",
+    )
     check(gate_res.get("gate5b_driver_pid") == gate_res.get("gate5_driver_pid_after"), "Gate 5b PID != Gate 5 respawn PID")
     check(gate_res.get("gate5b_pre_laser_mw", 0) > 0 and gate_res.get("gate5b_post_laser_mw") == 0, "Gate 5b mW transition invalid")
+    check(
+        gate_res.get("gate5b_stop_rc") == 0
+        and gate_res.get("gate5b_observed_state") == "STOPPED"
+        and gate_res.get("gate5b_cont_rc") == 0,
+        f"Gate 5b suspension verification invalid: {gate_res!r}",
+    )
     check(
         [
             shot_drv_pids["01_daylight"],
@@ -552,34 +601,34 @@ def verify_all(
     m12 = re.search(rf"^\[PASS\] Gate 1 & Gate 2: QNX 8\.0 processes \(session={re.escape(gate_session)}\)", transcript_txt, re.M)
     m3 = re.search(r"^\[PASS\] Gate 3: Negative secpol EPERM matrix .* verified$", transcript_txt, re.M)
     m4 = re.search(
-        r"^\[PASS\] Gate 4: Mode-1 CBF projection \(frame seq=(\d+) mode=1, \+(\d+) post-ack mode_cbf_projections\[1\], breaches=0\) "
-        r"\+ Mode-3 stale replay \(rejected seq=(\d+) mode=3 epoch=(\d+) cur_epoch=(\d+), last_actuated_seq=(\d+) < (\d+), \+(\d+) post-ack mode_stale_rejections\[3\]\) verified$",
+        r"^\[PASS\] Gate 4: Mode-1 CBF projection \(frame seq=(\d+) mode=1, \+([1-9]\d*) post-ack mode_cbf_projections\[1\], breaches=0\) "
+        r"\+ Mode-3 stale replay \(rejected seq=(\d+) mode=3 epoch=(\d+) cur_epoch=(\d+), last_actuated_seq=(\d+) < (\d+), \+([1-9]\d*) post-ack mode_stale_rejections\[3\]\) verified$",
         transcript_txt,
         re.M,
     )
     m4b = re.search(
         r"^\[PASS\] Gate 4b: Frame receipt \(pre_seq=(\d+) final_seq=(\d+) mode=0 epoch=(\d+), lease=(\d+)ms\) -> "
         r"OS SIGSTOP \(pid=(\d+), rc=0\) -> LEASE_EXPIRED hold \(\+(\d+)ms, revoked_epoch=(\d+)==(\d+), 0 mW confirmed\) -> "
-        r"SIGCONT \(rc=0, \+(\d+) resumed mode=0 proposals rejected while held\)$",
+        r"SIGCONT \(rc=0, \+([1-9]\d*) resumed mode=0 proposals rejected while held\)$",
         transcript_txt,
         re.M,
     )
     m5 = re.search(r"^\[PASS\] Gate 5: SIGSEGV pid (\d+) -> (\d+), (\d+) lost steps, CRC valid, held until rearm$", transcript_txt, re.M)
     m5b = re.search(
-        r"^\[PASS\] Gate 5b: Autonomous driver lease watchdog \(drv pid=(\d+)\) inhibited (\d+) mW -> (\d+) mW while safety_arbiter pid=(\d+) was SIGSTOPped$",
+        r"^\[PASS\] Gate 5b: Autonomous driver lease watchdog \(drv pid=(\d+)\) inhibited (\d+) mW -> (\d+) mW while safety_arbiter pid=(\d+) was SIGSTOPped \(stop_rc=(\d+), state=([A-Z]+), cont_rc=(\d+)\)$",
         transcript_txt,
         re.M,
     )
     check(all((m12, m3, m4, m4b, m5, m5b)), "One or more [PASS] Gate lines failed strict parsing in native-qnx-gates.txt")
-    check(int(m4.group(1)) == gates_meta["gate4_mode1_frame_seq"], "Gate 4 m4 group 1 mismatch")
-    check(int(m4.group(2)) == gates_meta["gate4_mode1_post_ack_projections"], "Gate 4 m4 group 2 mismatch")
+    check(int(m4.group(1)) == gates_meta["gate4_mode1_frame_seq"] and int(m4.group(1)) > 0, "Gate 4 m4 group 1 mismatch")
+    check(int(m4.group(2)) == gates_meta["gate4_mode1_post_ack_projections"] and int(m4.group(2)) > 0, "Gate 4 m4 group 2 must be positive")
     check(int(m4.group(3)) == gates_meta["gate4_mode3_rejected_seq"] == int(m4.group(7)), "Gate 4 m4 rejected seq mismatch")
     check(int(m4.group(4)) == gates_meta["gate4_mode3_rejected_epoch"], "Gate 4 m4 rejected epoch mismatch")
     check(int(m4.group(5)) == gates_meta["gate4_mode3_current_epoch"], "Gate 4 m4 current epoch mismatch")
     check(int(m4.group(4)) != int(m4.group(5)), "Gate 4 m4 rejected epoch must differ from current epoch")
     check(int(m4.group(6)) == gate_res["gate4_last_actuated_seq_frozen"], "Gate 4 m4 frozen actuated seq mismatch")
     check(int(m4.group(6)) < int(m4.group(3)), "Gate 4 m4 last_actuated_seq must be strictly less than rejected seq")
-    check(int(m4.group(8)) == gates_meta["gate4_mode3_post_ack_rejections"], "Gate 4 m4 stale rejection count mismatch")
+    check(int(m4.group(8)) == gates_meta["gate4_mode3_post_ack_rejections"] and int(m4.group(8)) > 0, "Gate 4 m4 stale rejection count must be positive")
     check(int(m4b.group(1)) == gates_meta["gate4b_pre_freeze_act_seq"], "Gate 4b pre_seq mismatch")
     check(int(m4b.group(2)) == gates_meta["gate4b_final_pre_freeze_act_seq"], "Gate 4b final_seq mismatch")
     check(int(m4b.group(4)) == gates_meta["gate4b_pre_freeze_lease_ms"], "Gate 4b lease ms mismatch")
@@ -589,7 +638,7 @@ def verify_all(
         int(m4b.group(7)) == int(m4b.group(8)) == gates_meta["gate4b_revoked_epoch"] == int(m4b.group(3)),
         "Gate 4b revoked_epoch equality check failed",
     )
-    check(int(m4b.group(9)) == gates_meta["gate4b_post_sigcont_mode0_rejections"], "Gate 4b post-SIGCONT count mismatch")
+    check(int(m4b.group(9)) == gates_meta["gate4b_post_sigcont_mode0_rejections"] and int(m4b.group(9)) > 0, "Gate 4b post-SIGCONT count must be positive")
     check(int(m5.group(1)) == gate_res["gate5_driver_pid_before"], "Gate 5 driver pid before mismatch")
     check(int(m5.group(2)) == gate_res["gate5_driver_pid_after"], "Gate 5 driver pid after mismatch")
     check(int(m5.group(3)) == 0, "Gate 5 lost steps != 0")
@@ -597,6 +646,7 @@ def verify_all(
     check(int(m5b.group(2)) == gate_res["gate5b_pre_laser_mw"], "Gate 5b pre laser mW mismatch")
     check(int(m5b.group(3)) == gate_res["gate5b_post_laser_mw"] == 0, "Gate 5b post laser mW mismatch")
     check(int(m5b.group(4)) == gate_res["gate5b_arbiter_pid"] == gates_meta["gate5b_arbiter_pid"], "Gate 5b arbiter pid mismatch")
+    check(int(m5b.group(5)) == 0 and m5b.group(6) == "STOPPED" and int(m5b.group(7)) == 0, "Gate 5b STOP/CONT state verification failed")
     checked_gates = 7
 
     with open(os.path.join(root_dir, "docs/qnx-evidence.md"), "r", encoding="utf-8") as f:
@@ -661,7 +711,7 @@ def verify_all(
                 f"Live dist SHA-256 mismatch for {dist_rel}: actual={actual_dist[dist_rel]} expected={expected_sha}",
             )
 
-    # 6. Fail-closed git ancestry check (native C + build inputs + browser console + capture script)
+    # 6. Fail-closed git ancestry + dynamic console/ coverage check
     native_commit = receipt_meta.get("native_sources_commit", "")
     check(bool(native_commit), "Missing qnx_build_receipt.native_sources_commit")
     if require_git:
@@ -678,6 +728,18 @@ def verify_all(
         overlap = sorted(pinned_keys.intersection(diff_out))
         check(not overlap, f"Pinned native/build files changed after native_sources_commit {native_commit}: {overlap}")
 
+        git_console = set(
+            subprocess.check_output(
+                ["git", "-C", root_dir, "ls-files", "--", "console/"],
+                text=True,
+            ).splitlines()
+        )
+        check(
+            git_console == set(console_entries.keys()),
+            f"Tracked git console/ inventory diverges from browser-provenance.json: missing={sorted(git_console - set(console_entries.keys()))} "
+            f"extra={sorted(set(console_entries.keys()) - git_console)}",
+        )
+
         chk_cap = subprocess.run(["git", "-C", root_dir, "cat-file", "-e", f"{capture_commit}^{{commit}}"], capture_output=True)
         check(chk_cap.returncode == 0, f"Pinned capture_build_commit {capture_commit} missing from local git history")
         anc_cap = subprocess.run(["git", "-C", root_dir, "merge-base", "--is-ancestor", capture_commit, "HEAD"], capture_output=True)
@@ -686,9 +748,10 @@ def verify_all(
             ["git", "-C", root_dir, "diff", "--name-only", f"{capture_commit}..HEAD"],
             text=True,
         ).splitlines()
-        pinned_browser_keys = EXPECTED_BROWSER_FILES | {"scripts/capture-evidence.mjs"}
-        cap_overlap = sorted(pinned_browser_keys.intersection(diff_cap))
-        check(not cap_overlap, f"Pinned browser/capture files changed after capture_build_commit {capture_commit}: {cap_overlap}")
+        cap_overlap = sorted(
+            p for p in diff_cap if p == "scripts/capture-evidence.mjs" or p.startswith("console/")
+        )
+        check(not cap_overlap, f"Console or capture script files changed after capture_build_commit {capture_commit}: {cap_overlap}")
 
     # 7. Optional local licensed QNX ELF/IFS/secpol check
     checked_qnx_files = 0
@@ -925,6 +988,82 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["browser_provenance_sha256"] = sha256_file(bp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_coordinated_zero_gate4_proj(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(r"\+\d+( post-ack mode_cbf_projections\[1\])", r"+0\1", txt, count=1)
+            check(n == 1, "Expected mode_cbf_projections[1] pattern in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["gate4_mode1_post_ack_projections"] = 0
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["gate4_mode1_post_ack_projections"] = 0
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_coordinated_zero_gate4b_sigcont(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(r"\+\d+( resumed mode=0 proposals rejected while held)", r"+0\1", txt, count=1)
+            check(n == 1, "Expected post-SIGCONT resumed pattern in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["gate4b_post_sigcont_mode0_rejections"] = 0
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["gate4b_post_sigcont_mode0_rejections"] = 0
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_unlisted_console_file_git(d: str) -> None:
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", d, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", d, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base"],
+                check=True,
+            )
+            base_sha = subprocess.check_output(["git", "-C", d, "rev-parse", "HEAD"], text=True).strip()
+            bp = os.path.join(d, prov_rel)
+            bdata = json.load(open(bp, "r", encoding="utf-8"))
+            bdata["capture_build_commit"] = base_sha
+            open(bp, "w", encoding="utf-8").write(json.dumps(bdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_build_receipt"]["native_sources_commit"] = base_sha
+            mdata["browser_provenance_sha256"] = sha256_file(bp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+            extra_f = os.path.join(d, "console/web/src/unlisted_probe.ts")
+            open(extra_f, "w", encoding="utf-8").write("export const x = 1;\n")
+            subprocess.run(["git", "-C", d, "add", "console/web/src/unlisted_probe.ts"], check=True)
+            subprocess.run(
+                ["git", "-C", d, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "unlisted"],
+                check=True,
+            )
+
+        def m_gate5b_non_stopped_state(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(r"state=STOPPED\b", "state=RUNNING", txt, count=1)
+            check(n == 1, "Expected state=STOPPED pattern in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["gate5b_observed_state"] = "RUNNING"
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["gate5b_observed_state"] = "RUNNING"
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -939,6 +1078,10 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_11_gate4b_rhs_epoch_mismatch", m_gate4b_rhs_epoch_mismatch, False),
             ("case_12_gate5b_arbiter_pid_mismatch", m_gate5b_arbiter_pid_mismatch, False),
             ("case_14_tamper_browser_provenance", m_tamper_browser_provenance, False),
+            ("case_15_coordinated_zero_gate4_proj", m_coordinated_zero_gate4_proj, False),
+            ("case_16_coordinated_zero_gate4b_sigcont", m_coordinated_zero_gate4b_sigcont, False),
+            ("case_17_unlisted_console_file_git", m_unlisted_console_file_git, True),
+            ("case_18_gate5b_non_stopped_state", m_gate5b_non_stopped_state, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -979,13 +1122,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 14-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 18-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 14/14 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 18/18 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,
