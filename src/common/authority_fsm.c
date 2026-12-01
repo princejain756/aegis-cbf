@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/wait.h>
 
 void aegis_authority_init(authority_ctx_t *ctx, uint64_t boot_session) {
     if (!ctx) return;
@@ -253,4 +254,71 @@ void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt
     tmp.reserved = 0u;
     tmp.crc32 = aegis_ckpt_slot_crc(&tmp);
     ckpt->slots[target_idx] = tmp;
+}
+
+int aegis_encode_probe_errno_exit(int err) {
+    if (err == 0) return 0;
+    return (err > 0 && err <= 125) ? (100 + err) : 1;
+}
+
+int aegis_decode_probe_wait_status(int wstatus, bool *out_is_secpol_denial) {
+    if (out_is_secpol_denial) *out_is_secpol_denial = false;
+    if (!WIFEXITED(wstatus)) return 0;
+    int exit_code = WEXITSTATUS(wstatus);
+    int obs_errno = (exit_code > 100 && exit_code <= 225) ? (exit_code - 100) : 0;
+    if (out_is_secpol_denial && (obs_errno == EPERM || obs_errno == EACCES)) {
+        *out_is_secpol_denial = true;
+    }
+    return obs_errno;
+}
+
+bool aegis_reconcile_driver_epoch(
+    authority_ctx_t *ctx,
+    uint64_t *revoked_epoch_io,
+    bool *epoch_reconciled_io,
+    uint64_t drv_last_ack_epoch,
+    uint64_t drv_last_ack_seq,
+    uint64_t drv_encoder_steps,
+    int32_t prev_arbiter_pid,
+    int32_t cur_arbiter_pid,
+    bool *out_restored_from_prior
+) {
+    if (out_restored_from_prior) *out_restored_from_prior = false;
+    if (!ctx || !revoked_epoch_io || !epoch_reconciled_io) return false;
+
+    if (!(*epoch_reconciled_io)) {
+        bool has_prior = (
+            drv_last_ack_epoch > 0u ||
+            drv_encoder_steps > 0u ||
+            drv_last_ack_seq > 0u ||
+            (prev_arbiter_pid > 0 && prev_arbiter_pid != cur_arbiter_pid)
+        );
+        *epoch_reconciled_io = true;
+        if (has_prior || ctx->authority_epoch > 0u) {
+            uint64_t hwm = (drv_last_ack_epoch > ctx->authority_epoch)
+                ? drv_last_ack_epoch
+                : ctx->authority_epoch;
+            ctx->authority_epoch = hwm + 1u;
+            ctx->last_sequence = drv_last_ack_seq;
+            ctx->lease_deadline_ns = 0LL;
+            ctx->state = AEGIS_AUTH_HOLD_OPERATOR;
+            *revoked_epoch_io = hwm;
+            if (out_restored_from_prior) *out_restored_from_prior = true;
+        } else {
+            if (out_restored_from_prior) *out_restored_from_prior = false;
+        }
+        return true;
+    }
+
+    if (drv_last_ack_epoch >= ctx->authority_epoch) {
+        uint64_t hwm = drv_last_ack_epoch;
+        ctx->authority_epoch = hwm + 1u;
+        if (drv_last_ack_seq > ctx->last_sequence) {
+            ctx->last_sequence = drv_last_ack_seq;
+        }
+        ctx->lease_deadline_ns = 0LL;
+        ctx->state = AEGIS_AUTH_HOLD_OPERATOR;
+        *revoked_epoch_io = hwm;
+    }
+    return true;
 }

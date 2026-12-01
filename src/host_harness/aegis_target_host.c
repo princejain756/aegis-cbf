@@ -41,6 +41,7 @@ static int64_t monotonic_ns(void) {
 
 typedef struct {
     authority_ctx_t auth;
+    uint64_t arbiter_incarnation;
     aegis_bifurcation_t carotid_bif;
     aegis_ckpt_t ckpt;
     uint32_t active_slot;
@@ -103,7 +104,9 @@ typedef struct {
     uint64_t pending_rearm_epoch;
     uint64_t pending_rearm_boot_session;
     uint64_t pending_rearm_conn_gen;
+    char pending_rearm_operator_id[40];
     uint64_t active_op_conn_gen;
+    char active_op_operator_id[40];
 
     uint64_t revoked_epoch;
     char last_receipt_req_id[64];
@@ -161,6 +164,8 @@ static void sim_init(void) {
     uint64_t sess = ((uint64_t)now ^ ((uint64_t)getpid() * 0x9E3779B97F4A7C15ULL)) & 0x0000FFFFFFFFFFFFULL;
     sess |= 0x0001000000000000ULL;
     aegis_authority_init(&g_sim.auth, sess);
+    g_sim.arbiter_incarnation = (((uint64_t)(uint32_t)now) << 32) ^ (((uint64_t)(uint32_t)getpid()) << 16) ^ 0xA3615ULL;
+    if (g_sim.arbiter_incarnation == 0u) g_sim.arbiter_incarnation = 1u;
     g_sim.carotid_bif = aegis_default_carotid_bifurcation();
     g_sim.tip_pos_mm = (aegis_vec3_t){ AEGIS_INIT_TIP_X_MM, AEGIS_INIT_TIP_Y_MM, AEGIS_INIT_TIP_Z_MM };
     g_sim.intent_target_mm = (aegis_vec3_t){ AEGIS_INIT_TARGET_X_MM, AEGIS_INIT_TARGET_Y_MM, AEGIS_INIT_TARGET_Z_MM };
@@ -188,6 +193,7 @@ static void clear_pending_rearm(void) {
     g_sim.pending_rearm_epoch = 0u;
     g_sim.pending_rearm_boot_session = 0u;
     g_sim.pending_rearm_conn_gen = 0u;
+    memset(g_sim.pending_rearm_operator_id, 0, sizeof(g_sim.pending_rearm_operator_id));
 }
 
 static void revoke_on_operator_link_lost(int64_t now, const char *reason, uint64_t new_conn_gen) {
@@ -195,6 +201,7 @@ static void revoke_on_operator_link_lost(int64_t now, const char *reason, uint64
     if (new_conn_gen > 0u) {
         g_sim.active_op_conn_gen = new_conn_gen;
     }
+    memset(g_sim.active_op_operator_id, 0, sizeof(g_sim.active_op_operator_id));
     if (g_sim.auth.state != AEGIS_AUTH_ARMED) return;
     uint64_t pre_epoch = g_sim.auth.authority_epoch;
     g_sim.revoked_epoch = pre_epoch;
@@ -324,10 +331,22 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             break;
         }
         case AEGIS_CMD_DISARM: {
-            g_sim.revoked_epoch = g_sim.auth.authority_epoch;
+            uint64_t prev = g_sim.auth.authority_epoch;
+            g_sim.revoked_epoch = prev;
             aegis_authority_disarm(&g_sim.auth);
             clear_pending_rearm();
-            push_event(now, "operatord", "AUTHORITY_HOLD", "Inhibited", "Operator disarmed (0 mW latch)");
+            g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
+            g_sim.laser_latched_off = true;
+            g_sim.applied_laser_mw = 0u;
+            g_sim.driver_actuated_tick = false;
+            g_sim.cbf_active = false;
+            char d[140];
+            snprintf(d, sizeof(d),
+                     g_sim.actuator_output_confirmed
+                         ? "Operator disarmed; epoch %llu revoked (driver 0 mW confirmed hold)"
+                         : "Operator disarmed; epoch %llu revoked (cmd latch off, output unconfirmed)",
+                     (unsigned long long)prev);
+            push_event(now, "operatord", "AUTHORITY_HOLD", "Inhibited", d);
             break;
         }
         case AEGIS_CMD_REARM_BEGIN: {
@@ -350,6 +369,12 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             g_sim.pending_rearm_epoch = g_sim.auth.authority_epoch;
             g_sim.pending_rearm_boot_session = g_sim.auth.boot_session;
             g_sim.pending_rearm_conn_gen = op_conn_gen;
+            if (cmd.operator_id[0] != '\0') {
+                snprintf(g_sim.pending_rearm_operator_id, sizeof(g_sim.pending_rearm_operator_id), "%s", cmd.operator_id);
+                snprintf(g_sim.active_op_operator_id, sizeof(g_sim.active_op_operator_id), "%s", cmd.operator_id);
+            } else {
+                memset(g_sim.pending_rearm_operator_id, 0, sizeof(g_sim.pending_rearm_operator_id));
+            }
             g_sim.last_operator_liveness_ns = now;
             if (op_conn_gen > 0u) g_sim.active_op_conn_gen = op_conn_gen;
             break;
@@ -376,7 +401,8 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                                  (strcmp(cmd.request_id, g_sim.pending_rearm_id) == 0) &&
                                  (g_sim.pending_rearm_boot_session == g_sim.auth.boot_session) &&
                                  (g_sim.pending_rearm_epoch == g_sim.auth.authority_epoch) &&
-                                 (g_sim.pending_rearm_conn_gen == op_conn_gen);
+                                 (g_sim.pending_rearm_conn_gen == op_conn_gen) &&
+                                 (strcmp(g_sim.pending_rearm_operator_id, cmd.operator_id) == 0);
                 bool hold_ok = req_match &&
                                (held_ns >= AEGIS_REARM_MIN_HOLD_NS) &&
                                (held_ns <= 5000000000LL);
@@ -384,7 +410,7 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                     clear_pending_rearm();
                     g_sim.rearm_rejections_count += 1u;
                     push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
-                               "Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin");
+                               "Trusted arbiter rejected rearm: hold duration < 750 ms or session mismatch");
                     return;
                 }
                 clear_pending_rearm();
@@ -392,6 +418,11 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                 uint64_t next = aegis_authority_rearm(&g_sim.auth, now, AEGIS_MAX_LEASE_NS);
                 g_sim.last_operator_liveness_ns = now;
                 g_sim.active_op_conn_gen = op_conn_gen;
+                if (cmd.operator_id[0] != '\0') {
+                    snprintf(g_sim.active_op_operator_id, sizeof(g_sim.active_op_operator_id), "%s", cmd.operator_id);
+                } else {
+                    memset(g_sim.active_op_operator_id, 0, sizeof(g_sim.active_op_operator_id));
+                }
                 g_sim.planner_seq = 0u;
                 g_sim.last_receipt_prev_epoch = prev;
                 g_sim.last_receipt_new_epoch = next;
@@ -436,7 +467,9 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             break;
         }
         case AEGIS_CMD_OPERATOR_HEARTBEAT: {
-            if (op_conn_gen == 0u || g_sim.active_op_conn_gen == 0u || op_conn_gen == g_sim.active_op_conn_gen) {
+            bool gen_ok = (op_conn_gen == 0u || g_sim.active_op_conn_gen == 0u || op_conn_gen == g_sim.active_op_conn_gen);
+            bool op_ok = (strcmp(g_sim.active_op_operator_id, cmd.operator_id) == 0);
+            if (gen_ok && op_ok) {
                 g_sim.last_operator_liveness_ns = now;
             }
             break;
@@ -562,6 +595,7 @@ static void sim_step(int64_t now, double dt) {
     g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
     g_sim.laser_latched_off = true;
     g_sim.applied_laser_mw = 0u;
+    g_sim.infeasible_hold = false;
     g_sim.actuator_output_confirmed = g_sim.driver_online;
     g_sim.cbf_active = false;
     compute_wall_witness();
@@ -611,6 +645,7 @@ static int send_snapshot(int client_fd, int64_t now) {
     int n = snprintf(
         buf, sizeof(buf),
         "{\"schema\":%u,\"source\":\"host_c11_reference\",\"boot_session\":\"0x%012llX\","
+        "\"arbiter_incarnation\":\"0x%016llX\","
         "\"elapsed_ms\":%lld,\"authority_epoch\":%llu,\"revoked_epoch\":%llu,\"event_seq\":%llu,"
         "\"planner_pid\":%d,\"prev_planner_pid\":%d,\"arbiter_pid\":%d,"
         "\"driver_pid\":%d,\"prev_driver_pid\":%d,"
@@ -641,6 +676,7 @@ static int send_snapshot(int client_fd, int64_t now) {
         "\"events\":%s}\n",
         AEGIS_PROTO_VERSION,
         (unsigned long long)g_sim.auth.boot_session,
+        (unsigned long long)g_sim.arbiter_incarnation,
         (long long)elapsed_ms,
         (unsigned long long)g_sim.auth.authority_epoch,
         (unsigned long long)g_sim.revoked_epoch,

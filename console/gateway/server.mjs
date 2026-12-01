@@ -30,6 +30,14 @@ const ALLOWED_PLANNER_MODES = new Set([
   "stale_epoch_replay",
 ]);
 
+const OPERATOR_STAMPED_CMDS = new Set([
+  "rearm_begin",
+  "rearm",
+  "operator_heartbeat",
+  "set_target",
+  "set_planner_mode",
+]);
+
 export function isAllowedOrigin(origin, options = {}) {
   if (!origin || typeof origin !== "string") {
     return Boolean(options.allowEmptyOrigin);
@@ -211,6 +219,7 @@ export function startGateway(opts = {}) {
   const maxUpstreamQueueLen = opts.maxUpstreamQueueLen ?? DEFAULT_MAX_UPSTREAM_QUEUE_LEN;
   const maxUpstreamCmdAgeMs = opts.maxUpstreamCmdAgeMs ?? DEFAULT_MAX_UPSTREAM_CMD_AGE_MS;
   const maxUpstreamStallMs = opts.maxUpstreamStallMs ?? DEFAULT_MAX_UPSTREAM_STALL_MS;
+  const disarmRetryMs = opts.disarmRetryMs ?? 400;
   const nowMs = typeof opts.nowMs === "function" ? opts.nowMs : () => performance.now();
 
   const wss = new WebSocketServer({
@@ -233,7 +242,7 @@ export function startGateway(opts = {}) {
   let reconnectTimer = null;
   let closed = false;
   const clientStates = new Map();
-  const operatorClients = new Set();
+  let activeOperatorWs = null;
   let lastTargetSnapshot = null;
   let upstreamPaused = false;
   let upstreamStallTimer = null;
@@ -241,27 +250,103 @@ export function startGateway(opts = {}) {
   let disarmRequired = false;
   let disarmMinEpoch = 0;
   let disarmTargetBoot = null;
+  let disarmTargetIncarnation = null;
   let disarmWasArmed = false;
+  let disarmRetryTimer = null;
   let lastDisarmResendMs = 0;
   const pendingControl = [];
   let pendingTarget = null;
   let pendingSync = null;
+
+  function isDisarmConfirmed(snap) {
+    return Boolean(
+      snap &&
+        snap.schema === 2 &&
+        snap.driver_online === true &&
+        snap.actuator_output_confirmed === true &&
+        snap.laser_latched_off === true &&
+        snap.applied_laser_mw === 0 &&
+        snap.motion_mode === "MOTION_INHIBITED" &&
+        snap.authority_label !== "Armed" &&
+        snap.infeasible_hold !== true
+    );
+  }
+
+  function stopDisarmRetryTimer() {
+    if (disarmRetryTimer) {
+      clearInterval(disarmRetryTimer);
+      disarmRetryTimer = null;
+    }
+  }
+
+  function sendImmediateDisarm(sock) {
+    if (!sock || sock.destroyed || sock.connecting || !sock.writable) return;
+    if ((sock.writableLength || 0) > maxUpstreamHardBytes) {
+      pendingSync = null;
+      pendingDisarm = {
+        ws: null,
+        line: '{"cmd":"disarm"}',
+        cmd: "disarm",
+        queuedAtMs: nowMs(),
+      };
+      upstreamPaused = true;
+      armUpstreamStallTimer(sock);
+      return;
+    }
+    lastDisarmResendMs = nowMs();
+    try {
+      sock.write('{"cmd":"disarm"}\n', (err) => {
+        if (err && tcpSock === sock && !sock.destroyed) {
+          markDisarmRequired();
+          sock.destroy();
+        }
+      });
+    } catch {
+      markDisarmRequired();
+      if (!sock.destroyed) sock.destroy();
+    }
+  }
+
+  function ensureDisarmRetryTimer() {
+    if (disarmRetryTimer || closed || readOnly) return;
+    disarmRetryTimer = setInterval(() => {
+      if (closed || !disarmRequired) {
+        stopDisarmRetryTimer();
+        return;
+      }
+      if (tcpSock && !tcpSock.destroyed && !tcpSock.connecting && tcpSock.writable) {
+        sendImmediateDisarm(tcpSock);
+      }
+    }, disarmRetryMs);
+    if (typeof disarmRetryTimer.unref === "function") {
+      disarmRetryTimer.unref();
+    }
+  }
 
   function markDisarmRequired() {
     disarmRequired = true;
     if (lastTargetSnapshot) {
       const ep = Number.isInteger(lastTargetSnapshot.authority_epoch) ? lastTargetSnapshot.authority_epoch : 0;
       const bs = typeof lastTargetSnapshot.boot_session === "string" ? lastTargetSnapshot.boot_session : null;
-      const armedNow = lastTargetSnapshot.motion_mode !== "MOTION_INHIBITED";
+      const inc =
+        typeof lastTargetSnapshot.arbiter_incarnation === "string"
+          ? lastTargetSnapshot.arbiter_incarnation
+          : null;
+      const armedNow =
+        lastTargetSnapshot.authority_label === "Armed" ||
+        lastTargetSnapshot.motion_mode !== "MOTION_INHIBITED";
       if (!disarmTargetBoot || (bs && disarmTargetBoot !== bs)) {
         disarmTargetBoot = bs;
+        disarmTargetIncarnation = inc;
         disarmMinEpoch = ep;
         disarmWasArmed = armedNow;
       } else {
+        disarmTargetIncarnation = inc || disarmTargetIncarnation;
         disarmMinEpoch = Math.max(disarmMinEpoch, ep);
         if (armedNow) disarmWasArmed = true;
       }
     }
+    ensureDisarmRetryTimer();
   }
 
   function clearUpstreamStallTimer() {
@@ -399,7 +484,9 @@ export function startGateway(opts = {}) {
   }
 
   function clearClientState(ws) {
-    operatorClients.delete(ws);
+    if (activeOperatorWs === ws) {
+      activeOperatorWs = null;
+    }
     const st = clientStates.get(ws);
     if (!st) return;
     if (st.drainTimer) {
@@ -440,9 +527,9 @@ export function startGateway(opts = {}) {
   }
 
   function onWsRemoved(ws) {
-    const wasOperator = operatorClients.has(ws);
+    const wasOperator = activeOperatorWs === ws;
     clearClientState(ws);
-    if (!closed && !readOnly && wasOperator && operatorClients.size === 0) {
+    if (!closed && !readOnly && wasOperator) {
       dispatchSystemDisarm();
     }
   }
@@ -451,6 +538,7 @@ export function startGateway(opts = {}) {
     let st = clientStates.get(ws);
     if (!st) {
       st = {
+        operatorId: crypto.randomBytes(8).toString("hex"),
         stalledDrops: 0,
         pendingLine: null,
         pendingAtMs: 0,
@@ -547,18 +635,8 @@ export function startGateway(opts = {}) {
         sock.setNoDelay(true);
       }
       if (disarmRequired) {
-        lastDisarmResendMs = nowMs();
-        try {
-          sock.write('{"cmd":"disarm"}\n', (err) => {
-            if (err && tcpSock === sock && !sock.destroyed) {
-              markDisarmRequired();
-              sock.destroy();
-            }
-          });
-        } catch {
-          markDisarmRequired();
-          if (!sock.destroyed) sock.destroy();
-        }
+        sendImmediateDisarm(sock);
+        ensureDisarmRetryTimer();
       }
       console.log(`[gateway] connected to target ${targetHost}:${targetPort}`);
     });
@@ -592,32 +670,20 @@ export function startGateway(opts = {}) {
           if (parsedSnap && parsedSnap.schema === 2) {
             lastTargetSnapshot = parsedSnap;
             if (disarmRequired) {
-              const isInhibitedConfirmed =
-                parsedSnap.motion_mode === "MOTION_INHIBITED" &&
-                parsedSnap.applied_laser_mw === 0 &&
-                (parsedSnap.actuator_output_confirmed === true || parsedSnap.driver_online === false);
               const epochAdvanced =
                 !disarmWasArmed ||
                 !disarmTargetBoot ||
                 parsedSnap.boot_session !== disarmTargetBoot ||
+                (Boolean(disarmTargetIncarnation) &&
+                  typeof parsedSnap.arbiter_incarnation === "string" &&
+                  parsedSnap.arbiter_incarnation !== disarmTargetIncarnation) ||
                 (Number.isInteger(parsedSnap.authority_epoch) && parsedSnap.authority_epoch > disarmMinEpoch);
-              if (isInhibitedConfirmed && epochAdvanced) {
+              if (isDisarmConfirmed(parsedSnap) && epochAdvanced) {
                 disarmRequired = false;
                 disarmWasArmed = false;
-              } else if (
-                parsedSnap.motion_mode !== "MOTION_INHIBITED" &&
-                nowMs() - lastDisarmResendMs >= 400 &&
-                !sock.destroyed &&
-                sock.writable
-              ) {
-                lastDisarmResendMs = nowMs();
-                try {
-                  sock.write('{"cmd":"disarm"}\n', (err) => {
-                    if (err && tcpSock === sock && !sock.destroyed) sock.destroy();
-                  });
-                } catch {
-                  if (!sock.destroyed) sock.destroy();
-                }
+                stopDisarmRetryTimer();
+              } else if (nowMs() - lastDisarmResendMs >= disarmRetryMs) {
+                sendImmediateDisarm(sock);
               }
             }
           }
@@ -664,20 +730,39 @@ export function startGateway(opts = {}) {
         sendBounded(ws, JSON.stringify({ gateway_error: res.reason }), { kind: "control_error" });
         return;
       }
+      let parsedCmd = null;
       let cmdName = null;
       try {
-        const parsedCmd = JSON.parse(res.line);
+        parsedCmd = JSON.parse(res.line);
         if (typeof parsedCmd.cmd === "string") {
           cmdName = parsedCmd.cmd;
         }
       } catch {
+        parsedCmd = null;
         cmdName = null;
       }
       if (!readOnly && cmdName && cmdName !== "sync_clock" && cmdName !== "disarm") {
-        operatorClients.add(ws);
+        if (activeOperatorWs && activeOperatorWs !== ws && activeOperatorWs.readyState === 1) {
+          sendBounded(
+            ws,
+            JSON.stringify({ gateway_error: "operator_session_conflict", cmd: cmdName }),
+            { kind: "control_error" }
+          );
+          return;
+        }
+        activeOperatorWs = ws;
       }
       if (cmdName === "disarm") {
+        if (activeOperatorWs && activeOperatorWs !== ws) {
+          activeOperatorWs = null;
+        }
         markDisarmRequired();
+      }
+      if (disarmRequired && (cmdName === "rearm_begin" || cmdName === "rearm")) {
+        sendBounded(ws, JSON.stringify({ gateway_error: "disarm_pending", cmd: cmdName }), {
+          kind: "control_error",
+        });
+        return;
       }
       if (!tcpSock || tcpSock.destroyed || tcpSock.connecting || !tcpSock.writable) {
         sendBounded(ws, JSON.stringify({ gateway_error: "target_unavailable", cmd: cmdName }), {
@@ -686,9 +771,15 @@ export function startGateway(opts = {}) {
         return;
       }
 
+      let outboundLine = res.line;
+      if (parsedCmd && cmdName && OPERATOR_STAMPED_CMDS.has(cmdName)) {
+        const st = getClientState(ws);
+        outboundLine = JSON.stringify({ ...parsedCmd, operator_id: st.operatorId });
+      }
+
       const entry = {
         ws,
-        line: res.line,
+        line: outboundLine,
         cmd: cmdName,
         queuedAtMs: nowMs(),
       };
@@ -744,6 +835,8 @@ export function startGateway(opts = {}) {
 
   wss.shutdown = async () => {
     closed = true;
+    activeOperatorWs = null;
+    stopDisarmRetryTimer();
     clearUpstreamStallTimer();
     clearUpstreamQueues("target_unavailable");
     upstreamPaused = false;

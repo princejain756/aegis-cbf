@@ -47,6 +47,7 @@ export interface AegisTelemetrySnapshot {
   schema: number;
   source: string;
   boot_session: string;
+  arbiter_incarnation?: string;
   elapsed_ms: number;
   authority_epoch: number;
   revoked_epoch: number;

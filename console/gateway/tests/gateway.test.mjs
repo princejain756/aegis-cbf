@@ -690,11 +690,14 @@ test("startGateway bounds upstream TCP buffering, coalesces noncritical writes, 
       "Expected command_expired notice for stale queued discrete control"
     );
 
-    // 5) Fresh noncritical commands after drain succeed cleanly with latest coalesced values.
+    // 5) Fresh noncritical commands after drain succeed cleanly with latest coalesced values and stamped operator_id.
     client.send(JSON.stringify({ cmd: "set_target", x: 7, y: 8, z: 9, ...fence }));
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(upstreamWrites.length, 3);
-    assert.deepEqual(JSON.parse(upstreamWrites[2]), { cmd: "set_target", x: 7, y: 8, z: 9, ...fence });
+    const sentTarget = JSON.parse(upstreamWrites[2]);
+    assert.match(sentTarget.operator_id || "", /^[0-9a-f]{16}$/);
+    const { operator_id: _ignoredOpId, ...sentRest } = sentTarget;
+    assert.deepEqual(sentRest, { cmd: "set_target", x: 7, y: 8, z: 9, ...fence });
 
     client.close();
   } finally {
@@ -1016,9 +1019,13 @@ test("startGateway retains disarm across disconnected target, write error, and r
           schema: 2,
           boot_session: "0x1A",
           authority_epoch: 2,
+          driver_online: true,
+          laser_latched_off: true,
+          actuator_output_confirmed: true,
+          authority_label: "Hold (Operator)",
+          infeasible_hold: false,
           motion_mode: "MOTION_INHIBITED",
           applied_laser_mw: 0,
-          actuator_output_confirmed: true,
         }) + "\n",
         "utf8"
       )
@@ -1027,6 +1034,277 @@ test("startGateway retains disarm across disconnected target, write error, and r
     assert.ok(received.some((m) => m.schema === 2 && m.motion_mode === "MOTION_INHIBITED"));
 
     client.close();
+  } finally {
+    await wss.shutdown();
+  }
+});
+
+test("startGateway requires driver+actuator confirmation on disarm, retries via timer, and blocks rearm while disarm_pending (P1-V32-01)", async () => {
+  const sockWrites = [];
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  stubSock.writableLength = 0;
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+  };
+  stubSock.write = (data, cb) => {
+    sockWrites.push(String(data).trim());
+    if (cb) queueMicrotask(() => cb(null));
+    return true;
+  };
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    disarmRetryMs: 80,
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const client = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+    await new Promise((resolve, reject) => {
+      client.once("open", resolve);
+      client.once("error", reject);
+    });
+
+    const received = [];
+    client.on("message", (b) => received.push(JSON.parse(b.toString("utf8"))));
+
+    // Initial armed snapshot
+    stubSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          authority_epoch: 1,
+          driver_online: true,
+          laser_latched_off: false,
+          actuator_output_confirmed: true,
+          authority_label: "Armed",
+          infeasible_hold: false,
+          motion_mode: "MOTION_ALLOWED",
+          applied_laser_mw: 850,
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    client.send(JSON.stringify({ cmd: "disarm" }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Snapshot claiming MOTION_INHIBITED but driver_online:false MUST NOT clear disarmRequired!
+    stubSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          authority_epoch: 2,
+          driver_online: false,
+          laser_latched_off: true,
+          actuator_output_confirmed: false,
+          authority_label: "Hold (Recovery)",
+          infeasible_hold: false,
+          motion_mode: "MOTION_INHIBITED",
+          applied_laser_mw: 0,
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 140));
+    const disarmCountAfterUnconfirmed = sockWrites.filter((l) => l === '{"cmd":"disarm"}').length;
+    assert.ok(
+      disarmCountAfterUnconfirmed >= 2,
+      `Expected independent disarmRetryTimer retries despite unconfirmed MOTION_INHIBITED snapshot, got ${disarmCountAfterUnconfirmed}`
+    );
+
+    // Rearm MUST be rejected while disarmRequired is still true
+    client.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "blocked-during-disarm",
+        expected_boot_session: "0x1A",
+        expected_epoch: 2,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      received.some((m) => m.gateway_error === "disarm_pending" && m.cmd === "rearm_begin"),
+      "Expected gateway to reject rearm_begin with disarm_pending until driver+actuator hold confirmed"
+    );
+
+    // Confirm hold with driver_online=true & actuator_output_confirmed=true -> clears disarmRequired
+    stubSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          authority_epoch: 2,
+          driver_online: true,
+          laser_latched_off: true,
+          actuator_output_confirmed: true,
+          authority_label: "Hold (Operator)",
+          infeasible_hold: false,
+          motion_mode: "MOTION_INHIBITED",
+          applied_laser_mw: 0,
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    client.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "allowed-after-disarm",
+        expected_boot_session: "0x1A",
+        expected_epoch: 2,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      sockWrites.some((w) => w.includes('"allowed-after-disarm"') && w.includes('"operator_id"')),
+      "Expected rearm_begin to pass with stamped operator_id once disarm confirmed"
+    );
+
+    client.close();
+  } finally {
+    await wss.shutdown();
+  }
+});
+
+test("startGateway enforces exclusive activeOperatorWs ownership and emergency disarm from observer (P1-V32-02)", async () => {
+  const sockWrites = [];
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  stubSock.writableLength = 0;
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+  };
+  stubSock.write = (data, cb) => {
+    sockWrites.push(String(data).trim());
+    if (cb) queueMicrotask(() => cb(null));
+    return true;
+  };
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const ws1 = new WebSocket(`ws://127.0.0.1:${wsPort}`, { headers: { Origin: "http://127.0.0.1:4173" } });
+    const ws2 = new WebSocket(`ws://127.0.0.1:${wsPort}`, { headers: { Origin: "http://127.0.0.1:4173" } });
+    await Promise.all([
+      new Promise((r, j) => { ws1.once("open", r); ws1.once("error", j); }),
+      new Promise((r, j) => { ws2.once("open", r); ws2.once("error", j); }),
+    ]);
+
+    const rx1 = [];
+    const rx2 = [];
+    ws1.on("message", (b) => rx1.push(JSON.parse(b.toString("utf8"))));
+    ws2.on("message", (b) => rx2.push(JSON.parse(b.toString("utf8"))));
+
+    // ws1 claims active operator ownership
+    ws1.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "op1-begin",
+        expected_boot_session: "0x1A",
+        expected_epoch: 1,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // ws2 mutating command MUST be rejected with operator_session_conflict, while sync_clock & disarm remain allowed
+    ws2.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "op1-begin",
+        expected_boot_session: "0x1A",
+        expected_epoch: 1,
+      })
+    );
+    ws2.send(JSON.stringify({ cmd: "sync_clock", nonce: "obs_sync_1" }));
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.ok(rx2.some((m) => m.gateway_error === "operator_session_conflict" && m.cmd === "rearm"));
+    assert.ok(sockWrites.some((w) => w.includes('"obs_sync_1"')));
+    assert.equal(sockWrites.some((w) => w.includes('"cmd":"rearm"')), false);
+
+    // Closing activeOperatorWs (ws1) MUST immediately dispatch disarm even while ws2 stays connected!
+    ws1.close();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(sockWrites.includes('{"cmd":"disarm"}'), "Closing active operator WS must immediately disarm even if passive WS remains connected");
+
+    // Feed confirmed disarm so ws2 can now claim operator session
+    stubSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          authority_epoch: 2,
+          driver_online: true,
+          laser_latched_off: true,
+          actuator_output_confirmed: true,
+          authority_label: "Hold (Operator)",
+          infeasible_hold: false,
+          motion_mode: "MOTION_INHIBITED",
+          applied_laser_mw: 0,
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    ws2.send(
+      JSON.stringify({
+        cmd: "set_planner_mode",
+        mode: "tangential_saturation",
+        expected_boot_session: "0x1A",
+        expected_epoch: 2,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(sockWrites.some((w) => w.includes('"tangential_saturation"') && w.includes('"operator_id"')));
+
+    ws2.close();
   } finally {
     await wss.shutdown();
   }

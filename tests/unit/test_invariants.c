@@ -1,10 +1,19 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "authority_fsm.h"
 #include "cbf_math.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static double pseudo_rand(uint64_t *rng) {
     *rng = (*rng * 6364136223846793005ULL) + 1442695040888963407ULL;
@@ -669,21 +678,42 @@ static void test_lease_expiry_and_pending_rearm_epoch_binding(void) {
     printf("[PASS] test_lease_expiry_and_pending_rearm_epoch_binding: ipc_expiry=OK epoch_bump=1->2 fence_isolation=OK\n");
 }
 
-/* Suite 15: Operator heartbeat parsing, read-only gating, and supervisor probe errno encoding */
+/* Suite 15: Operator heartbeat + operator_id parsing and real fork/waitpid secpol probe integration */
+static int run_forked_probe_errno(int sim_errno, int raise_sig, bool *out_is_denial) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        if (raise_sig != 0) {
+            kill(getpid(), raise_sig);
+        }
+        _exit(aegis_encode_probe_errno_exit(sim_errno));
+    }
+    int status = 0;
+    pid_t waited = waitpid(pid, &status, 0);
+    assert(waited == pid);
+    return aegis_decode_probe_wait_status(status, out_is_denial);
+}
+
 static void test_v32_operator_heartbeat_and_errno_encoding(void) {
     aegis_parsed_cmd_t hb;
-    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\"}", false, &hb));
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\",\"operator_id\":\"op_ab12\"}", false, &hb));
     assert(hb.kind == AEGIS_CMD_OPERATOR_HEARTBEAT);
+    assert(hb.has_operator_id == 1u && strcmp(hb.operator_id, "op_ab12") == 0);
     assert(aegis_validate_parsed_cmd(&hb, false));
     assert(!aegis_validate_parsed_cmd(&hb, true));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\"}", true, &hb));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\",\"expected_epoch\":1,\"expected_boot_session\":\"0x1\"}", false, &hb));
 
-    int eperm_code = 100 + EPERM;
-    int eacces_code = 100 + EACCES;
-    assert(eperm_code > 100 && eperm_code <= 225 && (eperm_code - 100) == EPERM);
-    assert(eacces_code > 100 && eacces_code <= 225 && (eacces_code - 100) == EACCES);
-    assert(eperm_code != eacces_code);
+    aegis_parsed_cmd_t sync_with_op;
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"sc1\",\"operator_id\":\"op_1\"}", true, &sync_with_op));
+
+    bool is_denial = false;
+    assert(run_forked_probe_errno(EPERM, 0, &is_denial) == EPERM && is_denial);
+    assert(run_forked_probe_errno(EACCES, 0, &is_denial) == EACCES && is_denial);
+    assert(run_forked_probe_errno(ENOENT, 0, &is_denial) == ENOENT && !is_denial);
+    assert(run_forked_probe_errno(0, 0, &is_denial) == 0 && !is_denial);
+    assert(run_forked_probe_errno(200, 0, &is_denial) == 0 && !is_denial);
+    assert(run_forked_probe_errno(0, SIGKILL, &is_denial) == 0 && !is_denial);
 
     aegis_op_link_event_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -692,7 +722,40 @@ static void test_v32_operator_heartbeat_and_errno_encoding(void) {
     ev.reason_code = AEGIS_OP_LINK_REASON_REPLACED;
     assert(ev.new_conn_gen > ev.prev_conn_gen && ev.reason_code == 2u);
 
-    printf("[PASS] test_v32_operator_heartbeat_and_errno_encoding: heartbeat=OK read_only_rejected=OK errno_preserving=OK\n");
+    printf("[PASS] test_v32_operator_heartbeat_and_errno_encoding: fork_waitpid=OK operator_id=OK secpol_decode=OK\n");
+}
+
+/* Suite 16: Delayed driver attachment and post-restart epoch reconciliation (P1-V32-03) */
+static void test_v33_delayed_driver_epoch_reconciliation(void) {
+    /* Case A: Fresh cold boot -> epoch 0, stays disarmed/idle, not restored */
+    authority_ctx_t cold;
+    aegis_authority_init(&cold, 0x101u);
+    uint64_t revoked = 0u;
+    bool reconciled = false;
+    bool restored = false;
+    assert(aegis_reconcile_driver_epoch(&cold, &revoked, &reconciled, 0u, 0u, 0u, 0, 500, &restored));
+    assert(reconciled && !restored);
+    assert(cold.authority_epoch == 0u && revoked == 0u && cold.state == AEGIS_AUTH_DISARMED);
+
+    /* Case B: Arbiter restarted while driver was offline and attaches later in step_control() */
+    authority_ctx_t restart;
+    aegis_authority_init(&restart, 0x101u);
+    revoked = 0u;
+    reconciled = false;
+    restored = false;
+    assert(aegis_reconcile_driver_epoch(&restart, &revoked, &reconciled, 4u, 900u, 320u, 412, 599, &restored));
+    assert(reconciled && restored);
+    assert(restart.authority_epoch == 5u);
+    assert(revoked == 4u);
+    assert(restart.last_sequence == 900u);
+    assert(restart.state == AEGIS_AUTH_HOLD_OPERATOR);
+
+    /* Case C: Driver already connected crashes cleanly and returns later without spurious epoch bump */
+    assert(aegis_reconcile_driver_epoch(&restart, &revoked, &reconciled, 4u, 905u, 325u, 599, 599, &restored));
+    assert(reconciled && !restored);
+    assert(restart.authority_epoch == 5u);
+
+    printf("[PASS] test_v33_delayed_driver_epoch_reconciliation: cold=0 delayed_restore=4->5 steady=5\n");
 }
 
 int main(void) {
@@ -711,6 +774,7 @@ int main(void) {
     test_canonical_command_parser_differential();
     test_lease_expiry_and_pending_rearm_epoch_binding();
     test_v32_operator_heartbeat_and_errno_encoding();
+    test_v33_delayed_driver_epoch_reconciliation();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

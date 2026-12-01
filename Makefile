@@ -35,7 +35,7 @@ qnx: build
 	$(QCC) $(CFLAGS_QNX) $(COMMON_SRCS) src/drv_pci_stage/main.c -o build/qnx/drv_pci_stage $(LDFLAGS_QNX)
 	$(QCC) $(CFLAGS_QNX) $(COMMON_SRCS) src/safety_arbiter/main.c -o build/qnx/safety_arbiter -lm -lslog2 -lsecpol
 	$(QCC) $(CFLAGS_QNX) $(COMMON_SRCS) src/ai_planner/main.c -o build/qnx/ai_planner -lm -lslog2 -lsecpol
-	$(QCC) $(CFLAGS_QNX) src/supervisor_d/main.c -o build/qnx/supervisor_d -lslog2 -lsecpol
+	$(QCC) $(CFLAGS_QNX) src/common/authority_fsm.c src/supervisor_d/main.c -o build/qnx/supervisor_d -lm -lslog2 -lsecpol
 	$(QCC) $(CFLAGS_QNX) src/telemetry_gw/main.c -o build/qnx/telemetry_gw -lslog2 -lsocket -lsecpol
 
 clean:

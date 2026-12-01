@@ -264,6 +264,13 @@ def verify_all(
         f"Screenshot boot_session {next(iter(shot_sessions))} != qnx_live_gates.boot_session {gate_session}",
     )
     check(gates_meta.get("gates_passed") == EXPECTED_GATES, f"gates_passed mismatch: {gates_meta.get('gates_passed')}")
+    hv_meta = manifest.get("host_verification", {})
+    check(
+        isinstance(hv_meta, dict)
+        and isinstance(hv_meta.get("c11_invariant_suites_passed"), int)
+        and hv_meta["c11_invariant_suites_passed"] >= 16,
+        f"Expected host_verification.c11_invariant_suites_passed >= 16, got {hv_meta.get('c11_invariant_suites_passed') if isinstance(hv_meta, dict) else hv_meta!r}",
+    )
 
     # 2. Exported telemetry snapshots + atomic DOM captures
     snap_rel = manifest.get("unified_telemetry_snapshots_file", "docs/evidence/unified-telemetry-snapshots.json")
@@ -297,6 +304,11 @@ def verify_all(
         dom = dom_captures[snap_key]
 
         check(norm_session(pkt.get("boot_session", "")) == gate_session, f"{snap_key} packet boot_session mismatch")
+        check(
+            isinstance(pkt.get("arbiter_incarnation"), str)
+            and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", pkt["arbiter_incarnation"])),
+            f"{snap_key} packet missing/invalid arbiter_incarnation: {pkt.get('arbiter_incarnation')!r}",
+        )
         check(pkt.get("source") == meta.get("source") == "qnx_8_0_qemu_target", f"{snap_key} source mismatch")
         check(meta.get("overflow_x") is False and dom.get("overflow_x") is False, f"{snap_key} overflow_x detected")
         check(meta.get("overflow_y") is False and dom.get("overflow_y") is False, f"{snap_key} overflow_y detected")
@@ -962,6 +974,11 @@ def verify_all(
         arb_probe.get("arbiter_pid_before") == int(m_arb_rst.group(1))
         and arb_probe.get("arbiter_pid_after") == int(m_arb_rst.group(2))
         and arb_probe.get("arbiter_pid_after") != arb_probe.get("arbiter_pid_before")
+        and isinstance(arb_probe.get("incarnation_before"), str)
+        and isinstance(arb_probe.get("incarnation_after"), str)
+        and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", arb_probe["incarnation_before"]))
+        and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", arb_probe["incarnation_after"]))
+        and arb_probe["incarnation_before"] != arb_probe["incarnation_after"]
         and arb_probe.get("driver_pid_preserved") == int(m_arb_rst.group(3)) == sup_probe["driver_pid_after"]
         and arb_probe.get("pre_epoch") == int(m_arb_rst.group(4))
         and arb_probe.get("restored_epoch") == int(m_arb_rst.group(5))
@@ -972,6 +989,63 @@ def verify_all(
         and arb_probe.get("stale_fence_rejected") is True
         and arb_probe.get("breaches") == 0,
         f"arbiter_restart_probe invariant/transcript mismatch: {arb_probe!r}",
+    )
+
+    m_gw_rst = re.search(
+        r"^\[PASS\] live_qnx_gw_restart_rearm: gw_pid=(\d+)->(\d+)->(\d+) "
+        r"close_revoke_epoch=(\d+)->(\d+) cross_restart_rearm=rejected\((\d+)->(\d+)\)$",
+        gate_section,
+        re.M,
+    )
+    check(m_gw_rst is not None, "Missing strict [PASS] live_qnx_gw_restart_rearm line in native-qnx-gates.txt")
+    gw_probe = gate_res.get("gw_restart_probe")
+    check(isinstance(gw_probe, dict), f"Missing gw_restart_probe in result JSON: {gw_probe!r}")
+    check(gates_meta.get("gw_restart_probe") == gw_probe, "manifest gw_restart_probe diverges from result JSON")
+    check(
+        gw_probe.get("gw_pid_before") == int(m_gw_rst.group(1))
+        and gw_probe.get("gw_pid_mid") == int(m_gw_rst.group(2))
+        and gw_probe.get("gw_pid_after") == int(m_gw_rst.group(3))
+        and len({gw_probe["gw_pid_before"], gw_probe["gw_pid_mid"], gw_probe["gw_pid_after"]}) == 3
+        and gw_probe.get("close_revoke_epoch_before") == int(m_gw_rst.group(4))
+        and gw_probe.get("close_revoke_epoch_after") == int(m_gw_rst.group(5))
+        and gw_probe.get("close_revoke_epoch_after") >= gw_probe.get("close_revoke_epoch_before") + 1
+        and gw_probe.get("cross_restart_rearm_accepted") is False
+        and gw_probe.get("rearm_rejections_before") == int(m_gw_rst.group(6))
+        and gw_probe.get("rearm_rejections_after") == int(m_gw_rst.group(7))
+        and gw_probe.get("rearm_rejections_after") > gw_probe.get("rearm_rejections_before")
+        and gw_probe.get("motion_mode") == "MOTION_INHIBITED"
+        and gw_probe.get("applied_laser_mw") == 0,
+        f"gw_restart_probe invariant/transcript mismatch: {gw_probe!r}",
+    )
+
+    m_sim_rst = re.search(
+        r"^\[PASS\] live_qnx_simultaneous_restart: arb_pid=(\d+)->(\d+) drv_pid=(\d+)->(\d+) "
+        r"epoch=(\d+)->(\d+) inc_changed=true drv_fd_leaks=0 breaches=0$",
+        gate_section,
+        re.M,
+    )
+    check(m_sim_rst is not None, "Missing strict [PASS] live_qnx_simultaneous_restart line in native-qnx-gates.txt")
+    sim_probe = gate_res.get("simultaneous_restart_probe")
+    check(isinstance(sim_probe, dict), f"Missing simultaneous_restart_probe in result JSON: {sim_probe!r}")
+    check(gates_meta.get("simultaneous_restart_probe") == sim_probe, "manifest simultaneous_restart_probe diverges from result JSON")
+    check(
+        sim_probe.get("arbiter_pid_before") == int(m_sim_rst.group(1))
+        and sim_probe.get("arbiter_pid_after") == int(m_sim_rst.group(2))
+        and sim_probe.get("arbiter_pid_after") != sim_probe.get("arbiter_pid_before")
+        and sim_probe.get("driver_pid_before") == int(m_sim_rst.group(3))
+        and sim_probe.get("driver_pid_after") == int(m_sim_rst.group(4))
+        and sim_probe.get("driver_pid_after") != sim_probe.get("driver_pid_before")
+        and isinstance(sim_probe.get("incarnation_before"), str)
+        and isinstance(sim_probe.get("incarnation_after"), str)
+        and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", sim_probe["incarnation_before"]))
+        and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", sim_probe["incarnation_after"]))
+        and sim_probe["incarnation_before"] != sim_probe["incarnation_after"]
+        and sim_probe.get("epoch_before") == int(m_sim_rst.group(5))
+        and sim_probe.get("epoch_after") == int(m_sim_rst.group(6))
+        and sim_probe.get("epoch_after") >= sim_probe.get("epoch_before") + 1
+        and sim_probe.get("drv_fd_leaks") == 0
+        and sim_probe.get("breaches") == 0,
+        f"simultaneous_restart_probe invariant/transcript mismatch: {sim_probe!r}",
     )
 
     m_fence = re.search(
@@ -1711,6 +1785,41 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_gw_restart_rearm_accepted(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["gw_restart_probe"]["cross_restart_rearm_accepted"] = True
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["gw_restart_probe"] = jdata["gw_restart_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_simultaneous_restart_epoch_rollback(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            pre_ep = int(jdata["simultaneous_restart_probe"]["epoch_before"])
+            old_after = int(jdata["simultaneous_restart_probe"]["epoch_after"])
+            jdata["simultaneous_restart_probe"]["epoch_after"] = pre_ep
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(
+                rf"(live_qnx_simultaneous_restart:[^\n]*epoch=){pre_ep}->{old_after}\b",
+                rf"\g<1>{pre_ep}->{pre_ep}",
+                txt,
+                count=1,
+            )
+            check(n == 1, "Expected live_qnx_simultaneous_restart epoch in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["simultaneous_restart_probe"] = jdata["simultaneous_restart_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1749,6 +1858,8 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_36_operator_lease_not_inhibited", m_operator_lease_not_inhibited, False),
             ("case_37_arbiter_restart_epoch_rollback", m_arbiter_restart_epoch_rollback, False),
             ("case_38_conn_replace_rearm_accepted", m_conn_replace_rearm_accepted, False),
+            ("case_39_gw_restart_rearm_accepted", m_gw_restart_rearm_accepted, False),
+            ("case_40_simultaneous_restart_epoch_rollback", m_simultaneous_restart_epoch_rollback, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1789,13 +1900,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 38-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 40-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 38/38 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 40/40 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

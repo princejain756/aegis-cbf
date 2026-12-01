@@ -47,6 +47,7 @@ export interface VerifiedSyncChallenge {
 
 export interface SourceFreshnessState {
   bootSession: string;
+  streamKey?: string;
   anchorOffsetMs: number | null;
   anchorRxMs: number;
   lastRxMs: number;
@@ -100,24 +101,39 @@ export function resetConnectionFreshness(
   };
 }
 
+export function buildTelemetryStreamKey(
+  bootSession: string,
+  arbiterIncarnation?: string,
+  arbiterPid?: number
+): string {
+  const suffix =
+    arbiterIncarnation ||
+    (Number.isInteger(arbiterPid) ? `pid-${arbiterPid}` : "0");
+  return `${bootSession}:${suffix}`;
+}
+
 export function updateSourceFreshness(
   prev: SourceFreshnessState | null,
   bootSession: string,
   elapsedMs: number,
   rxMs: number,
   syncAck?: { nonce: string; elapsed_ms: number } | null,
-  pendingChallenge?: PendingSyncChallenge | null
+  pendingChallenge?: PendingSyncChallenge | null,
+  streamKey?: string
 ): SourceFreshnessState {
-  const isSameBoot = Boolean(prev && prev.bootSession === bootSession);
+  const effectiveStreamKey = streamKey ?? bootSession;
+  const isSameStream = Boolean(
+    prev && (prev.streamKey ?? prev.bootSession) === effectiveStreamKey
+  );
   const offsetMs = rxMs - elapsedMs;
 
-  let anchorOffsetMs = isSameBoot && prev ? prev.anchorOffsetMs : null;
-  let anchorRxMs = isSameBoot && prev ? prev.anchorRxMs : rxMs;
-  let challengeVerified = isSameBoot && prev ? prev.challengeVerified : false;
-  let challengeStartRxMs = isSameBoot && prev
+  let anchorOffsetMs = isSameStream && prev ? prev.anchorOffsetMs : null;
+  let anchorRxMs = isSameStream && prev ? prev.anchorRxMs : rxMs;
+  let challengeVerified = isSameStream && prev ? prev.challengeVerified : false;
+  let challengeStartRxMs = isSameStream && prev
     ? prev.challengeStartRxMs
     : (pendingChallenge?.sentAtRxMs ?? rxMs);
-  let verifiedChallenge = isSameBoot && prev ? prev.verifiedChallenge : null;
+  let verifiedChallenge = isSameStream && prev ? prev.verifiedChallenge : null;
 
   if (
     challengeVerified &&
@@ -196,11 +212,12 @@ export function updateSourceFreshness(
 
   return {
     bootSession,
+    streamKey: effectiveStreamKey,
     anchorOffsetMs,
     anchorRxMs,
     lastRxMs: rxMs,
     lastElapsedMs: elapsedMs,
-    sampleCount: isSameBoot && prev ? prev.sampleCount + 1 : 1,
+    sampleCount: isSameStream && prev ? prev.sampleCount + 1 : 1,
     sourceLagMs,
     sourceSynced,
     challengeVerified,
@@ -617,6 +634,13 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
   if ("error" in obj || "gateway_error" in obj) return false;
   if (obj.schema !== 2) return false;
   if (typeof obj.boot_session !== "string" || obj.boot_session.length === 0) return false;
+  if (
+    obj.arbiter_incarnation !== undefined &&
+    (typeof obj.arbiter_incarnation !== "string" ||
+      !/^0x[0-9A-Fa-f]{1,16}$/.test(obj.arbiter_incarnation))
+  ) {
+    return false;
+  }
   if (typeof obj.motion_mode !== "string" || !VALID_MOTION_MODES.has(obj.motion_mode)) return false;
   if (
     !isVec3(obj.tip_pos_mm) ||

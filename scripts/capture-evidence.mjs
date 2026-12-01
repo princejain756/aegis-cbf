@@ -115,8 +115,10 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
     return false;
   };
 
+  window.__aegisActiveWs = null;
   window.WebSocket = function(url, protocols) {
     const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+    window.__aegisActiveWs = ws;
     let userOnMessage = null;
     Object.defineProperty(ws, "onmessage", {
       configurable: true,
@@ -171,6 +173,13 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
         if (item.fn) item.fn.call(item.ws, item.ev);
       }
     }
+  };
+
+  window.__aegisSendCmd = (payload) => {
+    const w = window.__aegisActiveWs;
+    if (!w || w.readyState !== 1) return false;
+    w.send(JSON.stringify(payload));
+    return true;
   };
 
   window.__aegisTryLockMatchingFrame = (kind, maxAgeMs) => {
@@ -563,6 +572,9 @@ try {
       8000
     );
   }
+  wsCmd.close();
+  await sleep(100);
+  wsCmd = await openCommandWs();
 
   browser = await chromium.launch({
     headless: true,
@@ -589,6 +601,13 @@ try {
     { timeout: 12000 }
   );
 
+  const sendViaPage = async (payload) => {
+    const ok = await page.evaluate((cmd) => window.__aegisSendCmd(cmd), payload);
+    if (!ok) {
+      throw new Error(`Browser WebSocket not open when sending ${JSON.stringify(payload)}`);
+    }
+  };
+
   const rearmWithRetry = async (reqIds, pred, desc) => {
     let lastErr = null;
     for (let i = 0; i < reqIds.length; i += 1) {
@@ -599,14 +618,14 @@ try {
         `${desc} fence packet`,
         8000
       );
-      wsCmd.send({
+      await sendViaPage({
         cmd: "rearm_begin",
         request_id: rid,
         expected_boot_session: fencePkt.boot_session,
         expected_epoch: fencePkt.authority_epoch,
       });
       await sleep(1050);
-      wsCmd.send({
+      await sendViaPage({
         cmd: "rearm",
         request_id: rid,
         expected_boot_session: fencePkt.boot_session,
@@ -669,7 +688,7 @@ try {
 
   // Shot 3: Daylight - live confined secpol + arbiter EPERM exploit probe + explicit re-arm + Diagnostics drawer open.
   await ensureDark(page, false);
-  wsCmd.send({ cmd: "run_secpol_exploit" });
+  await sendViaPage({ cmd: "run_secpol_exploit" });
   await waitForWsCondition(
     wsCmd,
     (p) => p.secpol_denials_count >= 1 && p.arbiter_role_denials_count >= 2,

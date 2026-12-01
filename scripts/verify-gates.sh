@@ -1031,6 +1031,16 @@ for _ in range(120):
         restored_snap = snap
         break
 check(restored_snap is not None, "live_qnx_arbiter_restart: respawned safety_arbiter did not publish ARBITER_RESTORED 0 mW hold")
+pre_inc = arb_pre_snap.get("arbiter_incarnation")
+restored_inc = restored_snap.get("arbiter_incarnation")
+check(
+    isinstance(pre_inc, str)
+    and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", pre_inc))
+    and isinstance(restored_inc, str)
+    and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", restored_inc))
+    and pre_inc != restored_inc,
+    f"live_qnx_arbiter_restart incarnation missing or unchanged: before={pre_inc!r} after={restored_inc!r}",
+)
 check(int(restored_snap["driver_pid"]) == drv_pid_before, f"live_qnx_arbiter_restart driver_pid changed: {drv_pid_before} -> {restored_snap['driver_pid']}")
 check(int(restored_snap["authority_epoch"]) >= pre_arb_epoch + 1, f"live_qnx_arbiter_restart epoch rolled back: {pre_arb_epoch} -> {restored_snap['authority_epoch']}")
 check(int(restored_snap.get("revoked_epoch", 0)) == pre_arb_epoch, f"live_qnx_arbiter_restart revoked_epoch mismatch: {restored_snap.get('revoked_epoch')} != {pre_arb_epoch}")
@@ -1087,6 +1097,8 @@ arbiter_restart_probe = {
     "arbiter_pid_before": pre_arb_pid,
     "arbiter_pid_after": new_arb_pid,
     "driver_pid_preserved": drv_pid_before,
+    "incarnation_before": pre_inc,
+    "incarnation_after": restored_inc,
     "pre_epoch": pre_arb_epoch,
     "restored_epoch": restored_epoch,
     "revoked_epoch": int(restored_snap["revoked_epoch"]),
@@ -1364,6 +1376,224 @@ print(
     f"epoch={probe_reserved['pre_epoch']}->{probe_reserved['post_epoch']})"
 )
 
+
+def reconnect_qnx_sock(timeout_s=6.0):
+    global sock, stream
+    try:
+        stream.close()
+    except Exception:
+        pass
+    try:
+        sock.close()
+    except Exception:
+        pass
+    deadline = time.monotonic() + timeout_s
+    last_err = None
+    while time.monotonic() < deadline:
+        try:
+            s = socket.create_connection(("127.0.0.1", telem_port), timeout=4.0)
+            st = s.makefile("r")
+            line = st.readline()
+            if line:
+                obj = json.loads(line)
+                sock = s
+                stream = st
+                return obj
+            st.close()
+            s.close()
+        except Exception as exc:
+            last_err = exc
+        time.sleep(0.15)
+    raise VerificationError(f"Failed to reconnect to telemetry_gw on 127.0.0.1:{telem_port}: {last_err}")
+
+
+def resolve_gw_pid_excluding(excluded_pids, timeout_s=6.0):
+    deadline = time.monotonic() + timeout_s
+    last_out = ""
+    while time.monotonic() < deadline:
+        last_out = run_cmd("pidin -F '%a %N' | grep telemetry_gw", 0.7)
+        pids = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*(\d+)\s+telemetry_gw\b", last_out)]
+        fresh = [p for p in pids if p not in excluded_pids]
+        if fresh:
+            return fresh[-1]
+        time.sleep(0.2)
+    raise VerificationError(f"Timed out waiting for replacement telemetry_gw PID (excluded={excluded_pids}):\n{last_out}")
+
+
+# Probe 0d: live_qnx_gw_restart_rearm (killing telemetry_gw revokes armed authority on /dev/aegis/operator close + blocks cross-restart rearm completion)
+gw_base_snap = read_qnx_snap(keep_op_alive=False)
+gw_arm_ep = int(gw_base_snap["authority_epoch"])
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-gw-arm",
+        "expected_epoch": gw_arm_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(1.05)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-gw-arm",
+        "expected_epoch": gw_arm_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+gw_armed_snap = None
+for _ in range(60):
+    snap = read_qnx_snap()
+    if (
+        snap["receipt"].get("request_id") == "verify-qnx-gw-arm"
+        and snap["motion_mode"] != "MOTION_INHIBITED"
+        and int(snap.get("applied_laser_mw", 0)) > 0
+    ):
+        gw_armed_snap = snap
+        break
+check(gw_armed_snap is not None, "live_qnx_gw_restart_rearm: failed to arm before killing telemetry_gw")
+gw_pre_epoch = int(gw_armed_snap["authority_epoch"])
+gw_pre_ev_seq = int(gw_armed_snap["event_seq"])
+gw_pid_1 = resolve_gw_pid_excluding(set(), timeout_s=3.0)
+kill_gw1_out = run_cmd(f"kill -9 {gw_pid_1}; echo KILL_GW1_RC=$?", 0.6)
+check("KILL_GW1_RC=0" in kill_gw1_out, f"live_qnx_gw_restart_rearm kill -9 gw1 failed:\n{kill_gw1_out}")
+gw_pid_2 = resolve_gw_pid_excluding({gw_pid_1}, timeout_s=6.0)
+reconnect_qnx_sock(timeout_s=6.0)
+
+close_revoke_snap = None
+for _ in range(60):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if (
+        snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap.get("applied_laser_mw", 0)) == 0
+        and snap.get("actuator_output_confirmed") is True
+        and int(snap["authority_epoch"]) >= gw_pre_epoch + 1
+        and int(snap.get("revoked_epoch", 0)) == gw_pre_epoch
+        and any(e.get("event") == "OP_LINK_LOST" and int(e.get("seq", 0)) > gw_pre_ev_seq for e in snap.get("events", []))
+    ):
+        close_revoke_snap = snap
+        break
+check(close_revoke_snap is not None, "live_qnx_gw_restart_rearm: closing /dev/aegis/operator did not revoke armed authority")
+close_rev_ep = int(close_revoke_snap["authority_epoch"])
+
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-gw-restart",
+        "expected_epoch": close_rev_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(0.15)
+kill_gw2_out = run_cmd(f"kill -9 {gw_pid_2}; echo KILL_GW2_RC=$?", 0.6)
+check("KILL_GW2_RC=0" in kill_gw2_out, f"live_qnx_gw_restart_rearm kill -9 gw2 failed:\n{kill_gw2_out}")
+gw_pid_3 = resolve_gw_pid_excluding({gw_pid_1, gw_pid_2}, timeout_s=6.0)
+pre_cross_snap = reconnect_qnx_sock(timeout_s=6.0)
+time.sleep(0.85)
+pre_cross_snap = read_qnx_snap(keep_op_alive=False)
+gw_rej_before = int(pre_cross_snap.get("rearm_rejections_count", 0))
+gw_cross_ep_before = int(pre_cross_snap["authority_epoch"])
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-gw-restart",
+        "expected_epoch": gw_cross_ep_before,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+gw_cross_snap = None
+for _ in range(45):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if int(snap.get("rearm_rejections_count", 0)) > gw_rej_before:
+        gw_cross_snap = snap
+        break
+check(gw_cross_snap is not None, "live_qnx_gw_restart_rearm: rearm completion after telemetry_gw respawn was not rejected")
+check(
+    gw_cross_snap["motion_mode"] == "MOTION_INHIBITED"
+    and int(gw_cross_snap.get("applied_laser_mw", 0)) == 0
+    and int(gw_cross_snap["authority_epoch"]) == gw_cross_ep_before,
+    "live_qnx_gw_restart_rearm did not remain safely inhibited",
+)
+gw_rej_after = int(gw_cross_snap["rearm_rejections_count"])
+gw_restart_probe = {
+    "gw_pid_before": gw_pid_1,
+    "gw_pid_mid": gw_pid_2,
+    "gw_pid_after": gw_pid_3,
+    "close_revoke_epoch_before": gw_pre_epoch,
+    "close_revoke_epoch_after": close_rev_ep,
+    "cross_restart_rearm_accepted": False,
+    "rearm_rejections_before": gw_rej_before,
+    "rearm_rejections_after": gw_rej_after,
+    "motion_mode": "MOTION_INHIBITED",
+    "applied_laser_mw": 0,
+}
+print(
+    f"[PASS] live_qnx_gw_restart_rearm: gw_pid={gw_pid_1}->{gw_pid_2}->{gw_pid_3} "
+    f"close_revoke_epoch={gw_pre_epoch}->{close_rev_ep} "
+    f"cross_restart_rearm=rejected({gw_rej_before}->{gw_rej_after})"
+)
+
+# Probe 0e: live_qnx_simultaneous_restart (kill -9 both drv_pci_stage and safety_arbiter -> non-blocking respawn + delayed driver epoch reconciliation + FD confinement)
+sim_pre = read_qnx_snap(keep_op_alive=False)
+sim_arb_before = int(sim_pre["arbiter_pid"])
+sim_drv_before = int(sim_pre["driver_pid"])
+sim_inc_before = str(sim_pre.get("arbiter_incarnation", ""))
+sim_ep_before = int(sim_pre["authority_epoch"])
+check(bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", sim_inc_before)), f"Missing pre-crash arbiter_incarnation: {sim_inc_before!r}")
+kill_sim_out = run_cmd(f"kill -9 {sim_drv_before} {sim_arb_before}; echo KILL_SIM_RC=$?", 0.8)
+check("KILL_SIM_RC=0" in kill_sim_out, f"live_qnx_simultaneous_restart kill -9 failed:\n{kill_sim_out}")
+
+sim_post = None
+sim_deadline = time.monotonic() + 12.0
+while time.monotonic() < sim_deadline:
+    try:
+        snap = read_qnx_snap(keep_op_alive=False)
+    except Exception:
+        snap = reconnect_qnx_sock(timeout_s=4.0)
+    inc_now = str(snap.get("arbiter_incarnation", ""))
+    if (
+        int(snap["arbiter_pid"]) != sim_arb_before
+        and int(snap["driver_pid"]) != sim_drv_before
+        and snap.get("driver_online") is True
+        and snap.get("actuator_output_confirmed") is True
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap.get("applied_laser_mw", 0)) == 0
+        and int(snap["authority_epoch"]) >= sim_ep_before + 1
+        and inc_now != sim_inc_before
+        and bool(re.fullmatch(r"0x[0-9A-Fa-f]{1,16}", inc_now))
+        and int(snap.get("boundary_breaches_count", -1)) == 0
+    ):
+        sim_post = snap
+        break
+    time.sleep(0.1)
+check(sim_post is not None, "live_qnx_simultaneous_restart: supervisor_d did not reconcile simultaneous driver+arbiter respawn fail-closed")
+sim_arb_after = int(sim_post["arbiter_pid"])
+sim_drv_after = int(sim_post["driver_pid"])
+sim_inc_after = str(sim_post["arbiter_incarnation"])
+sim_ep_after = int(sim_post["authority_epoch"])
+fds_out = run_cmd(f"pidin -p {sim_drv_after} fds", 1.0)
+check(len(fds_out.strip()) > 0, f"live_qnx_simultaneous_restart pidin fds returned empty for pid={sim_drv_after}")
+drv_fd_leaks = 0
+if "/dev/aegis/operator" in fds_out or "/dev/aegis/intent" in fds_out:
+    drv_fd_leaks += 1
+check(drv_fd_leaks == 0, f"live_qnx_simultaneous_restart detected leaked arbiter FDs on drv pid={sim_drv_after}:\n{fds_out}")
+simultaneous_restart_probe = {
+    "arbiter_pid_before": sim_arb_before,
+    "arbiter_pid_after": sim_arb_after,
+    "driver_pid_before": sim_drv_before,
+    "driver_pid_after": sim_drv_after,
+    "incarnation_before": sim_inc_before,
+    "incarnation_after": sim_inc_after,
+    "epoch_before": sim_ep_before,
+    "epoch_after": sim_ep_after,
+    "drv_fd_leaks": drv_fd_leaks,
+    "breaches": 0,
+}
+print(
+    f"[PASS] live_qnx_simultaneous_restart: arb_pid={sim_arb_before}->{sim_arb_after} "
+    f"drv_pid={sim_drv_before}->{sim_drv_after} epoch={sim_ep_before}->{sim_ep_after} "
+    f"inc_changed=true drv_fd_leaks=0 breaches=0"
+)
+
 if json_out:
     out_dir = os.path.dirname(os.path.abspath(json_out))
     if out_dir:
@@ -1416,6 +1646,8 @@ if json_out:
         "operator_lease_probe": operator_lease_probe,
         "conn_replace_probe": conn_replace_probe,
         "arbiter_restart_probe": arbiter_restart_probe,
+        "gw_restart_probe": gw_restart_probe,
+        "simultaneous_restart_probe": simultaneous_restart_probe,
         "authority_fence_probes": authority_fence_probes,
         "gate7b_probes": [probe_standard, probe_reserved],
         "all_gates_passed": True,

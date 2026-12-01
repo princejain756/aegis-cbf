@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "aegis_protocol.h"
+#include "authority_fsm.h"
 
 #ifdef __QNX__
 #include <pthread.h>
@@ -28,6 +29,8 @@ typedef struct {
     const char *wait_dev_b;
     pid_t       pid;
     int64_t     respawn_at_ns;
+    bool        awaiting_ready;
+    int64_t     ready_deadline_ns;
 } child_proc_t;
 
 static volatile sig_atomic_t g_running = 1;
@@ -46,6 +49,7 @@ static uint64_t mint_boot_session(void) {
     uint64_t s = 0u;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
         ssize_t n = read(fd, &s, sizeof(s));
         close(fd);
         if (n == (ssize_t)sizeof(s) && s != 0u) {
@@ -224,7 +228,22 @@ static pid_t spawn_confined_ai_probe(const char *bin_dir, const char *session_ar
     return child_pid;
 }
 
-static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc_t *c) {
+static int sup_stat_bounded(const char *path, struct stat *st) {
+    uint64_t tmo_ns = 15000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    return stat(path, st);
+}
+
+static bool child_devices_ready(const child_proc_t *c) {
+    struct stat st;
+    bool ok_a = (c->wait_dev_a == NULL) ||
+                (sup_stat_bounded(c->wait_dev_a, &st) == 0 || errno == EPERM || errno == EACCES);
+    bool ok_b = (c->wait_dev_b == NULL) ||
+                (sup_stat_bounded(c->wait_dev_b, &st) == 0 || errno == EPERM || errno == EACCES);
+    return ok_a && ok_b;
+}
+
+static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc_t *c, bool wait_sync) {
     char path[256];
     snprintf(path, sizeof(path), "%s/%s", bin_dir, c->bin_name);
 
@@ -241,12 +260,18 @@ static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc
 
     c->pid = pid;
     c->respawn_at_ns = 0;
+    c->awaiting_ready = false;
+    c->ready_deadline_ns = 0;
     fprintf(stdout, "[supervisor_d pid=%d] spawned %s as pid=%d type=%s session=%s\n",
             (int)getpid(), c->name, (int)pid, c->secpol_type, session_arg);
     fflush(stdout);
 
     if (c->wait_dev_a != NULL || c->wait_dev_b != NULL) {
-        struct stat st;
+        if (!wait_sync) {
+            c->awaiting_ready = true;
+            c->ready_deadline_ns = monotonic_ns() + 4000000000LL;
+            return pid;
+        }
         for (int i = 0; i < 80; i++) {
             int wstatus = 0;
             pid_t dead = waitpid(pid, &wstatus, WNOHANG);
@@ -257,14 +282,10 @@ static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc
                 c->pid = -1;
                 return -1;
             }
-            bool ok_a = (c->wait_dev_a == NULL) || (stat(c->wait_dev_a, &st) == 0 || errno == EPERM || errno == EACCES);
-            bool ok_b = (c->wait_dev_b == NULL) || (stat(c->wait_dev_b, &st) == 0 || errno == EPERM || errno == EACCES);
-            if (ok_a && ok_b) break;
+            if (child_devices_ready(c)) break;
             usleep(50000);
         }
-        bool fin_a = (c->wait_dev_a == NULL) || (stat(c->wait_dev_a, &st) == 0 || errno == EPERM || errno == EACCES);
-        bool fin_b = (c->wait_dev_b == NULL) || (stat(c->wait_dev_b, &st) == 0 || errno == EPERM || errno == EACCES);
-        if (!fin_a || !fin_b) {
+        if (!child_devices_ready(c)) {
             fprintf(stderr, "[supervisor_d FATAL] timed out waiting for %s device nodes (%s %s)\n",
                     c->name,
                     c->wait_dev_a ? c->wait_dev_a : "-",
@@ -294,14 +315,14 @@ int main(int argc, char **argv) {
     snprintf(session_arg, sizeof(session_arg), "0x%012llX", (unsigned long long)boot_session);
 
     child_proc_t procs[4] = {
-        { "drv_pci_stage",  "drv_pci_stage",  "aegis_drv_t", AEGIS_DEV_STAGE_HW, NULL,               -1, 0 },
-        { "safety_arbiter", "safety_arbiter", "aegis_arb_t", AEGIS_DEV_INTENT,   AEGIS_DEV_OPERATOR, -1, 0 },
-        { "ai_planner",     "ai_planner",     "aegis_ai_t",  NULL,               NULL,               -1, 0 },
-        { "telemetry_gw",   "telemetry_gw",   "aegis_net_t", NULL,               NULL,               -1, 0 }
+        { "drv_pci_stage",  "drv_pci_stage",  "aegis_drv_t", AEGIS_DEV_STAGE_HW, NULL,               -1, 0, false, 0 },
+        { "safety_arbiter", "safety_arbiter", "aegis_arb_t", AEGIS_DEV_INTENT,   AEGIS_DEV_OPERATOR, -1, 0, false, 0 },
+        { "ai_planner",     "ai_planner",     "aegis_ai_t",  NULL,               NULL,               -1, 0, false, 0 },
+        { "telemetry_gw",   "telemetry_gw",   "aegis_net_t", NULL,               NULL,               -1, 0, false, 0 }
     };
 
     for (int i = 0; i < 4; i++) {
-        if (spawn_role(bin_dir, session_arg, &procs[i]) <= 0) {
+        if (spawn_role(bin_dir, session_arg, &procs[i], true) <= 0) {
             fprintf(stderr, "[supervisor_d FATAL] startup aborted because %s failed closed\n", procs[i].name);
             fflush(stderr);
             for (int j = i - 1; j >= 0; j--) {
@@ -332,9 +353,9 @@ int main(int argc, char **argv) {
         while ((dead = waitpid(-1, &status, WNOHANG)) > 0) {
             if (dead == probe_pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
                 if (probe_stage == SUP_PROBE_HW_RUNNING) {
-                    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-                    int obs_errno = (exit_code > 100 && exit_code <= 225) ? (exit_code - 100) : 0;
-                    if (obs_errno == EPERM || obs_errno == EACCES) {
+                    bool is_denial = false;
+                    int obs_errno = aegis_decode_probe_wait_status(status, &is_denial);
+                    if (is_denial) {
                         pthread_mutex_lock(&shared.mu);
                         shared.report_pid = (int32_t)dead;
                         shared.report_errno = (int32_t)obs_errno;
@@ -362,6 +383,8 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < 4; i++) {
                     if (procs[i].pid == dead) {
                         procs[i].pid = -1;
+                        procs[i].awaiting_ready = false;
+                        procs[i].ready_deadline_ns = 0;
                         procs[i].respawn_at_ns = monotonic_ns() + 800000000LL;
                         if (i == 1) {
                             pthread_mutex_lock(&shared.mu);
@@ -403,9 +426,26 @@ int main(int argc, char **argv) {
         now = monotonic_ns();
         for (int i = 0; i < 4; i++) {
             if (procs[i].pid < 0 && procs[i].respawn_at_ns > 0 && now >= procs[i].respawn_at_ns) {
-                if (spawn_role(bin_dir, session_arg, &procs[i]) <= 0) {
+                if (spawn_role(bin_dir, session_arg, &procs[i], false) <= 0) {
                     fprintf(stderr, "[supervisor_d FATAL] respawn of %s failed closed; aborting supervisor\n", procs[i].name);
                     fflush(stderr);
+                    g_running = 0;
+                    break;
+                }
+            }
+            if (procs[i].pid > 0 && procs[i].awaiting_ready) {
+                if (child_devices_ready(&procs[i])) {
+                    procs[i].awaiting_ready = false;
+                    procs[i].ready_deadline_ns = 0;
+                } else if (now >= procs[i].ready_deadline_ns) {
+                    fprintf(stderr, "[supervisor_d FATAL] timed out waiting for respawned %s device nodes (%s %s)\n",
+                            procs[i].name,
+                            procs[i].wait_dev_a ? procs[i].wait_dev_a : "-",
+                            procs[i].wait_dev_b ? procs[i].wait_dev_b : "-");
+                    fflush(stderr);
+                    kill(procs[i].pid, SIGTERM);
+                    procs[i].pid = -1;
+                    procs[i].awaiting_ready = false;
                     g_running = 0;
                     break;
                 }

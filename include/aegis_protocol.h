@@ -146,6 +146,7 @@ typedef struct {
 typedef struct {
     uint32_t schema_version;
     uint64_t boot_session;
+    uint64_t arbiter_incarnation;
     uint64_t authority_epoch;
     uint64_t event_seq;
     int32_t  planner_pid;
@@ -326,7 +327,8 @@ typedef struct {
     uint8_t  has_planner_mode;
     uint8_t  has_expected_epoch;
     uint8_t  has_expected_boot_session;
-    uint8_t  reserved_flags[2];
+    uint8_t  has_operator_id;
+    uint8_t  reserved_flag;
     double   x;
     double   y;
     double   z;
@@ -334,6 +336,7 @@ typedef struct {
     uint64_t expected_boot_session;
     char     request_id[64];
     char     nonce[40];
+    char     operator_id[40];
 } aegis_parsed_cmd_t;
 
 typedef struct {
@@ -569,7 +572,10 @@ static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool
         return false;
     }
     if (cmd->kind == AEGIS_CMD_SYNC_CLOCK) {
-        return aegis_is_valid_token_str(cmd->nonce, 32u);
+        return !cmd->has_operator_id && aegis_is_valid_token_str(cmd->nonce, 32u);
+    }
+    if (cmd->has_operator_id && !aegis_is_valid_token_str(cmd->operator_id, 32u)) {
+        return false;
     }
     if (cmd->kind == AEGIS_CMD_REARM_BEGIN || cmd->kind == AEGIS_CMD_REARM) {
         return aegis_is_valid_token_str(cmd->request_id, 48u);
@@ -729,6 +735,15 @@ static inline bool aegis_parse_operator_cmd_json(
             bool val_bad = false;
             p = aegis_json_scan_string(p, sess_str, sizeof(sess_str), &val_bad);
             if (!p || val_bad || !aegis_parse_hex_u64_str(sess_str, &out->expected_boot_session)) {
+                return false;
+            }
+        } else if (strcmp(key, "operator_id") == 0) {
+            has_extra_non_nonce = true;
+            if (out->has_operator_id) return false;
+            out->has_operator_id = 1u;
+            bool val_bad = false;
+            p = aegis_json_scan_string(p, out->operator_id, sizeof(out->operator_id), &val_bad);
+            if (!p || val_bad || !aegis_is_valid_token_str(out->operator_id, 32u)) {
                 return false;
             }
         } else {

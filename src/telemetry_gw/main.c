@@ -46,6 +46,16 @@ static bool gw_set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+static void gw_set_cloexec(int fd) {
+    if (fd < 0) return;
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    } else {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+}
+
 typedef struct {
     char   buf[6144];
     size_t len;
@@ -165,6 +175,7 @@ static void gw_handle_poll_events(
     if (pfds[0].revents & POLLIN) {
         int c = accept(srv, NULL, NULL);
         if (c >= 0) {
+            gw_set_cloexec(c);
             if (!gw_set_nonblocking(c)) {
                 close(c);
             } else {
@@ -192,6 +203,14 @@ static void gw_handle_poll_events(
 #include <secpol/secpol.h>
 #include <sys/neutrino.h>
 #include <sys/slog2.h>
+
+static int gw_open_operator_bounded(bool read_only) {
+    uint64_t tmo_ns = 50000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    int fd = open(AEGIS_DEV_OPERATOR, (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+    gw_set_cloexec(fd);
+    return fd;
+}
 
 static int gw_arb_devctl_bounded(int fd, int dcmd, void *buf, size_t len) {
     uint64_t tmo_ns = 50000000ULL;
@@ -280,6 +299,7 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
     int n = snprintf(
         tx->buf, sizeof(tx->buf),
         "{\"schema\":%u,\"source\":\"qnx_8_0_qemu_target\",\"boot_session\":\"0x%012llX\","
+        "\"arbiter_incarnation\":\"0x%016llX\","
         "\"elapsed_ms\":%lld,\"authority_epoch\":%llu,\"revoked_epoch\":%llu,\"event_seq\":%llu,"
         "\"planner_pid\":%d,\"prev_planner_pid\":%d,\"arbiter_pid\":%d,"
         "\"driver_pid\":%d,\"prev_driver_pid\":%d,"
@@ -314,6 +334,7 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
         "\"events\":%s}\n",
         s->base.schema_version,
         (unsigned long long)s->base.boot_session,
+        (unsigned long long)s->base.arbiter_incarnation,
         (long long)s->elapsed_ms,
         (unsigned long long)s->base.authority_epoch,
         (unsigned long long)s->revoked_epoch,
@@ -426,6 +447,7 @@ int main(int argc, char **argv) {
         perror("socket");
         return EXIT_FAILURE;
     }
+    gw_set_cloexec(srv);
     int yes = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
@@ -465,12 +487,15 @@ int main(int argc, char **argv) {
     size_t rx_len = 0;
     gw_tx_state_t tx;
     gw_tx_reset(&tx);
-    uint64_t conn_gen = 0u;
+    uint64_t gw_base = (((uint64_t)(monotonic_ns() / 1000LL) & 0x00000FFFFFFFFFFFULL) ^
+                        ((uint64_t)(uint32_t)getpid() << 24));
+    if (gw_base == 0u) gw_base = 1u;
+    uint64_t conn_gen = (gw_base << 20) | 1u;
     qnx_gw_ctx_t qnx_ctx = { &op_fd, &conn_gen };
 
     while (g_running) {
         if (op_fd < 0) {
-            op_fd = open(AEGIS_DEV_OPERATOR, (g_read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+            op_fd = gw_open_operator_bounded(g_read_only);
         }
 
         int had_client = (client_fd >= 0);
@@ -646,7 +671,7 @@ static int run_poll_lifecycle_selftest(void) {
         close(peer1); close(srv); return 1;
     }
 
-    /* Case 1: Fill socket send buffer until EAGAIN, verify partial TX + POLLOUT completion. */
+    /* Case 1: Fill socket send buffer until EAGAIN (down to 1-byte writes), verify partial/deferred TX + POLLOUT completion. */
     int sndbuf = 4096;
     setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     char filler[4096];
@@ -662,6 +687,20 @@ static int run_poll_lifecycle_selftest(void) {
             break;
         } else if (w < 0 && errno != EINTR) {
             break;
+        }
+    }
+    if (hit_eagain) {
+        hit_eagain = false;
+        for (int i = 0; i < 8192; i++) {
+            ssize_t w = send(client_fd, filler, 1u, 0);
+            if (w > 0) {
+                filler_sent += (size_t)w;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                hit_eagain = true;
+                break;
+            } else if (w < 0 && errno != EINTR) {
+                break;
+            }
         }
     }
     if (!hit_eagain) {

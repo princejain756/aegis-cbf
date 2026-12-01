@@ -867,3 +867,40 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
     assert.equal(/[—–]/.test(text), false, "No em or en dashes allowed in UI copy");
   }
 });
+
+test("buildTelemetryStreamKey and updateSourceFreshness reset clock anchor and challenge across arbiter restarts under same boot_session (P2-V32-05)", async () => {
+  const tc = await import("../src/lib/truthContract.ts");
+  const k1 = tc.buildTelemetryStreamKey("0x1A2B", "0x00010000000A3615", 500);
+  const k2 = tc.buildTelemetryStreamKey("0x1A2B", "0x00020000000A3615", 712);
+  assert.notEqual(k1, k2);
+
+  let sf = tc.updateSourceFreshness(
+    null,
+    "0x1A2B",
+    5000,
+    1000,
+    { nonce: "c1", elapsed_ms: 4990 },
+    { nonce: "c1", sentAtRxMs: 980 },
+    k1
+  );
+  assert.equal(sf.challengeVerified, true);
+  assert.equal(sf.streamKey, k1);
+
+  // Arbiter restarts under same boot_session with reset elapsed_ms=12 and new incarnation k2
+  sf = tc.updateSourceFreshness(sf, "0x1A2B", 12, 1200, null, { nonce: "c2", sentAtRxMs: 1190 }, k2);
+  assert.equal(sf.streamKey, k2);
+  assert.equal(sf.challengeVerified, false, "Arbiter incarnation change must force fresh sync_clock challenge");
+  assert.equal(sf.sampleCount, 1);
+
+  sf = tc.updateSourceFreshness(
+    sf,
+    "0x1A2B",
+    45,
+    1220,
+    { nonce: "c2", elapsed_ms: 40 },
+    { nonce: "c2", sentAtRxMs: 1190 },
+    k2
+  );
+  assert.equal(sf.challengeVerified, true);
+  assert.equal(sf.sourceSynced, true);
+});

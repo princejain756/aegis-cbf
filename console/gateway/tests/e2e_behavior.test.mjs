@@ -488,7 +488,57 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
     ws.send(JSON.stringify({ cmd: "disarm" }));
     await sleep(30);
 
-    // Commands fenced to armedEpoch or wrong boot_session arriving behind disarm MUST fail natively even after slow TCP delivery.
+    // Rearm attempts submitted BEFORE disarm confirmation MUST be rejected fail-closed at the gateway with disarm_pending.
+    const preDisarmPendingErrCount = errors.length;
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "blocked-while-disarm-pending",
+        expected_boot_session: bootSession,
+        expected_epoch: armedEpoch,
+      })
+    );
+    // Stale set_target submitted behind disarm queues in delayed proxy and MUST fail fence check natively.
+    ws.send(
+      JSON.stringify({
+        cmd: "set_target",
+        x: 14.0,
+        y: -9.0,
+        z: 5.0,
+        expected_boot_session: bootSession,
+        expected_epoch: armedEpoch,
+      })
+    );
+
+    // Wait until all 6 forwarded commands (4 set_target + disarm + 1 stale set_target) sit inside the delayed proxy queue.
+    const waitQueueDeadline = performance.now() + 2000;
+    while (proxyQueued.length < 6 && performance.now() < waitQueueDeadline) {
+      await sleep(15);
+    }
+    assert.ok(proxyQueued.length >= 6, `Expected >= 6 queued TCP commands in delayed proxy, got ${proxyQueued.length}`);
+    assert.ok(
+      errors.slice(preDisarmPendingErrCount).some((e) => e.gateway_error === "disarm_pending" && e.cmd === "rearm_begin"),
+      "Expected gateway disarm_pending error when rearm_begin arrives before disarm confirmation"
+    );
+
+    // 3. Release queued TCP lines gradually (25 ms per line) into real aegis_target_host.
+    slowMode = false;
+    releasing = true;
+    flushSlowQueueTick();
+
+    const disarmSnap = await waitForPacket(
+      packets,
+      (p) =>
+        p.authority_epoch === armedEpoch + 1 &&
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0 &&
+        p.actuator_output_confirmed === true
+    );
+    const tDisarmConfirmed = performance.now();
+
+    // Wait for confirmed disarm snapshot to pass through gateway and clear disarmRequired,
+    // then send stale-epoch & wrong-session rearms directly to test native C target fence rejection.
+    await sleep(60);
     ws.send(
       JSON.stringify({
         cmd: "rearm_begin",
@@ -513,38 +563,6 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         expected_epoch: armedEpoch + 1,
       })
     );
-    ws.send(
-      JSON.stringify({
-        cmd: "set_target",
-        x: 14.0,
-        y: -9.0,
-        z: 5.0,
-        expected_boot_session: bootSession,
-        expected_epoch: armedEpoch,
-      })
-    );
-
-    // Wait until all 9 commands sit inside the delayed TCP forwarding queue.
-    const waitQueueDeadline = performance.now() + 2000;
-    while (proxyQueued.length < 9 && performance.now() < waitQueueDeadline) {
-      await sleep(15);
-    }
-    assert.ok(proxyQueued.length >= 9, `Expected >= 9 queued TCP commands in delayed proxy, got ${proxyQueued.length}`);
-
-    // 3. Release queued TCP lines gradually (25 ms per line) into real aegis_target_host.
-    slowMode = false;
-    releasing = true;
-    flushSlowQueueTick();
-
-    const disarmSnap = await waitForPacket(
-      packets,
-      (p) =>
-        p.authority_epoch === armedEpoch + 1 &&
-        p.motion_mode === "MOTION_INHIBITED" &&
-        p.applied_laser_mw === 0 &&
-        p.actuator_output_confirmed === true
-    );
-    const tDisarmConfirmed = performance.now();
 
     const postDrainSnap = await waitForPacket(
       packets,
@@ -571,7 +589,7 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
     assert.equal(postDrainSnap.authority_epoch, armedEpoch + 1, "Stale/wrong-session fenced rearm must NOT advance epoch");
     assert.equal(postDrainSnap.motion_mode, "MOTION_INHIBITED", "Authority must remain inhibited after stale commands");
     assert.notEqual(Math.round(postDrainSnap.intent_target_mm[0]), 14, "Stale fenced set_target must NOT overwrite target");
-    assert.equal(errors.length, preErrCount + 2, `Unexpected extra gateway errors during delayed proxy test: ${JSON.stringify(errors)}`);
+    assert.equal(errors.length, preErrCount + 3, `Unexpected extra gateway errors during delayed proxy test: ${JSON.stringify(errors)}`);
 
     // 4. Fresh rearm bound to the NEW post-disarm epoch succeeds cleanly.
     const postDisarmEpoch = postDrainSnap.authority_epoch;
@@ -932,6 +950,35 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
     );
     assert.equal(rejected.motion_mode, "MOTION_INHIBITED");
     assert.equal(rejected.applied_laser_mw, 0);
+
+    // 3) Verify arbiter_incarnation emitted and cross-operator_id rearm rejected natively by C target
+    const latestPkt = rejected;
+    assert.match(latestPkt.arbiter_incarnation || "", /^0x[0-9A-Fa-f]{1,16}$/);
+    const rejBefore = latestPkt.rearm_rejections_count ?? 0;
+    sock2.write(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "op-bind-check",
+        operator_id: "opA_1234",
+        expected_boot_session: bootSession,
+        expected_epoch: latestPkt.authority_epoch,
+      }) + "\n"
+    );
+    await sleep(820);
+    sock2.write(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "op-bind-check",
+        operator_id: "opB_9999",
+        expected_boot_session: bootSession,
+        expected_epoch: latestPkt.authority_epoch,
+      }) + "\n"
+    );
+    const opMismatchRej = await waitForPacket(
+      pkts2,
+      (p) => (p.rearm_rejections_count ?? 0) > rejBefore
+    );
+    assert.equal(opMismatchRej.motion_mode, "MOTION_INHIBITED");
     sock2.destroy();
     sock1.destroy();
   } finally {

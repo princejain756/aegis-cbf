@@ -56,13 +56,14 @@ function makePacket(st) {
     schema: 2,
     source: "qnx_8_0_qemu_target",
     boot_session: st.bootSession || "0x1A2B3C4D5E6F",
+    arbiter_incarnation: st.arbiterIncarnation || "0x00010000000A3615",
     elapsed_ms: st.elapsedMs,
     authority_epoch: st.epoch,
     revoked_epoch: st.revokedEpoch,
     event_seq: st.eventSeq,
     planner_pid: 315412,
     prev_planner_pid: 315412,
-    arbiter_pid: 311314,
+    arbiter_pid: st.arbiterPid || 311314,
     driver_pid: 299023,
     prev_driver_pid: 299023,
     planner_frozen: false,
@@ -1923,6 +1924,187 @@ test("Verified sync_clock expires after 30 s when refreshes fail and milestones 
         el?.getAttribute("data-milestone-secpol") === "false"
       );
     }, undefined, { timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Telemetry blackout withdraws operator_heartbeat immediately and dispatches fail-closed disarm (P1-V32-04)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    bootSession: "0x1A2B3C4D5E6F",
+    arbiterIncarnation: "0x00010000000A3615",
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 2,
+    elapsedMs: 1000,
+    ticks: 50,
+    seq: 200,
+    heldSeq: 150,
+    reqId: "cap-rearm-1",
+    appliedLaserMw: 850,
+  };
+  let timer = null;
+  let silenceTelemetry = false;
+  let recordAfterDrop = false;
+  const cmdsAfterSilence = [];
+  const cmdsAfterDrop = [];
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      const push = () => {
+        if (silenceTelemetry) return;
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 35);
+      ws.onMessage((raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (silenceTelemetry && parsed?.cmd) {
+            cmdsAfterSilence.push(parsed.cmd);
+            if (recordAfterDrop) cmdsAfterDrop.push(parsed.cmd);
+          }
+          handleSyncClock(state, parsed, push);
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED";
+    }, undefined, { timeout: 5000 });
+
+    // Cut telemetry -> within ~300 ms browser MUST drop to AUTHORITY_UNCONFIRMED, send fail-closed disarm,
+    // and then transmit zero operator_heartbeats across an extended stale window.
+    silenceTelemetry = true;
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED";
+    }, undefined, { timeout: 1500 });
+    recordAfterDrop = true;
+    await page.waitForTimeout(950);
+
+    const phaseAfterLoss = await page.evaluate(() =>
+      document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase")
+    );
+    assert.equal(phaseAfterLoss, "AUTHORITY_UNCONFIRMED");
+    assert.ok(cmdsAfterSilence.includes("disarm"), `Expected fail-closed disarm on telemetry loss, got ${JSON.stringify(cmdsAfterSilence)}`);
+    assert.equal(
+      cmdsAfterDrop.filter((c) => c === "operator_heartbeat").length,
+      0,
+      `Expected zero operator_heartbeat transmissions after stale transition, got ${JSON.stringify(cmdsAfterDrop)}`
+    );
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Connected browser accepts restarted safety_arbiter stream under same boot_session with new arbiter_incarnation and monotonic epoch (P2-V32-05)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    bootSession: "0x1A2B3C4D5E6F",
+    arbiterIncarnation: "0x00010000000A3615",
+    arbiterPid: 311314,
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 12,
+    elapsedMs: 9000,
+    ticks: 450,
+    seq: 200,
+    heldSeq: 150,
+    reqId: "cap-rearm-1",
+    appliedLaserMw: 850,
+  };
+  let timer = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 35);
+      ws.onMessage((raw) => {
+        try {
+          handleSyncClock(state, JSON.parse(String(raw)), push);
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED";
+    }, undefined, { timeout: 5000 });
+
+    // Simulate safety_arbiter respawn under same boot_session: ticks/eventSeq/elapsedMs/sync reset,
+    // new arbiter_incarnation + pid, monotonic epoch 1 -> 2 held!
+    state.arbiterIncarnation = "0x00020000000A3615";
+    state.arbiterPid = 412000;
+    state.bootWallMs = undefined;
+    state.elapsedMs = 15;
+    state.syncNonce = "";
+    state.syncElapsedMs = 0;
+    state.ticks = 1;
+    state.eventSeq = 1;
+    state.seq = 1;
+    state.heldSeq = 1;
+    state.inhibited = true;
+    state.motionMode = "MOTION_INHIBITED";
+    state.prevEpoch = 1;
+    state.revokedEpoch = 1;
+    state.epoch = 2;
+    state.reqId = "";
+    state.appliedLaserMw = 0;
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent?.trim();
+      return (
+        card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
+        badge === "E2 HELD · E1 REVOKED"
+      );
+    }, undefined, { timeout: 4000 });
   } finally {
     if (timer) clearInterval(timer);
     await browser.close();

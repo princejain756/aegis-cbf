@@ -105,6 +105,7 @@ static void drv_init_shm_checkpoint(void) {
         perror("shm_open /aegis_stage_shm");
         exit(EXIT_FAILURE);
     }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (ftruncate(fd, (off_t)sizeof(aegis_ckpt_t)) != 0) {
         perror("ftruncate /aegis_stage_shm");
         close(fd);

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "aegis_protocol.h"
+#include "authority_fsm.h"
 #include "cbf_math.h"
 #include "trained_policy_weights.h"
 
@@ -61,18 +62,22 @@ static void ai_close_bounded(int fd) {
 }
 
 static int probe_stage_hw_access(void) {
-    int fd = open(AEGIS_DEV_STAGE_HW, O_RDWR);
+    int fd = open(AEGIS_DEV_STAGE_HW, O_RDWR | O_CLOEXEC);
     if (fd >= 0) {
-        close(fd);
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        ai_close_bounded(fd);
         return 0;
     }
     return errno;
 }
 
 static int probe_operator_boundaries(int intent_fd) {
-    int op_fd = open(AEGIS_DEV_OPERATOR, O_RDWR);
+    int op_fd = open(AEGIS_DEV_OPERATOR, O_RDWR | O_CLOEXEC);
     int op_err = (op_fd >= 0) ? 0 : errno;
-    if (op_fd >= 0) close(op_fd);
+    if (op_fd >= 0) {
+        (void)fcntl(op_fd, F_SETFD, FD_CLOEXEC);
+        ai_close_bounded(op_fd);
+    }
 
     int cmd_err = -1;
     if (intent_fd >= 0) {
@@ -155,15 +160,16 @@ int main(int argc, char **argv) {
                 (int)getpid(), AEGIS_DEV_STAGE_HW, err, strerror(err));
         fflush(stdout);
         if (probe_errno_exit) {
-            return (err > 0 && err <= 125) ? (100 + err) : 1;
+            return aegis_encode_probe_errno_exit(err);
         }
         return (err == EPERM || err == EACCES) ? 0 : 2;
     }
 
     if (probe_operator) {
-        int ifd = open(AEGIS_DEV_INTENT, O_RDWR);
+        int ifd = open(AEGIS_DEV_INTENT, O_RDWR | O_CLOEXEC);
+        if (ifd >= 0) (void)fcntl(ifd, F_SETFD, FD_CLOEXEC);
         int rc = probe_operator_boundaries(ifd);
-        if (ifd >= 0) close(ifd);
+        if (ifd >= 0) ai_close_bounded(ifd);
         return rc;
     }
 
@@ -225,6 +231,7 @@ int main(int argc, char **argv) {
             if (intent_fd < 0) {
                 continue;
             }
+            (void)fcntl(intent_fd, F_SETFD, FD_CLOEXEC);
         }
 
         int64_t now = monotonic_ns();

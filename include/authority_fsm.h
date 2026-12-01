@@ -36,6 +36,23 @@ const char *aegis_authority_state_label(authority_state_t state);
 const char *aegis_reject_reason_label(aegis_reject_reason_t reason);
 const char *aegis_planner_mode_label(aegis_planner_mode_t mode);
 
+/* Production probe errno exit encoding / waitpid status decoding helpers */
+int aegis_encode_probe_errno_exit(int err);
+int aegis_decode_probe_wait_status(int wstatus, bool *out_is_secpol_denial);
+
+/* Epoch reconciliation against persistent driver high-water mark (cold boot, restart, or delayed attach) */
+bool aegis_reconcile_driver_epoch(
+    authority_ctx_t *ctx,
+    uint64_t *revoked_epoch_io,
+    bool *epoch_reconciled_io,
+    uint64_t drv_last_ack_epoch,
+    uint64_t drv_last_ack_seq,
+    uint64_t drv_encoder_steps,
+    int32_t prev_arbiter_pid,
+    int32_t cur_arbiter_pid,
+    bool *out_restored_from_prior
+);
+
 /* Standard IEEE 802.3 CRC32 for SHM double-buffered checkpoint integrity */
 uint32_t aegis_crc32(const void *data, size_t len);
 uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot);
