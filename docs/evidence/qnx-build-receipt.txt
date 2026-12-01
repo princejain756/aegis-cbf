@@ -1,6 +1,6 @@
 # AEGIS-CBF Machine-Generated QNX SDP 8.0 Build & Pre-Boot Receipt
-# native_sources_commit: 3faf2a6dca74d8ae61f1988010b2bda28ae34ec1
-# generated_utc: 2026-12-01T10:02:17Z
+# native_sources_commit: 60facd97ae20c69326a89c0bb984ae675da5e77e
+# generated_utc: 2026-12-01T10:58:17Z
 
 ## qcc -V
 cc: targets available in /root/qnx800/host/linux/x86_64/etc/qcc:
@@ -40,22 +40,18 @@ qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude s
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude src/supervisor_d/main.c -o build/qnx/supervisor_d -lslog2 -lsecpol
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude src/telemetry_gw/main.c -o build/qnx/telemetry_gw -lslog2 -lsocket -lsecpol
 [build-qnx] Built QNX artifacts:
--rw-r--r-- 1 root root 1008 Dec  1 10:02 /root/aegis-cbf-build/aegis-cbf/build/qnx/aegis.secpol.bin
--rwxr-xr-x 1 root root 41K Dec  1 10:02 /root/aegis-cbf-build/aegis-cbf/build/qnx/drv_pci_stage
--rwxr-xr-x 1 root root 53K Dec  1 10:02 /root/aegis-cbf-build/aegis-cbf/build/qnx/safety_arbiter
--rwxr-xr-x 1 root root 40K Dec  1 10:02 /root/aegis-cbf-build/aegis-cbf/build/qnx/ai_planner
--rwxr-xr-x 1 root root 19K Dec  1 10:02 /root/aegis-cbf-build/aegis-cbf/build/qnx/supervisor_d
--rwxr-xr-x 1 root root 19K Dec  1 10:02 /root/aegis-cbf-build/aegis-cbf/build/qnx/telemetry_gw
+-rw-r--r-- 1 root root 1008 Dec  1 10:58 /root/aegis-cbf-build/aegis-cbf/build/qnx/aegis.secpol.bin
+-rwxr-xr-x 1 root root 41K Dec  1 10:58 /root/aegis-cbf-build/aegis-cbf/build/qnx/drv_pci_stage
+-rwxr-xr-x 1 root root 53K Dec  1 10:58 /root/aegis-cbf-build/aegis-cbf/build/qnx/safety_arbiter
+-rwxr-xr-x 1 root root 40K Dec  1 10:58 /root/aegis-cbf-build/aegis-cbf/build/qnx/ai_planner
+-rwxr-xr-x 1 root root 19K Dec  1 10:58 /root/aegis-cbf-build/aegis-cbf/build/qnx/supervisor_d
+-rwxr-xr-x 1 root root 23K Dec  1 10:58 /root/aegis-cbf-build/aegis-cbf/build/qnx/telemetry_gw
 [build-qnx] Staged binaries into /root/aegis-cbf-build/qemu-vm/local/files/system/bin/.
 [build-qnx] Merge your base QEMU policy and rebuild the QEMU image:
   ./scripts/merge-secpol.sh --base /path/to/base.secpol --out /root/aegis-cbf-build/qemu-vm/merged.secpol
   (cd /root/aegis-cbf-build/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/root/aegis-cbf-build/qemu-vm/merged.secpol --build)
 
 ## mkqnximage --secpol=secure --build
-Error: base QNX QEMU policy text file not found.
-Generate one once from a booted --secpol=open QEMU VM or pass --base <path>.
-Hint: after booting a --secpol=open guest with SSH forwarded on 127.0.0.1:22222, run:
-  ssh -p 22222 root@127.0.0.1 'cat /dev/secpolgenerate/policy' > /tmp/aegis-qemu/base.secpol
 Building disk
 Generating system partition . . .
 Generating data partition . . .
@@ -79,36 +75,36 @@ For full list of options, run "mkqnximage --options"
 ## Pre-Boot SHA-256 Digests (Captured Strictly Before QEMU Boot)
 331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e  build/qnx/supervisor_d
 195cc5265d96dd0338c1898383ceafeabf8000648cb68c46ff70e8fe095ee72a  build/qnx/drv_pci_stage
-4fb5fd9fd1d94cfdd0b79cf287fef90979183aed15d6dc4d3bafa426147c49bf  build/qnx/safety_arbiter
+778fe432411c303fc09d1907d77de5f8c525e595c4326fd5fa0eac55864b4fd5  build/qnx/safety_arbiter
 1ad0353b195814e7a6a81ab341b19e710049f8800e74fa88e0e39bd3e0b85518  build/qnx/ai_planner
-531cf5449844f01f6af9c1e745fe9db80d7c617a110ec026a6df5643a08dee96  build/qnx/telemetry_gw
+4a75a1d2ef035df64d3499f2b8ccc2fc39b6405e1e1831d27cc039cd7aacde67  build/qnx/telemetry_gw
 d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805  build/qnx/aegis.secpol.bin
-2984b4cbc0212feabdb97c6bf0153cbddfb6c29fe0ddcf7afefa8a78c47df208  /root/aegis-cbf-build/qemu-vm/output/ifs.bin
-7c64601b880ec45742be917ea32f77707ac3ddd59e3dab59909919e30fe81bbc  /root/aegis-cbf-build/qemu-vm/output/disk-qemu.vmdk
-406fc2ba8f76271c115badb71a4351b2374d498920b33da34024dcfe068865cc  /root/aegis-cbf-build/qemu-vm/output/disk-qemu
+3c54352fc925d318a669547cab1d1d31157ea6982532848c29d877e7e6c8675d  /root/aegis-cbf-build/qemu-vm/output/ifs.bin
+154d2b7af3e16f39dc95d5667975ec8949e5fcaeaa7de1d513194f1effda42a9  /root/aegis-cbf-build/qemu-vm/output/disk-qemu.vmdk
+c7814efe4195615e37eaf4a333f9f57c3880a5a0b724dc3f771e27219e16d188  /root/aegis-cbf-build/qemu-vm/output/disk-qemu
 e2b1b15d26c0022c293baf9df9eefe4f7ed3a3b6f3e91f67132ebf394e7c770c  /root/aegis-cbf-build/merged.secpol
 f7d8b233ba92d60dae7b4d4febc83f14479a1ca6e5326fb89a75498d914556e3  /root/aegis-cbf-build/qemu-vm/local/options
 e7d3d6be74d28bde72617514f23e36c289eb0c1ae6f91655a500cf2e35544856  /root/aegis-cbf-build/qemu-vm/output/build/secpol.bin
-1d775eacf47e7b31a781988d01b00ecbc9238ec0c08d916f6a10f91a4f7ee1c8  include/aegis_protocol.h
+0cb4ade13b05cf3698456ca9d5118afc41df520c96b3dd4a53770fa52603249b  include/aegis_protocol.h
 697fff2b85d20bb3fc5b03492913b2eef404e233956491bb96f200a0f6cedc83  include/authority_fsm.h
 fdb410d5d5711a6df206361b7040a0c6f53985163c5de2f245daef93d425e008  include/cbf_math.h
 266d0f2f6fda44b54480a85f21997e05f440476e8f44194902fc1e884a3d11d8  include/trained_policy_weights.h
 7b60d49d3eaa75def4051d73270eb1847c1db3d55117872f3d60f2725688be5a  src/common/authority_fsm.c
 e62d4aa7e95d5eafca9f98053b2e2529a115b9db48fd2badc42d003a62f9fd89  src/common/cbf_math.c
 1c678075fde0b5a3bda2bb189adc523bf1995a6a75d550175a73ac40225f43ed  src/drv_pci_stage/main.c
-ba8677f98711ca0b1c23c953045ee6309d8e00d29a121b1b300de0932b871f39  src/safety_arbiter/main.c
+a347f1b5758dfe2cb2f65ba8cf3ceda120b6655b9dd739fe78a85d781ceb0430  src/safety_arbiter/main.c
 0f384bb6bb31b7932c4f9dc5dce9979022ea4cb4a365639caed4ee7c17f31261  src/ai_planner/main.c
 554897d1a922670d4b8f4e593f807f6a064f09da3df13b2d3e0cb83b74f776c1  src/supervisor_d/main.c
-45a9918a237613b98728279fdd9d39fa95b31465e8e8053cf1788a2983a65b50  src/telemetry_gw/main.c
+4becc5de177a9c7f434483150a05adfed1cd3f651be2828991d4bf52d42eec3e  src/telemetry_gw/main.c
 f01f9a0f41dda0201b36f86d35446446875f50a5af60fa3cc948ac7ff7e39f2a  qnx/policy/aegis.secpol
 86fcbd128535a6fa8c406024cab994e444e686f762c1d6ccbfe2298226fd7fb3  Makefile
 ab82da4f47edc260f4347420c416737a2cc3a7f76e7c69fb381303a7ce2664d7  scripts/build-qnx.sh
 b7e93c97e9723ef52e1b4100f931ccc8e564524245d26051d6e3ea6e4b0d9100  scripts/merge-secpol.sh
 caa3ba272b3c9e0a1754dee1d9a30c39d29efe703c395fb8e198035b46fa2cdf  scripts/run-qemu.sh
-986d4b8db8628cd18609818e96914e6405b951955ded24cdf0e2b753d7e33369  scripts/verify-gates.sh
+cc982d444ada5729c723576e2337f67813c42e6dbdf3e0ea1f898f3e81fc016c  scripts/verify-gates.sh
 b12dcf964214e6f08f09cbeb0b07310c08e066fae099474e799619bc7e5b7eb3  scripts/verify-evidence.sh
-50992ef8ee78675b32d723bf37fe28878d36eca0dd1c56a4924c29b1251f33c1  scripts/capture-evidence.mjs
+a8b4daa1e2688101f8d6667d23e51037353552bc968f8563ef3c2ef33e5282c2  scripts/capture-evidence.mjs
 c8c007dff21649be5f574e43c94174d9f110e15296a3f3fb02afe6c88967b993  tests/unit/test_invariants.c
 
-# unified_boot_session: 0x12141C859DAE4
-# verified_utc: 2026-12-01T10:05:05Z
+# unified_boot_session: 0x1D296E537A82F
+# verified_utc: 2026-12-01T10:59:18Z
