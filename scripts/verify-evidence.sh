@@ -465,7 +465,23 @@ def verify_all(
             )
             receipt_checks += 1
     check(receipt_checks == EXPECTED_RECEIPT_TOTAL, f"Receipt bindings count {receipt_checks} != {EXPECTED_RECEIPT_TOTAL}")
-    check(f"# unified_boot_session: {gate_session}" in receipt_txt, f"Unified boot_session {gate_session} header missing in {receipt_rel}")
+    native_commit = receipt_meta.get("native_sources_commit", "")
+    check(
+        isinstance(native_commit, str) and bool(re.fullmatch(r"[0-9a-f]{40}", native_commit)),
+        f"Missing or invalid qnx_build_receipt.native_sources_commit: {native_commit!r}",
+    )
+    m_receipt_commits = re.findall(r"^# native_sources_commit:\s*(\S+)\s*$", receipt_txt, re.M)
+    check(
+        len(m_receipt_commits) == 1
+        and bool(re.fullmatch(r"[0-9a-f]{40}", m_receipt_commits[0]))
+        and m_receipt_commits[0] == native_commit,
+        f"Build receipt # native_sources_commit header mismatch in {receipt_rel}: header={m_receipt_commits!r} manifest={native_commit!r}",
+    )
+    m_receipt_sessions = re.findall(r"^# unified_boot_session:\s*(\S+)\s*$", receipt_txt, re.M)
+    check(
+        len(m_receipt_sessions) == 1 and norm_session(m_receipt_sessions[0]) == gate_session,
+        f"Build receipt # unified_boot_session header mismatch in {receipt_rel}: header={m_receipt_sessions!r} expected={gate_session!r}",
+    )
 
     # 4. Native QNX gate transcript + structured gate result JSON hashes & parsed values
     transcript_rel = gates_meta.get("transcript_file", "docs/evidence/native-qnx-gates.txt")
@@ -577,6 +593,43 @@ def verify_all(
         and gate_res.get("gate5b_cont_rc") == 0,
         f"Gate 5b suspension verification invalid: {gate_res!r}",
     )
+    arb5b_pid = gate_res["gate5b_arbiter_pid"]
+    drv5b_pid = gate_res["gate5b_driver_pid"]
+    wdog_before = gate_res.get("gate5b_watchdog_count_before")
+    wdog_during = gate_res.get("gate5b_watchdog_count_during")
+    check(
+        isinstance(wdog_before, int) and not isinstance(wdog_before, bool) and wdog_before >= 0,
+        f"Gate 5b gate5b_watchdog_count_before invalid: {wdog_before!r}",
+    )
+    check(
+        isinstance(wdog_during, int) and not isinstance(wdog_during, bool) and wdog_during > wdog_before,
+        f"Gate 5b gate5b_watchdog_count_during must exceed before: before={wdog_before!r} during={wdog_during!r}",
+    )
+    pidin_stopped_line = gate_res.get("gate5b_pidin_stopped_line", "")
+    check(
+        isinstance(pidin_stopped_line, str)
+        and "\n" not in pidin_stopped_line
+        and bool(re.search(rf"\b{arb5b_pid}\b.*\bSTOPPED\b.*\bsafety_arbiter\b", pidin_stopped_line)),
+        f"Gate 5b gate5b_pidin_stopped_line invalid: {pidin_stopped_line!r}",
+    )
+    wdog_event_line = gate_res.get("gate5b_watchdog_event_line", "")
+    wdog_event_re = rf"^[A-Z][a-z]{{2}}\s+\d{{2}}\s+\d{{2}}:\d{{2}}:\d{{2}}\.\d{{3}}\s+aegis_drv_pci\.{drv5b_pid}\b.*AUTONOMOUS_LEASE_INHIBIT"
+    check(
+        isinstance(wdog_event_line, str)
+        and "\n" not in wdog_event_line
+        and bool(re.match(wdog_event_re, wdog_event_line)),
+        f"Gate 5b gate5b_watchdog_event_line invalid: {wdog_event_line!r}",
+    )
+    post_res_seq = gate_res.get("gate5b_post_resume_seq")
+    check(
+        isinstance(post_res_seq, int)
+        and not isinstance(post_res_seq, bool)
+        and post_res_seq > 0
+        and gate_res.get("gate5b_post_resume_motion_mode") == "MOTION_INHIBITED"
+        and gate_res.get("gate5b_post_resume_laser_mw") == 0
+        and gate_res.get("gate5b_post_resume_output_confirmed") is True,
+        f"Gate 5b post-resume confirmation invalid: {gate_res!r}",
+    )
     check(
         [
             shot_drv_pids["01_daylight"],
@@ -593,10 +646,33 @@ def verify_all(
     check("QNX noname 8.0.0" in transcript_txt, "QNX 8.0.0 uname -a missing in native-qnx-gates.txt")
     check("BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259" in transcript_txt, "PCI BAR0/MSI line missing in native-qnx-gates.txt")
     check("[verify-gates] ALL LIVE QNX 8.0 GATES PASSED." in transcript_txt, "ALL LIVE QNX 8.0 GATES PASSED marker missing")
-    check(
-        f"aegis_drv_pci.{gate_res['gate5b_driver_pid']}" in transcript_txt and "AUTONOMOUS_LEASE_INHIBIT" in transcript_txt,
-        "Gate 5b AUTONOMOUS_LEASE_INHIBIT slog2info missing",
+    m5b_raw_stop = re.search(rf"^\[GATE5B_RAW\] stop_cmd: kill -STOP (\d+) -> STOP5B_RC=0$", transcript_txt, re.M)
+    m5b_raw_pidin = re.search(r"^\[GATE5B_RAW\] pidin_stopped: (.+)$", transcript_txt, re.M)
+    m5b_raw_cnt = re.search(r"^\[GATE5B_RAW\] watchdog_counts: before=(\d+) during=(\d+)$", transcript_txt, re.M)
+    m5b_raw_ev = re.search(r"^\[GATE5B_RAW\] watchdog_event: (.+)$", transcript_txt, re.M)
+    m5b_raw_cont = re.search(rf"^\[GATE5B_RAW\] cont_cmd: kill -CONT (\d+) -> CONT5B_RC=0$", transcript_txt, re.M)
+    m5b_raw_post = re.search(
+        r"^\[GATE5B_RAW\] post_resume_confirmed: seq=(\d+) mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true$",
+        transcript_txt,
+        re.M,
     )
+    check(
+        all((m5b_raw_stop, m5b_raw_pidin, m5b_raw_cnt, m5b_raw_ev, m5b_raw_cont, m5b_raw_post)),
+        "One or more [GATE5B_RAW] evidence lines missing in native-qnx-gates.txt",
+    )
+    check(int(m5b_raw_stop.group(1)) == arb5b_pid, "Gate 5b raw stop_cmd arbiter pid mismatch")
+    check(m5b_raw_pidin.group(1).strip() == pidin_stopped_line, "Gate 5b raw pidin_stopped mismatch against result JSON")
+    check(
+        int(m5b_raw_cnt.group(1)) == wdog_before and int(m5b_raw_cnt.group(2)) == wdog_during,
+        "Gate 5b raw watchdog_counts mismatch against result JSON",
+    )
+    check(m5b_raw_ev.group(1).strip() == wdog_event_line, "Gate 5b raw watchdog_event mismatch against result JSON")
+    check(
+        transcript_txt.count(wdog_event_line) >= 2,
+        f"Gate 5b raw slog2info event line not independently preserved in post-gate slog2info output: {wdog_event_line!r}",
+    )
+    check(int(m5b_raw_cont.group(1)) == arb5b_pid, "Gate 5b raw cont_cmd arbiter pid mismatch")
+    check(int(m5b_raw_post.group(1)) == post_res_seq, "Gate 5b raw post_resume_confirmed seq mismatch against result JSON")
 
     m12 = re.search(rf"^\[PASS\] Gate 1 & Gate 2: QNX 8\.0 processes \(session={re.escape(gate_session)}\)", transcript_txt, re.M)
     m3 = re.search(r"^\[PASS\] Gate 3: Negative secpol EPERM matrix .* verified$", transcript_txt, re.M)
@@ -712,7 +788,6 @@ def verify_all(
             )
 
     # 6. Fail-closed git ancestry + dynamic console/ coverage check
-    native_commit = receipt_meta.get("native_sources_commit", "")
     check(bool(native_commit), "Missing qnx_build_receipt.native_sources_commit")
     if require_git:
         check(os.path.isdir(os.path.join(root_dir, ".git")), "Missing .git directory for fail-closed native commit ancestry check")
@@ -1064,6 +1139,34 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_gate5b_split_driver_watchdog(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            txt = open(tp, "r", encoding="utf-8").read()
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            ev_line = jdata["gate5b_watchdog_event_line"]
+            slog_pos = txt.rfind("$ slog2info")
+            check(slog_pos >= 0, "Expected $ slog2info section in transcript")
+            tail_part = txt[slog_pos:]
+            check(ev_line in tail_part, "Expected Gate 5b watchdog event line inside post-gate slog2info")
+            txt2 = txt[:slog_pos] + tail_part.replace(ev_line + "\n", "", 1)
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_receipt_commit_header_mismatch(d: str) -> None:
+            rp = os.path.join(d, manifest["qnx_build_receipt"]["build_receipt_file"])
+            txt = open(rp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(r"^(# native_sources_commit:\s*)[0-9a-f]{40}$", r"\g<1>" + ("0" * 40), txt, count=1, flags=re.M)
+            check(n == 1, "Expected # native_sources_commit header in receipt")
+            open(rp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_build_receipt"]["build_receipt_sha256"] = sha256_file(rp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1082,6 +1185,8 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_16_coordinated_zero_gate4b_sigcont", m_coordinated_zero_gate4b_sigcont, False),
             ("case_17_unlisted_console_file_git", m_unlisted_console_file_git, True),
             ("case_18_gate5b_non_stopped_state", m_gate5b_non_stopped_state, False),
+            ("case_19_gate5b_split_driver_watchdog", m_gate5b_split_driver_watchdog, False),
+            ("case_20_receipt_commit_header_mismatch", m_receipt_commit_header_mismatch, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1122,13 +1227,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 18-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 20-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 18/18 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 20/20 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

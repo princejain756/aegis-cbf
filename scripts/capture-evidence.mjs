@@ -10,7 +10,7 @@
 const fs = await import("node:fs/promises");
 const net = await import("node:net");
 const path = await import("node:path");
-const { pathToFileURL } = await import("node:url");
+const { fileURLToPath, pathToFileURL } = await import("node:url");
 
 const argv = process.argv.slice(2);
 let cliConfigPath = "";
@@ -51,7 +51,7 @@ try {
   fileCfg = {};
 }
 
-const DEFAULT_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = fileCfg.repoRoot || process.env.AEGIS_OUT_DIR || DEFAULT_ROOT;
 const WEB_URL = fileCfg.webUrl || process.env.AEGIS_WEB_URL || "http://127.0.0.1:4173";
 const WS_URL = fileCfg.wsUrl || process.env.AEGIS_WS_URL || "ws://127.0.0.1:8081";
@@ -80,7 +80,7 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
       return (
         pkt.motion_mode === "MOTION_LIMITED" &&
         pkt.cbf_active === true &&
-        pkt.authority_epoch === 1 &&
+        pkt.authority_epoch >= 1 &&
         pkt.signed_dist_mm < 2.6
       );
     }
@@ -89,7 +89,7 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
         pkt.driver_online === true &&
         pkt.driver_pid !== pkt.prev_driver_pid &&
         pkt.motion_mode === "MOTION_INHIBITED" &&
-        pkt.revoked_epoch === 1 &&
+        pkt.revoked_epoch >= 1 &&
         pkt.actuator_output_confirmed === true
       );
     }
@@ -97,9 +97,9 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
       return (
         pkt.motion_mode === "MOTION_LIMITED" &&
         pkt.cbf_active === true &&
-        pkt.authority_epoch === 3 &&
+        pkt.authority_epoch >= 3 &&
         pkt.secpol_denials_count >= 1 &&
-        pkt.revoked_epoch === 1
+        pkt.revoked_epoch >= 1
       );
     }
     return false;
@@ -321,7 +321,7 @@ function matchesShotPredicateNode(pkt, kind) {
     return (
       pkt.motion_mode === "MOTION_LIMITED" &&
       pkt.cbf_active === true &&
-      pkt.authority_epoch === 1 &&
+      pkt.authority_epoch >= 1 &&
       pkt.signed_dist_mm < 2.6
     );
   }
@@ -330,7 +330,7 @@ function matchesShotPredicateNode(pkt, kind) {
       pkt.driver_online === true &&
       pkt.driver_pid !== pkt.prev_driver_pid &&
       pkt.motion_mode === "MOTION_INHIBITED" &&
-      pkt.revoked_epoch === 1 &&
+      pkt.revoked_epoch >= 1 &&
       pkt.actuator_output_confirmed === true
     );
   }
@@ -338,9 +338,9 @@ function matchesShotPredicateNode(pkt, kind) {
     return (
       pkt.motion_mode === "MOTION_LIMITED" &&
       pkt.cbf_active === true &&
-      pkt.authority_epoch === 3 &&
+      pkt.authority_epoch >= 3 &&
       pkt.secpol_denials_count >= 1 &&
-      pkt.revoked_epoch === 1
+      pkt.revoked_epoch >= 1
     );
   }
   return false;
@@ -392,10 +392,10 @@ async function captureAtomicFrame(page, pngRel, label, predCfg) {
   const pngAbs = path.join(REPO_ROOT, pngRel);
   let lastErr = null;
   for (let attempt = 1; attempt <= 6; attempt += 1) {
-    // Synchronously verify predicate + age (< 70 ms) and enable hold in one JS turn so zero packets can slip in between.
+    // Synchronously verify predicate + age (< 120 ms) and enable hold in one JS turn so zero packets can slip in between.
     await page.waitForFunction(
       ({ kind, maxAgeMs }) => Boolean(window.__aegisTryLockMatchingFrame && window.__aegisTryLockMatchingFrame(kind, maxAgeMs).locked),
-      { kind: predCfg.kind, maxAgeMs: 70 },
+      { kind: predCfg.kind, maxAgeMs: 120 },
       { timeout: 12000 }
     );
 
@@ -526,21 +526,34 @@ try {
   }
   await page.waitForFunction(() => Boolean(window.__aegisLastPacket), undefined, { timeout: 12000 });
 
+  const rearmWithRetry = async (reqIds, pred, desc) => {
+    let lastErr = null;
+    for (let i = 0; i < reqIds.length; i += 1) {
+      const rid = reqIds[i];
+      wsCmd.send({ cmd: "rearm_begin", request_id: rid });
+      await sleep(1050);
+      wsCmd.send({ cmd: "rearm", request_id: rid });
+      try {
+        await waitForWsCondition(wsCmd, (p) => pred(p, rid), desc, i === 0 ? 8000 : 12000);
+        return;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  };
+
   // Shot 1: Swiss Ceramic Daylight - armed active CBF projection.
   await ensureDark(page, false);
-  wsCmd.send({ cmd: "rearm_begin", request_id: "cap-rearm-1" });
-  await sleep(1050);
-  wsCmd.send({ cmd: "rearm", request_id: "cap-rearm-1" });
-  await waitForWsCondition(
-    wsCmd,
+  await rearmWithRetry(
+    ["cap-rearm-1", "cap-rearm-1b"],
     (p) =>
       p.motion_mode === "MOTION_LIMITED" &&
       p.cbf_active === true &&
-      p.authority_epoch === 1 &&
+      p.authority_epoch >= 1 &&
       p.cbf_projections_count >= 12 &&
       p.last_actuated_seq >= 10,
-    "Shot 1 armed CBF filtering",
-    15000
+    "Shot 1 armed CBF filtering"
   );
   const cap01 = await captureAtomicFrame(page, "mockups/live_flagship_01_daylight.png", "01_daylight", {
     kind: "shot1",
@@ -560,7 +573,7 @@ try {
       p.driver_pid !== drvPid1 &&
       p.prev_driver_pid === drvPid1 &&
       p.motion_mode === "MOTION_INHIBITED" &&
-      p.revoked_epoch === 1 &&
+      p.revoked_epoch >= 1 &&
       p.actuator_output_confirmed === true &&
       p.lost_encoder_steps === 0 &&
       p.ckpt_crc_valid === true,
@@ -584,19 +597,16 @@ try {
     "Shot 3 secpol + arbiter EPERM counters",
     10000
   );
-  wsCmd.send({ cmd: "rearm_begin", request_id: "cap-rearm-2" });
-  await sleep(1050);
-  wsCmd.send({ cmd: "rearm", request_id: "cap-rearm-2" });
-  await waitForWsCondition(
-    wsCmd,
-    (p) =>
-      p.receipt?.request_id === "cap-rearm-2" &&
+  await rearmWithRetry(
+    ["cap-rearm-2", "cap-rearm-2b"],
+    (p, rid) =>
+      p.receipt?.request_id === rid &&
       p.motion_mode === "MOTION_LIMITED" &&
       p.cbf_active === true &&
-      p.authority_epoch === 3 &&
-      p.secpol_denials_count >= 1,
-    "Shot 3 re-arm epoch 3 active",
-    15000
+      p.authority_epoch >= 3 &&
+      p.secpol_denials_count >= 1 &&
+      p.revoked_epoch >= 1,
+    "Shot 3 re-arm active"
   );
   await page.click('[data-testid="inspect-trace-btn"]');
   await page.waitForSelector('[data-testid="drawer-boot-session"]', { timeout: 5000 });

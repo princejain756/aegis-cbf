@@ -75,14 +75,16 @@ export function AuthorityCard({
   }, []);
 
   const isInhibited = !snapshot || snapshot.motion_mode === "MOTION_INHIBITED";
+  const isPendingRearm = Boolean(pendingRearmId);
+  const showDisarm = !isInhibited || isPendingRearm;
   const canRearm =
     freshness === "fresh" &&
     !!snapshot &&
     snapshot.motion_mode === "MOTION_INHIBITED" &&
     snapshot.rearm_eligible &&
-    !pendingRearmId;
-  /* Disarm stays available whenever operator command link is active */
-  const canDisarm = wsConnected && !!snapshot && snapshot.motion_mode !== "MOTION_INHIBITED";
+    !isPendingRearm;
+  /* Disarm takes precedence whenever authority is active OR a re-arm ack is pending */
+  const canDisarm = wsConnected && !!snapshot && showDisarm;
 
   /* Suppress only the originating re-arm release bounce without locking out fresh disarm clicks */
   const awaitingRearmReleaseRef = useRef<boolean>(false);
@@ -207,7 +209,9 @@ export function AuthorityCard({
       ? `Telemetry stalled (${sampleAgeMs} ms). Motion state unconfirmed.`
       : rearmNotice
         ? rearmNotice
-        : snapshot.motion_mode === "MOTION_INHIBITED"
+        : isPendingRearm && snapshot.motion_mode === "MOTION_INHIBITED"
+          ? "Re-arm sent; awaiting arbiter ack. Disarm stays active."
+          : snapshot.motion_mode === "MOTION_INHIBITED"
           ? driverRecoveredPendingRearm
             ? `Driver restarted (PID ${snapshot.driver_pid}). Re-arm required.`
             : snapshot.rearm_block_reason || snapshot.authority_label
@@ -454,7 +458,7 @@ export function AuthorityCard({
           </div>
 
           <div className="grid grid-cols-[1fr_auto] gap-1.5 items-stretch">
-            {!isInhibited ? (
+            {showDisarm ? (
               <button
                 key="disarm-cta"
                 type="button"
@@ -474,7 +478,9 @@ export function AuthorityCard({
                 }}
                 className="hardware-switch w-full h-[38px] rounded-md px-3 flex items-center justify-between text-[12px] font-semibold bg-[#991B1B]/10 text-[#7F1D1D] border-[1.5px] border-[#991B1B]/70 hover:bg-[#991B1B]/18 dark:bg-[#EE8A82]/16 dark:text-[#FFE4E1] dark:border-[#F87171]/80 dark:hover:bg-[#EE8A82]/24 cursor-pointer transition-colors disabled:opacity-45"
               >
-                <span className="truncate">Disarm stage &amp; laser</span>
+                <span className="truncate">
+                  {isPendingRearm && isInhibited ? "Disarm / Cancel re-arm" : "Disarm stage & laser"}
+                </span>
                 <Power className="w-4 h-4 shrink-0 opacity-90" />
               </button>
             ) : (

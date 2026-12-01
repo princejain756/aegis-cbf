@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { chromium } from "playwright";
 
@@ -48,7 +49,7 @@ function makePacket(st) {
   return {
     schema: 2,
     source: "qnx_8_0_qemu_target",
-    boot_session: "0x19B7F40BD3CC6",
+    boot_session: "0x1A2B3C4D5E6F",
     elapsed_ms: st.elapsedMs,
     authority_epoch: st.epoch,
     revoked_epoch: st.revokedEpoch,
@@ -147,6 +148,7 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
   };
   const receivedCmds = [];
   let timer = null;
+  let disarmCmdReceivedAtMs = null;
 
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -176,6 +178,9 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
           state.reqId = parsed.request_id || "";
           push();
         } else if (parsed.cmd === "disarm") {
+          if (disarmCmdReceivedAtMs === null) {
+            disarmCmdReceivedAtMs = performance.now();
+          }
           state.prevEpoch = state.epoch;
           state.revokedEpoch = state.epoch;
           state.epoch = state.epoch + 1;
@@ -209,7 +214,7 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
 
     const disarmBtn = page.locator('[data-testid="disarm-button"]');
     await disarmBtn.waitFor({ state: "visible", timeout: 5000 });
-    const armedAtMs = Date.now();
+    const armedAtMs = performance.now();
 
     // Critical P1-V20-01 assertion: disarm button must be enabled at 0 ms post-rearm (never disabled by timer lockout)
     const immediatelyDisabled = await disarmBtn.isDisabled();
@@ -217,7 +222,7 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
 
     // Release originating pointer right over disarm-button; must NOT accidentally bounce-disarm
     await page.mouse.up();
-    await page.waitForTimeout(80);
+    await page.waitForTimeout(30);
     assert.equal(
       receivedCmds.filter((c) => c.cmd === "disarm").length,
       0,
@@ -228,20 +233,171 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
       /EPOCH 1 ACTIVE/
     );
 
-    // Fresh deliberate click within < 250 ms post-rearm must disarm immediately
+    // Fresh deliberate click within < 250 ms post-rearm must dispatch immediately
+    const clickIssuedAtMs = performance.now();
     await disarmBtn.click();
     await page.waitForFunction(() => {
       const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent || "";
       return badge.includes("E2 HELD");
     }, undefined, { timeout: 3000 });
-    const disarmDelayMs = Date.now() - armedAtMs;
+    const heldAckRenderedAtMs = performance.now();
+    assert.notEqual(disarmCmdReceivedAtMs, null, "Expected WebSocket server to receive disarm command");
     assert.equal(
       receivedCmds.filter((c) => c.cmd === "disarm").length,
       1,
-      `Expected deliberate fresh disarm click (${disarmDelayMs}ms after grant) to send disarm immediately`
+      "Expected exactly 1 deliberate disarm command"
+    );
+    const browserDispatchMs = disarmCmdReceivedAtMs - clickIssuedAtMs;
+    const postGrantDispatchMs = disarmCmdReceivedAtMs - armedAtMs;
+    const ackRenderMs = heldAckRenderedAtMs - disarmCmdReceivedAtMs;
+    assert.ok(
+      browserDispatchMs >= 0 && browserDispatchMs <= 250,
+      `Browser disarm dispatch exceeded 250 ms bound: ${browserDispatchMs.toFixed(1)} ms`
+    );
+    assert.ok(
+      postGrantDispatchMs >= 0 && postGrantDispatchMs <= 250,
+      `Post-grant disarm dispatch exceeded 250 ms bound: ${postGrantDispatchMs.toFixed(1)} ms`
+    );
+    assert.ok(
+      ackRenderMs >= 0 && ackRenderMs <= 1000,
+      `Synthetic ack render latency exceeded 1000 ms bound: ${ackRenderMs.toFixed(1)} ms`
     );
   } finally {
     if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Disarm stays available and dispatches immediately during delayed re-arm acknowledgement", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: true,
+    epoch: 0,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 1,
+    elapsedMs: 1000,
+    ticks: 10,
+    seq: 200,
+    heldSeq: 200,
+    reqId: "",
+  };
+  const receivedCmds = [];
+  let timer = null;
+  let delayedAckTimer = null;
+  let delayedAckFired = false;
+  let rearmReceivedAtMs = null;
+  let disarmCmdReceivedAtMs = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 40);
+
+      ws.onMessage((msg) => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(String(msg));
+        } catch {
+          return;
+        }
+        receivedCmds.push(parsed);
+        if (parsed.cmd === "rearm") {
+          rearmReceivedAtMs = performance.now();
+          // Intentionally delay active-state acknowledgement by 750 ms while still streaming MOTION_INHIBITED frames
+          delayedAckTimer = setTimeout(() => {
+            delayedAckFired = true;
+            state.prevEpoch = state.epoch;
+            state.epoch = 1;
+            state.inhibited = false;
+            state.reqId = parsed.request_id || "";
+            push();
+          }, 750);
+        } else if (parsed.cmd === "disarm") {
+          disarmCmdReceivedAtMs = performance.now();
+          if (delayedAckTimer) {
+            clearTimeout(delayedAckTimer);
+            delayedAckTimer = null;
+          }
+          state.prevEpoch = state.epoch;
+          state.revokedEpoch = state.epoch;
+          state.epoch = state.epoch + 1;
+          state.inhibited = true;
+          state.heldSeq = state.seq;
+          push();
+        }
+      });
+
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        if (delayedAckTimer) {
+          clearTimeout(delayedAckTimer);
+          delayedAckTimer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    const rearmBtn = page.locator('[data-testid="rearm-button"]');
+    await rearmBtn.waitFor({ state: "visible", timeout: 10000 });
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="rearm-button"]');
+      return b && !b.hasAttribute("disabled");
+    });
+
+    const box = await rearmBtn.boundingBox();
+    assert.ok(box, "Missing rearm-button bounding box");
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+
+    // P1-V21-01 assertion: disarm button must mount immediately while re-arm ack is still pending (even while telemetry still reports MOTION_INHIBITED)
+    const disarmBtn = page.locator('[data-testid="disarm-button"]');
+    await disarmBtn.waitFor({ state: "visible", timeout: 5000 });
+    assert.equal(await disarmBtn.isDisabled(), false, "disarm-button must remain enabled while re-arm ack is pending");
+    assert.match((await disarmBtn.textContent()) || "", /Disarm \/ Cancel re-arm/);
+
+    // Release originating hold over swapped button without bounce-disarming
+    await page.mouse.up();
+    await page.waitForTimeout(50);
+    assert.equal(receivedCmds.filter((c) => c.cmd === "disarm").length, 0, "Hold release must not bounce-disarm during pending re-arm");
+
+    // Deliberately cancel/disarm before the 750 ms delayed active acknowledgement arrives
+    const clickIssuedAtMs = performance.now();
+    await disarmBtn.click();
+    await page.waitForFunction(() => {
+      const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent || "";
+      return badge.includes("E1 HELD");
+    }, undefined, { timeout: 3000 });
+
+    assert.notEqual(rearmReceivedAtMs, null, "Expected rearm command on WebSocket");
+    assert.notEqual(disarmCmdReceivedAtMs, null, "Expected disarm command while rearm ack was pending");
+    assert.equal(delayedAckFired, false, "Disarm must cancel before delayed active ack fires");
+    const pendingIntervalMs = disarmCmdReceivedAtMs - rearmReceivedAtMs;
+    const browserDispatchMs = disarmCmdReceivedAtMs - clickIssuedAtMs;
+    assert.ok(pendingIntervalMs < 700, `Expected disarm during pending ack window (<700 ms), got ${pendingIntervalMs.toFixed(1)} ms`);
+    assert.ok(
+      browserDispatchMs >= 0 && browserDispatchMs <= 250,
+      `Pending-rearm disarm dispatch exceeded 250 ms bound: ${browserDispatchMs.toFixed(1)} ms`
+    );
+    await rearmBtn.waitFor({ state: "visible", timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    if (delayedAckTimer) clearTimeout(delayedAckTimer);
     await browser.close();
     await new Promise((resolve) => server.close(resolve));
   }

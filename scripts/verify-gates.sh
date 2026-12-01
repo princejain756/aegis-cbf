@@ -268,30 +268,22 @@ check("target=SCHED_FIFO:68 result=DENIED errno=1" in probe3 and "EXIT3=0" in pr
 sock = socket.create_connection(("127.0.0.1", telem_port), timeout=4.0)
 stream = sock.makefile("r")
 boot_snap = json.loads(stream.readline())
-check(boot_snap["source"] == "qnx_8_0_qemu_target", f"Unexpected source {boot_snap.get('source')}")
-if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_snap["planner_mode"] != 0):
-    sock.sendall(b'{"cmd":"disarm"}\n{"cmd":"set_planner_mode","mode":"mlp_resection"}\n')
-    for _ in range(45):
-        cand = json.loads(stream.readline())
-        check(
-            "invalid_mode_rejections" in cand
-            and type(cand["invalid_mode_rejections"]) is int
-            and cand["invalid_mode_rejections"] == 0,
-            f"Invalid or non-zero invalid_mode_rejections during baseline normalization: {cand.get('invalid_mode_rejections')!r}",
-        )
-        if cand["motion_mode"] == "MOTION_INHIBITED" and cand["applied_laser_mw"] == 0 and cand["planner_mode"] == 0:
-            boot_snap = cand
-            break
-boot_session = boot_snap["boot_session"]
+check(boot_snap.get("source") == "qnx_8_0_qemu_target", f"Unexpected source {boot_snap.get('source')}")
+boot_session = boot_snap.get("boot_session")
+check(isinstance(boot_session, str) and bool(boot_session), f"Invalid initial boot_session: {boot_session!r}")
 check(
     "invalid_mode_rejections" in boot_snap
     and type(boot_snap["invalid_mode_rejections"]) is int
     and boot_snap["invalid_mode_rejections"] == 0,
-    f"Invalid or non-zero invalid_mode_rejections in boot_snap: {boot_snap.get('invalid_mode_rejections')!r}",
+    f"Invalid or non-zero invalid_mode_rejections in initial boot_snap: {boot_snap.get('invalid_mode_rejections')!r}",
 )
 
 def read_qnx_snap():
     obj = json.loads(stream.readline())
+    check(
+        obj.get("source") == "qnx_8_0_qemu_target",
+        f"Unexpected source mid-run: {obj.get('source')!r}",
+    )
     check(
         obj.get("boot_session") == boot_session,
         f"boot_session drifted mid-run: expected={boot_session}, got={obj.get('boot_session')}",
@@ -303,6 +295,19 @@ def read_qnx_snap():
         f"Missing, non-int, or non-zero invalid_mode_rejections in QNX packet: {obj.get('invalid_mode_rejections')!r}",
     )
     return obj
+
+if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_snap["planner_mode"] != 0):
+    sock.sendall(b'{"cmd":"disarm"}\n{"cmd":"set_planner_mode","mode":"mlp_resection"}\n')
+    normalized_ok = False
+    for _ in range(45):
+        cand = read_qnx_snap()
+        if cand["motion_mode"] == "MOTION_INHIBITED" and cand["applied_laser_mw"] == 0 and cand["planner_mode"] == 0:
+            boot_snap = cand
+            normalized_ok = True
+            break
+    check(normalized_ok, "Reuse-session baseline normalization failed to reach MOTION_INHIBITED + 0 mW + planner_mode=0")
+
+check(boot_snap["planner_mode"] == 0, f"Expected planner_mode == 0 baseline before Gate 4, got {boot_snap.get('planner_mode')!r}")
 check(boot_snap["motion_mode"] == "MOTION_INHIBITED", "Expected MOTION_INHIBITED baseline before Gate 4")
 check(boot_snap["applied_laser_mw"] == 0, "Expected 0 mW baseline before Gate 4")
 check(boot_snap["edu_irq_attached"] is True and boot_snap["edu_irq_handled_count"] > 0, \
@@ -637,33 +642,59 @@ pre_cnt = max([int(x) for x in pre_wdog.splitlines() if x.strip().isdigit()] + [
 stop5b_rc = None
 cont5b_rc = None
 obs_5b_state = ""
+pidin_stopped_line = ""
+wdog_event_line = ""
+post_cnt = pre_cnt
 try:
     stop5b_out = run_cmd(f"kill -STOP {arb_pid}; echo STOP5B_RC=$?", 0.5)
     check("STOP5B_RC=0" in stop5b_out, f"Gate 5b SIGSTOP failed on safety_arbiter pid={arb_pid}:\n{stop5b_out}")
     stop5b_rc = 0
     arb_state_out = run_cmd(f"pidin -p {arb_pid} -F '%a %b %J %N'", 0.8)
+    pidin_matches = [
+        ln.strip()
+        for ln in arb_state_out.splitlines()
+        if re.search(rf"\b{arb_pid}\b", ln) and "STOPPED" in ln and "safety_arbiter" in ln
+    ]
     check(
-        str(arb_pid) in arb_state_out and "STOPPED" in arb_state_out,
+        len(pidin_matches) >= 1,
         f"Gate 5b expected safety_arbiter pid={arb_pid} in STOPPED state in pidin:\n{arb_state_out}",
     )
+    pidin_stopped_line = pidin_matches[0]
     obs_5b_state = "STOPPED"
     time.sleep(0.55)
     post_wdog = run_cmd(f"slog2info | grep -c 'aegis_drv_pci.{drv_pid_new}.*AUTONOMOUS_LEASE_INHIBIT' || true", 0.8)
     post_cnt = max([int(x) for x in post_wdog.splitlines() if x.strip().isdigit()] + [0])
     wdog_line = run_cmd(f"slog2info | grep 'aegis_drv_pci.{drv_pid_new}' | grep AUTONOMOUS_LEASE_INHIBIT | tail -n 3", 0.8)
-    check(post_cnt > pre_cnt and f"aegis_drv_pci.{drv_pid_new}" in wdog_line, \
-        f"Gate 5b failed: no new PID-scoped AUTONOMOUS_LEASE_INHIBIT event (pre={pre_cnt}, post={post_cnt}):\n{wdog_line}")
+    wdog_re = re.compile(rf"^[A-Z][a-z]{{2}}\s+\d{{2}}\s+\d{{2}}:\d{{2}}:\d{{2}}\.\d{{3}}\s+aegis_drv_pci\.{drv_pid_new}\b.*AUTONOMOUS_LEASE_INHIBIT")
+    wdog_matches = [ln.strip() for ln in wdog_line.splitlines() if wdog_re.match(ln.strip())]
+    check(
+        post_cnt > pre_cnt and len(wdog_matches) >= 1,
+        f"Gate 5b failed: no new PID-scoped AUTONOMOUS_LEASE_INHIBIT event (pre={pre_cnt}, post={post_cnt}):\n{wdog_line}",
+    )
+    wdog_event_line = wdog_matches[-1]
 finally:
     cont5b_out = run_cmd(f"kill -CONT {arb_pid}; echo CONT5B_RC=$?", 0.5)
 check("CONT5B_RC=0" in cont5b_out, f"Gate 5b SIGCONT failed on safety_arbiter pid={arb_pid}:\n{cont5b_out}")
 cont5b_rc = 0
 post_wdog_ok = False
+post_resume_snap = None
 for _ in range(60):
     snap = read_qnx_snap()
     if snap["motion_mode"] == "MOTION_INHIBITED" and snap["applied_laser_mw"] == 0 and snap.get("actuator_output_confirmed") is True:
         post_wdog_ok = True
+        post_resume_snap = snap
         break
-check(post_wdog_ok, "Gate 5b failed: arbiter did not confirm 0 mW inhibit after SIGCONT")
+check(post_wdog_ok and post_resume_snap is not None, "Gate 5b failed: arbiter did not confirm 0 mW inhibit after SIGCONT")
+print(f"[GATE5B_RAW] stop_cmd: kill -STOP {arb_pid} -> STOP5B_RC={stop5b_rc}")
+print(f"[GATE5B_RAW] pidin_stopped: {pidin_stopped_line}")
+print(f"[GATE5B_RAW] watchdog_counts: before={pre_cnt} during={post_cnt}")
+print(f"[GATE5B_RAW] watchdog_event: {wdog_event_line}")
+print(f"[GATE5B_RAW] cont_cmd: kill -CONT {arb_pid} -> CONT5B_RC={cont5b_rc}")
+print(
+    f"[GATE5B_RAW] post_resume_confirmed: seq={post_resume_snap['last_actuated_seq']} "
+    f"mode={post_resume_snap['motion_mode']} laser_mw={post_resume_snap['applied_laser_mw']} "
+    f"actuator_output_confirmed=true"
+)
 print(
     f"[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid={drv_pid_new}) inhibited {pre_mw} mW -> 0 mW "
     f"while safety_arbiter pid={arb_pid} was SIGSTOPped (stop_rc={stop5b_rc}, state={obs_5b_state}, cont_rc={cont5b_rc})"
@@ -706,6 +737,14 @@ if json_out:
         "gate5b_stop_rc": stop5b_rc,
         "gate5b_observed_state": obs_5b_state,
         "gate5b_cont_rc": cont5b_rc,
+        "gate5b_pidin_stopped_line": pidin_stopped_line,
+        "gate5b_watchdog_count_before": pre_cnt,
+        "gate5b_watchdog_count_during": post_cnt,
+        "gate5b_watchdog_event_line": wdog_event_line,
+        "gate5b_post_resume_seq": post_resume_snap["last_actuated_seq"],
+        "gate5b_post_resume_motion_mode": post_resume_snap["motion_mode"],
+        "gate5b_post_resume_laser_mw": post_resume_snap["applied_laser_mw"],
+        "gate5b_post_resume_output_confirmed": True,
         "all_gates_passed": True,
     }
     with open(json_out, "w", encoding="utf-8") as jf:
