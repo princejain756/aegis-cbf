@@ -248,35 +248,39 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 - *Module 3/4/5*: Executing `kill -11 <drv_pid>` revokes the active epoch, confirms `lost=0` across `/aegis_stage_shm`, and keeps motion `INHIBITED`; sending `{"cmd":"rearm"}` without a >= 750 ms `rearm_begin` hold increments `rearm_rejections_count`.
 - *Module 6/7*: `make host-test && make host-eval` must verify 12/12 C11 invariants (including 70,400 dense continuous probes: 64,000 motion + 6,400 stationary hold, driver bounds rejection, and 4-baseline 200-step comparative evaluation) with `breaches=0`.
 
-## Module 7: Reproducing All 7 Live QNX 8.0 Verification Gates (Gates 1, 2, 3, 4, 4b, 5, and 5b)
+## Module 7: Reproducing All 7 Live QNX 8.0 Verification Gates & Artifact Provenance
 
-From the repository root, verify all host invariants (12/12 C11 suites + 4-baseline OOD eval + WebSocket E2E + truthContract tests + `scripts/verify-evidence.sh` provenance audit & negative tamper `--self-test`):
+AEGIS-CBF separates public repository verification (**Workflow A**) from clean-room local QNX 8.0 reconstruction (**Workflow B**):
+
+### Workflow A: Verify This Repository's Pinned Submission Artifacts (Any Linux/macOS Host)
+From the repository root, verify all host invariants (`12/12` C11 suites + `4`-baseline OOD eval + WebSocket E2E + `truthContract` tests), `28/28` public SHA-256 digests, `30/30` tracked `console/` files + built `dist` asset digests (`docs/evidence/browser-provenance.json`), `32/32` receipt path->digest bindings, `3/3` atomic DOM+telemetry snapshots, `7/7` parsed QNX gates, fail-closed git ancestry (`native_sources_commit` & `capture_build_commit`), non-`assert` `PYTHONOPTIMIZE=1` rejection, and `14/14` negative tamper `--self-test` checks:
 ```bash
 ./scripts/verify-gates.sh --mode host
+./scripts/verify-evidence.sh --check-dist
 ```
+On the original build host carrying the matching QNX build directory and `/tmp/aegis-qemu/merged.secpol`, `./scripts/verify-evidence.sh --qnx-artifacts --image-dir /path/to/qemu-vm --policy /path/to/merged.secpol --strict-preboot-disk` additionally binds local QNX binaries, `ifs.bin`, and unbooted disk images to `manifest.json`.
 
-Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the `/tmp/aegis-qemu` image, verify built QNX ELF/IFS/disk artifacts, boot QEMU against `/tmp/aegis-qemu/output`, and execute all 7 named live QNX gates (Gates 1, 2, 3, 4, 4b, 5, and 5b; `scripts/verify-gates.sh --mode qnx` performs bounded serial readiness polling until `uname -a` confirms QNX 8.0):
+### Workflow B: Clean-Room Local QNX 8.0 Functional Reproduction
+Inside a sourced QNX SDP 8.0 environment (`source ~/qnx800/qnxsdp-env.sh`), cross-compile the QNX 8.0 binaries, merge `qnx/policy/aegis.secpol`, build a fresh secure QEMU image in `/tmp/aegis-qemu`, boot QEMU, and run all 7 named live QNX gates directly against your booted guest (`scripts/verify-gates.sh --mode qnx` performs bounded serial readiness polling until `uname -a` confirms QNX 8.0). Because `mkqnximage` embeds local build paths and timestamps into `ifs.bin` and `disk-qemu`, clean-room builders validate runtime equivalence via `--mode qnx` rather than matching the submission host's pre-boot disk hashes:
 ```bash
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
 ./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
 (cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
-./scripts/verify-evidence.sh --qnx-artifacts --image-dir /tmp/aegis-qemu --policy /tmp/aegis-qemu/merged.secpol --strict-preboot-disk
 QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
-./scripts/verify-evidence.sh && ./scripts/verify-evidence.sh --self-test
 ```
 
-### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x18A16B86D8FF6`)
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x19B7F40BD3CC6`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x18A16B86D8FF6), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x19B7F40BD3CC6), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=1844 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=1848 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=1847 < 1848, +1 post-ack mode_stale_rejections[3]) verified
-[PASS] Gate 4b: Frame receipt (pre_seq=1851 final_seq=1852 mode=0 epoch=5, lease=168ms) -> OS SIGSTOP (pid=352271, rc=0) -> LEASE_EXPIRED hold (+211ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +24 resumed mode=0 proposals rejected while held)
-[PASS] Gate 5: SIGSEGV pid 757762 -> 831490, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=348179 was SIGSTOPped
-[PASS] verify-evidence: 27/27 public SHA-256 + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 7/7 parsed QNX gates matched unified boot_session=0x18A16B86D8FF6
-[PASS] verify-evidence --self-test: 8/8 negative tamper tests rejected fail-closed
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=2602 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=2606 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=2605 < 2606, +1 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (pre_seq=2609 final_seq=2610 mode=0 epoch=5, lease=174ms) -> OS SIGSTOP (pid=315412, rc=0) -> LEASE_EXPIRED hold (+229ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +25 resumed mode=0 proposals rejected while held)
+[PASS] Gate 5: SIGSEGV pid 774146 -> 847874, 0 lost steps, CRC valid, held until rearm
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=847874) inhibited 850 mW -> 0 mW while safety_arbiter pid=311314 was SIGSTOPped
+[PASS] verify-evidence: 28/28 public SHA-256 + 30/30 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 7/7 parsed QNX gates matched unified boot_session=0x19B7F40BD3CC6
+[PASS] verify-evidence --self-test: 14/14 negative tamper tests rejected fail-closed
 ```
 
 **Final Self-Check Rubric:**
