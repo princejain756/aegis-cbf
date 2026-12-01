@@ -34,6 +34,38 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
   window.__aegisQueued = [];
   window.__aegisLastPacket = null;
   window.__aegisLastPacketMs = 0;
+  window.__aegisFrameId = 0;
+
+  window.__aegisMatchesPredicate = (pkt, kind) => {
+    if (!pkt || pkt.schema !== 2) return false;
+    if (kind === "shot1") {
+      return (
+        pkt.motion_mode === "MOTION_LIMITED" &&
+        pkt.cbf_active === true &&
+        pkt.authority_epoch === 1 &&
+        pkt.signed_dist_mm < 2.6
+      );
+    }
+    if (kind === "shot2") {
+      return (
+        pkt.driver_online === true &&
+        pkt.driver_pid !== pkt.prev_driver_pid &&
+        pkt.motion_mode === "MOTION_INHIBITED" &&
+        pkt.revoked_epoch === 1 &&
+        pkt.actuator_output_confirmed === true
+      );
+    }
+    if (kind === "shot3") {
+      return (
+        pkt.motion_mode === "MOTION_LIMITED" &&
+        pkt.cbf_active === true &&
+        pkt.authority_epoch === 3 &&
+        pkt.secpol_denials_count >= 1 &&
+        pkt.revoked_epoch === 1
+      );
+    }
+    return false;
+  };
 
   window.WebSocket = function(url, protocols) {
     const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
@@ -56,6 +88,7 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
         if (parsed && parsed.schema === 2) {
           window.__aegisLastPacket = parsed;
           window.__aegisLastPacketMs = performance.now();
+          window.__aegisFrameId += 1;
         }
       } catch {}
       if (userOnMessage) userOnMessage.call(ws, ev);
@@ -75,11 +108,24 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
           if (parsed && parsed.schema === 2) {
             window.__aegisLastPacket = parsed;
             window.__aegisLastPacketMs = performance.now();
+            window.__aegisFrameId += 1;
           }
         } catch {}
         if (item.fn) item.fn.call(item.ws, item.ev);
       }
     }
+  };
+
+  window.__aegisTryLockMatchingFrame = (kind, maxAgeMs) => {
+    const pkt = window.__aegisLastPacket;
+    if (!pkt || !window.__aegisCaptureBridge || window.__aegisHold) {
+      return { locked: false };
+    }
+    const age = performance.now() - (window.__aegisLastPacketMs || 0);
+    if (age > maxAgeMs) return { locked: false };
+    if (!window.__aegisMatchesPredicate(pkt, kind)) return { locked: false };
+    window.__aegisHold = true;
+    return { locked: true, frameId: window.__aegisFrameId };
   };
 })();`;
 
@@ -233,17 +279,50 @@ async function ensureDark(page, wantDark) {
   }
 }
 
-async function readDomSnapshot(page) {
-  return await page.evaluate(() => {
-    const q = (sel) => document.querySelector(sel);
-    const txt = (sel) => {
-      const el = q(sel);
-      return el ? el.textContent.trim() : null;
-    };
-    const asideTxt = txt('[data-testid="authority-card"]') || "";
-    const canvas = q('[data-testid="viewport-canvas"]');
-    const drawer = q('[data-testid="trace-drawer"]');
-    return {
+function matchesShotPredicateNode(pkt, kind) {
+  if (!pkt || pkt.schema !== 2) return false;
+  if (kind === "shot1") {
+    return (
+      pkt.motion_mode === "MOTION_LIMITED" &&
+      pkt.cbf_active === true &&
+      pkt.authority_epoch === 1 &&
+      pkt.signed_dist_mm < 2.6
+    );
+  }
+  if (kind === "shot2") {
+    return (
+      pkt.driver_online === true &&
+      pkt.driver_pid !== pkt.prev_driver_pid &&
+      pkt.motion_mode === "MOTION_INHIBITED" &&
+      pkt.revoked_epoch === 1 &&
+      pkt.actuator_output_confirmed === true
+    );
+  }
+  if (kind === "shot3") {
+    return (
+      pkt.motion_mode === "MOTION_LIMITED" &&
+      pkt.cbf_active === true &&
+      pkt.authority_epoch === 3 &&
+      pkt.secpol_denials_count >= 1 &&
+      pkt.revoked_epoch === 1
+    );
+  }
+  return false;
+}
+
+const READ_DOM_AND_PACKET_FN = () => {
+  const q = (sel) => document.querySelector(sel);
+  const txt = (sel) => {
+    const el = q(sel);
+    return el ? el.textContent.trim() : null;
+  };
+  const asideTxt = txt('[data-testid="authority-card"]') || "";
+  const canvas = q('[data-testid="viewport-canvas"]');
+  const drawer = q('[data-testid="trace-drawer"]');
+  return {
+    frameId: window.__aegisFrameId,
+    packet: window.__aegisLastPacket,
+    dom: {
       source_badge: txt('[data-testid="source-badge"]'),
       header_epoch_badge: txt('[data-testid="header-epoch-badge"]'),
       margin_hx_text: txt('[data-testid="hero-margin-value"]'),
@@ -265,63 +344,42 @@ async function readDomSnapshot(page) {
       overflow_y: document.documentElement.scrollHeight > window.innerHeight,
       feed_live:
         asideTxt.includes("Feed live") && !asideTxt.includes("Feed stale") && !asideTxt.includes("Feed offline"),
-    };
-  });
-}
+    },
+  };
+};
 
 async function captureAtomicFrame(page, pngRel, label, predCfg) {
   const pngAbs = path.join(REPO_ROOT, pngRel);
   let lastErr = null;
   for (let attempt = 1; attempt <= 6; attempt += 1) {
-    // Wait until packet matches predicate and just arrived (< 70 ms old) so hold + screenshot stays under 250 ms freshness budget.
+    // Synchronously verify predicate + age (< 70 ms) and enable hold in one JS turn so zero packets can slip in between.
     await page.waitForFunction(
-      (cfg) => {
-        const pkt = window.__aegisLastPacket;
-        if (!pkt || !window.__aegisCaptureBridge) return false;
-        const age = performance.now() - (window.__aegisLastPacketMs || 0);
-        if (age > 70) return false;
-        if (cfg.kind === "shot1") {
-          return (
-            pkt.motion_mode === "MOTION_LIMITED" &&
-            pkt.cbf_active === true &&
-            pkt.authority_epoch === 1 &&
-            pkt.signed_dist_mm < 2.6
-          );
-        }
-        if (cfg.kind === "shot2") {
-          return (
-            pkt.driver_online === true &&
-            pkt.driver_pid !== pkt.prev_driver_pid &&
-            pkt.motion_mode === "MOTION_INHIBITED" &&
-            pkt.revoked_epoch === 1 &&
-            pkt.actuator_output_confirmed === true
-          );
-        }
-        if (cfg.kind === "shot3") {
-          return (
-            pkt.motion_mode === "MOTION_LIMITED" &&
-            pkt.cbf_active === true &&
-            pkt.authority_epoch === 3 &&
-            pkt.secpol_denials_count >= 1 &&
-            pkt.revoked_epoch === 1
-          );
-        }
-        return false;
-      },
-      predCfg,
+      ({ kind, maxAgeMs }) => Boolean(window.__aegisTryLockMatchingFrame && window.__aegisTryLockMatchingFrame(kind, maxAgeMs).locked),
+      { kind: predCfg.kind, maxAgeMs: 70 },
       { timeout: 12000 }
     );
 
-    await page.evaluate(() => {
-      window.__aegisSetHold(true);
-    });
     try {
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-      const domBefore = await readDomSnapshot(page);
-      await page.screenshot({ path: pngAbs });
-      const domAfter = await readDomSnapshot(page);
-      const packet = await page.evaluate(() => window.__aegisLastPacket);
+      const snapBefore = await page.evaluate(READ_DOM_AND_PACKET_FN);
+      const domBefore = snapBefore.dom;
+      const packet = snapBefore.packet;
+      const frameIdBefore = snapBefore.frameId;
 
+      if (!matchesShotPredicateNode(packet, predCfg.kind)) {
+        lastErr = new Error(`${label} attempt ${attempt}: locked packet failed Node predicate check`);
+        continue;
+      }
+
+      await page.screenshot({ path: pngAbs });
+      const snapAfter = await page.evaluate(READ_DOM_AND_PACKET_FN);
+      const domAfter = snapAfter.dom;
+      const frameIdAfter = snapAfter.frameId;
+
+      if (frameIdBefore !== frameIdAfter) {
+        lastErr = new Error(`${label} attempt ${attempt}: frameId mutated during screenshot hold (${frameIdBefore} -> ${frameIdAfter})`);
+        continue;
+      }
       const domEqual = JSON.stringify(domBefore) === JSON.stringify(domAfter);
       if (!domEqual) {
         lastErr = new Error(`${label} attempt ${attempt}: DOM mutated during screenshot hold`);
@@ -365,6 +423,9 @@ async function captureAtomicFrame(page, pngRel, label, predCfg) {
       }
 
       domBefore.atomic_dom_match = true;
+      domBefore.atomic_selected_field_consistency = true;
+      domBefore.frame_id = frameIdBefore;
+      domBefore.witness_source = "canvas_dataset_sync_not_pixel_ocr";
       return { packet, dom: domBefore };
     } finally {
       await page.evaluate(() => {
