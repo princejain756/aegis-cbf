@@ -523,7 +523,7 @@ static inline bool aegis_json_parse_strict_u64(
     return true;
 }
 
-static inline bool aegis_cmd_supports_authority_fence(uint32_t kind) {
+static inline bool aegis_cmd_requires_authority_fence(uint32_t kind) {
     return kind == AEGIS_CMD_SET_TARGET ||
            kind == AEGIS_CMD_SET_PLANNER_MODE ||
            kind == AEGIS_CMD_REARM_BEGIN ||
@@ -538,8 +538,11 @@ static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool
     if (read_only && cmd->kind != AEGIS_CMD_SYNC_CLOCK) {
         return false;
     }
-    if ((cmd->has_expected_epoch || cmd->has_expected_boot_session) &&
-        !aegis_cmd_supports_authority_fence(cmd->kind)) {
+    if (aegis_cmd_requires_authority_fence(cmd->kind)) {
+        if (!cmd->has_expected_boot_session || !cmd->has_expected_epoch) {
+            return false;
+        }
+    } else if (cmd->has_expected_epoch || cmd->has_expected_boot_session) {
         return false;
     }
     if (cmd->has_expected_boot_session && cmd->expected_boot_session == 0u) {
@@ -569,10 +572,13 @@ static inline bool aegis_cmd_matches_fence(
     uint64_t authority_epoch
 ) {
     if (!cmd) return false;
-    if (cmd->has_expected_boot_session && cmd->expected_boot_session != boot_session) {
+    if (!cmd->has_expected_boot_session || !cmd->has_expected_epoch) {
         return false;
     }
-    if (cmd->has_expected_epoch && cmd->expected_epoch != authority_epoch) {
+    if (cmd->expected_boot_session == 0u || cmd->expected_boot_session != boot_session) {
+        return false;
+    }
+    if (cmd->expected_epoch != authority_epoch) {
         return false;
     }
     return true;

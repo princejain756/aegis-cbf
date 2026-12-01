@@ -37,31 +37,78 @@ test("isAuthorizedRequest validates optional operator bearer/query token", () =>
 });
 
 test("validateCommandMessage enforces strict allowlist, bounds, and readOnly guard", () => {
-  assert.equal(validateCommandMessage('{"cmd":"rearm_begin","request_id":"op-1"}').ok, true);
-  assert.equal(validateCommandMessage('{"cmd":"rearm","request_id":"op-1"}').ok, true);
+  const fence = { expected_epoch: 0, expected_boot_session: "0x1AC4D78F6EF27" };
+  assert.equal(
+    validateCommandMessage(JSON.stringify({ cmd: "rearm_begin", request_id: "op-1", ...fence })).ok,
+    true
+  );
+  assert.equal(
+    validateCommandMessage(JSON.stringify({ cmd: "rearm", request_id: "op-1", ...fence })).ok,
+    true
+  );
   assert.equal(validateCommandMessage('{"cmd":"disarm"}').ok, true);
-  assert.equal(validateCommandMessage('{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}').ok, true);
+  assert.equal(
+    validateCommandMessage(
+      JSON.stringify({ cmd: "set_planner_mode", mode: "adversarial_shortcut", ...fence })
+    ).ok,
+    true
+  );
 
-  const clamped = validateCommandMessage('{"cmd":"set_target","x":99,"y":-99,"z":0}');
+  // Unfenced and partially fenced mutating commands must fail closed.
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"rearm_begin","request_id":"op-1"}'),
+    { ok: false, reason: "missing_expected_epoch" }
+  );
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"rearm","request_id":"op-1","expected_epoch":0}'),
+    { ok: false, reason: "missing_expected_boot_session" }
+  );
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}'),
+    { ok: false, reason: "missing_expected_epoch" }
+  );
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"set_target","x":1,"y":2,"z":3,"expected_boot_session":"0x1"}'),
+    { ok: false, reason: "missing_expected_epoch" }
+  );
+
+  const clamped = validateCommandMessage(
+    JSON.stringify({ cmd: "set_target", x: 99, y: -99, z: 0, ...fence })
+  );
   assert.equal(clamped.ok, true);
-  assert.equal(clamped.line, '{"cmd":"set_target","x":18,"y":-12,"z":0}');
+  assert.deepEqual(JSON.parse(clamped.line), {
+    cmd: "set_target",
+    x: 18,
+    y: -12,
+    z: 0,
+    ...fence,
+  });
 
-  assert.equal(validateCommandMessage('{"cmd":"rearm","request_id":"bad id;rm"}').ok, false);
+  assert.equal(
+    validateCommandMessage(JSON.stringify({ cmd: "rearm", request_id: "bad id;rm", ...fence })).ok,
+    false
+  );
   assert.equal(validateCommandMessage('{"cmd":"shell_exec"}').ok, false);
-  assert.equal(validateCommandMessage('{"cmd":"set_planner_mode","mode":"bogus"}').ok, false);
+  assert.equal(
+    validateCommandMessage(JSON.stringify({ cmd: "set_planner_mode", mode: "bogus", ...fence })).ok,
+    false
+  );
   assert.deepEqual(
-    validateCommandMessage('{"cmd":"set_target","x":null,"y":true,"z":""}'),
+    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: null, y: true, z: "", ...fence })),
     { ok: false, reason: "nonfinite_target" }
   );
   assert.deepEqual(
-    validateCommandMessage('{"cmd":"set_target","x":"1","y":"2","z":"3"}'),
+    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: "1", y: "2", z: "3", ...fence })),
     { ok: false, reason: "nonfinite_target" }
   );
   assert.deepEqual(
-    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: Number.NaN, y: 0, z: 0 })),
+    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: Number.NaN, y: 0, z: 0, ...fence })),
     { ok: false, reason: "nonfinite_target" }
   );
-  assert.equal(validateCommandMessage('{"cmd":"set_target","x":1.5,"y":4,"z":-2}').ok, true);
+  assert.equal(
+    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: 1.5, y: 4, z: -2, ...fence })).ok,
+    true
+  );
   assert.equal(validateCommandMessage("x".repeat(600)).ok, false);
   assert.equal(validateCommandMessage('{"cmd":"disarm"}', { readOnly: true }).ok, false);
   assert.deepEqual(
@@ -607,11 +654,12 @@ test("startGateway bounds upstream TCP buffering, coalesces noncritical writes, 
     // 2) Flood sync_clock, set_target, and 4 discrete control commands while congested.
     //    Discrete queue cap is 2 -> 3rd & 4th must be rejected with target_backpressured.
     //    sync_clock and set_target must coalesce without growing TCP buffer.
+    const fence = { expected_epoch: 1, expected_boot_session: "0x1AC4D78F6EF27" };
     client.send(JSON.stringify({ cmd: "sync_clock", nonce: "n1" }));
     client.send(JSON.stringify({ cmd: "sync_clock", nonce: "n2" }));
-    client.send(JSON.stringify({ cmd: "set_target", x: 1, y: 2, z: 3 }));
-    client.send(JSON.stringify({ cmd: "set_target", x: 4, y: 5, z: 6 }));
-    client.send(JSON.stringify({ cmd: "set_planner_mode", mode: "mlp_resection" }));
+    client.send(JSON.stringify({ cmd: "set_target", x: 1, y: 2, z: 3, ...fence }));
+    client.send(JSON.stringify({ cmd: "set_target", x: 4, y: 5, z: 6, ...fence }));
+    client.send(JSON.stringify({ cmd: "set_planner_mode", mode: "mlp_resection", ...fence }));
     client.send(JSON.stringify({ cmd: "freeze_planner" }));
     client.send(JSON.stringify({ cmd: "resume_planner" }));
     await new Promise((r) => setTimeout(r, 50));
@@ -643,10 +691,10 @@ test("startGateway bounds upstream TCP buffering, coalesces noncritical writes, 
     );
 
     // 5) Fresh noncritical commands after drain succeed cleanly with latest coalesced values.
-    client.send(JSON.stringify({ cmd: "set_target", x: 7, y: 8, z: 9 }));
+    client.send(JSON.stringify({ cmd: "set_target", x: 7, y: 8, z: 9, ...fence }));
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(upstreamWrites.length, 3);
-    assert.deepEqual(JSON.parse(upstreamWrites[2]), { cmd: "set_target", x: 7, y: 8, z: 9 });
+    assert.deepEqual(JSON.parse(upstreamWrites[2]), { cmd: "set_target", x: 7, y: 8, z: 9, ...fence });
 
     client.close();
   } finally {
@@ -739,12 +787,38 @@ test("validateCommandMessage and startGateway enforce authority fence fields and
   });
 
   assert.deepEqual(
-    validateCommandMessage(JSON.stringify({ cmd: "rearm_begin", request_id: "f1", expected_epoch: -1 })),
+    validateCommandMessage(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "f1",
+        expected_epoch: -1,
+        expected_boot_session: "0x1AC4D78F6EF27",
+      })
+    ),
     { ok: false, reason: "invalid_expected_epoch" }
   );
   assert.deepEqual(
-    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: 1, y: 2, z: 3, expected_boot_session: "0x0" })),
+    validateCommandMessage(
+      JSON.stringify({
+        cmd: "set_target",
+        x: 1,
+        y: 2,
+        z: 3,
+        expected_epoch: 1,
+        expected_boot_session: "0x0",
+      })
+    ),
     { ok: false, reason: "invalid_expected_boot_session" }
+  );
+  assert.deepEqual(
+    validateCommandMessage(JSON.stringify({ cmd: "rearm_begin", request_id: "f1" })),
+    { ok: false, reason: "missing_expected_epoch" }
+  );
+  assert.deepEqual(
+    validateCommandMessage(
+      JSON.stringify({ cmd: "set_planner_mode", mode: "mlp_resection", expected_epoch: 1 })
+    ),
+    { ok: false, reason: "missing_expected_boot_session" }
   );
 
   const upstreamWrites = [];
@@ -802,9 +876,10 @@ test("validateCommandMessage and startGateway enforce authority fence fields and
     client.on("message", (b) => errors.push(JSON.parse(b.toString("utf8"))));
 
     // Put socket under backpressure, queue rearm_begin + rearm, then send disarm.
+    const qFence = { expected_epoch: 1, expected_boot_session: "0x1AC4D78F6EF27" };
     client.send(JSON.stringify({ cmd: "freeze_planner" }));
-    client.send(JSON.stringify({ cmd: "rearm_begin", request_id: "q-rearm", expected_epoch: 1 }));
-    client.send(JSON.stringify({ cmd: "rearm", request_id: "q-rearm", expected_epoch: 1 }));
+    client.send(JSON.stringify({ cmd: "rearm_begin", request_id: "q-rearm", ...qFence }));
+    client.send(JSON.stringify({ cmd: "rearm", request_id: "q-rearm", ...qFence }));
     client.send(JSON.stringify({ cmd: "disarm" }));
     await new Promise((r) => setTimeout(r, 60));
 

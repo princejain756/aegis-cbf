@@ -64,23 +64,28 @@ export function isAuthorizedRequest(req, expectedToken = OPERATOR_TOKEN) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function parseOptionalAuthorityFence(parsed) {
-  const fields = {};
-  if (Object.prototype.hasOwnProperty.call(parsed, "expected_epoch")) {
-    const ep = parsed.expected_epoch;
-    if (typeof ep !== "number" || !Number.isSafeInteger(ep) || ep < 0) {
-      return { ok: false, reason: "invalid_expected_epoch" };
-    }
-    fields.expected_epoch = ep;
+function parseRequiredAuthorityFence(parsed) {
+  if (!Object.prototype.hasOwnProperty.call(parsed, "expected_epoch")) {
+    return { ok: false, reason: "missing_expected_epoch" };
   }
-  if (Object.prototype.hasOwnProperty.call(parsed, "expected_boot_session")) {
-    const bs = parsed.expected_boot_session;
-    if (typeof bs !== "string" || !/^0x[0-9A-Fa-f]{1,16}$/.test(bs) || BigInt(bs) === 0n) {
-      return { ok: false, reason: "invalid_expected_boot_session" };
-    }
-    fields.expected_boot_session = bs;
+  const ep = parsed.expected_epoch;
+  if (typeof ep !== "number" || !Number.isSafeInteger(ep) || ep < 0) {
+    return { ok: false, reason: "invalid_expected_epoch" };
   }
-  return { ok: true, fields };
+  if (!Object.prototype.hasOwnProperty.call(parsed, "expected_boot_session")) {
+    return { ok: false, reason: "missing_expected_boot_session" };
+  }
+  const bs = parsed.expected_boot_session;
+  if (typeof bs !== "string" || !/^0x[0-9A-Fa-f]{1,16}$/.test(bs) || BigInt(bs) === 0n) {
+    return { ok: false, reason: "invalid_expected_boot_session" };
+  }
+  return {
+    ok: true,
+    fields: {
+      expected_epoch: ep,
+      expected_boot_session: bs,
+    },
+  };
 }
 
 export function validateCommandMessage(raw, options = {}) {
@@ -119,7 +124,11 @@ export function validateCommandMessage(raw, options = {}) {
     return { ok: true, line: JSON.stringify({ cmd }) };
   }
 
-  const fence = parseOptionalAuthorityFence(parsed);
+  if (cmd !== "rearm_begin" && cmd !== "rearm" && cmd !== "set_planner_mode" && cmd !== "set_target") {
+    return { ok: false, reason: "disallowed_cmd" };
+  }
+
+  const fence = parseRequiredAuthorityFence(parsed);
   if (!fence.ok) {
     return { ok: false, reason: fence.reason };
   }

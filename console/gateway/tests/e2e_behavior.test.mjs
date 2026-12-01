@@ -84,21 +84,48 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     assert.ok(syncSnap.sync.elapsed_ms >= 0 && syncSnap.sync.elapsed_ms <= syncSnap.elapsed_ms);
     assert.equal(syncSnap.authority_epoch, preSyncEpoch, "sync_clock must not mutate authority_epoch");
 
-    // 1. Invalid command rejected cleanly by WS gateway without killing telemetry
-    ws.send(JSON.stringify({ cmd: "nonexistent_cmd" }));
-    await sleep(120);
-    assert.ok(errors.length >= 1, "Expected gateway error payload on unknown cmd");
-    assert.equal(errors[0].gateway_error, "disallowed_cmd");
+    const bootSession = boot.boot_session;
 
-    // 2. Unprimed rearm rejected cleanly by C arbiter
-    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-bypass" }));
+    // 1. Unknown commands and unfenced/partially fenced mutating commands fail closed at WS gateway
+    ws.send(JSON.stringify({ cmd: "nonexistent_cmd" }));
+    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-unfenced" }));
+    ws.send(JSON.stringify({ cmd: "set_target", x: 1, y: 2, z: 3, expected_epoch: preSyncEpoch }));
+    await sleep(140);
+    assert.ok(errors.length >= 3, `Expected >= 3 gateway error payloads, got ${errors.length}`);
+    assert.equal(errors[0].gateway_error, "disallowed_cmd");
+    assert.equal(errors[1].gateway_error, "missing_expected_epoch");
+    assert.equal(errors[2].gateway_error, "missing_expected_boot_session");
+
+    // 2. Fenced unprimed rearm rejected cleanly by C arbiter
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "e2e-bypass",
+        expected_boot_session: bootSession,
+        expected_epoch: preSyncEpoch,
+      })
+    );
     const rejected = await waitForPacket(packets, (p) => (p.rearm_rejections_count || 0) >= 1);
     assert.equal(rejected.authority_epoch, 0);
 
     // 3. Explicit hold-to-rearm succeeds -> immediate post-rearm disarm works without cooldown -> re-arm -> crash_driver -> recovery
-    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-1" }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "e2e-arm-1",
+        expected_boot_session: bootSession,
+        expected_epoch: preSyncEpoch,
+      })
+    );
     await sleep(900);
-    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-1" }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "e2e-arm-1",
+        expected_boot_session: bootSession,
+        expected_epoch: preSyncEpoch,
+      })
+    );
     const armed = await waitForPacket(packets, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
     assert.equal(armed.boundary_breaches_count, 0);
 
@@ -110,9 +137,23 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     );
     assert.equal(disarmedImmediate.actuator_output_confirmed, true);
 
-    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-2" }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "e2e-arm-2",
+        expected_boot_session: bootSession,
+        expected_epoch: disarmedImmediate.authority_epoch,
+      })
+    );
     await sleep(900);
-    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-2" }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "e2e-arm-2",
+        expected_boot_session: bootSession,
+        expected_epoch: disarmedImmediate.authority_epoch,
+      })
+    );
     const armed2 = await waitForPacket(packets, (p) => p.authority_epoch >= 2 && p.motion_mode !== "MOTION_INHIBITED");
     assert.equal(armed2.boundary_breaches_count, 0);
 
@@ -131,9 +172,23 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     );
     assert.equal(deadlineMiss.boundary_breaches_count, 0);
 
-    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-3" }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "e2e-arm-3",
+        expected_boot_session: bootSession,
+        expected_epoch: deadlineMiss.authority_epoch,
+      })
+    );
     await sleep(900);
-    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-3" }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "e2e-arm-3",
+        expected_boot_session: bootSession,
+        expected_epoch: deadlineMiss.authority_epoch,
+      })
+    );
     const armed3 = await waitForPacket(packets, (p) => p.authority_epoch >= 3 && p.motion_mode !== "MOTION_INHIBITED");
     assert.equal(armed3.boundary_breaches_count, 0);
 
@@ -147,11 +202,34 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     assert.equal(recovered.motion_mode, "MOTION_INHIBITED");
 
     // 4. reset_demo must reset tip/epoch to DISARMED while preserving boot_session and monotonic minimums
-    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-4" }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "e2e-arm-4",
+        expected_boot_session: bootSession,
+        expected_epoch: recovered.authority_epoch,
+      })
+    );
     await sleep(900);
-    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-4" }));
-    await waitForPacket(packets, (p) => p.authority_epoch >= 4 && p.motion_mode !== "MOTION_INHIBITED");
-    ws.send(JSON.stringify({ cmd: "set_target", x: 4.5, y: 3.2, z: 0 }));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "e2e-arm-4",
+        expected_boot_session: bootSession,
+        expected_epoch: recovered.authority_epoch,
+      })
+    );
+    const armed4 = await waitForPacket(packets, (p) => p.authority_epoch >= 4 && p.motion_mode !== "MOTION_INHIBITED");
+    ws.send(
+      JSON.stringify({
+        cmd: "set_target",
+        x: 4.5,
+        y: 3.2,
+        z: 0,
+        expected_boot_session: bootSession,
+        expected_epoch: armed4.authority_epoch,
+      })
+    );
     await sleep(450);
     const preResetSnap = await waitForPacket(packets, (p) => p.min_cbf_h_mm < 50 && p.min_clearance_mm < 50);
     const preResetBoot = preResetSnap.boot_session;
@@ -185,7 +263,9 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
   }
 });
 
-test("Real slow-reading TCP receiver: timestamped Disarm receipt/inhibition and epoch-fenced rejection of stale authority commands (P1-V28-01)", async () => {
+// Delayed TCP forwarding proxy + bounded Disarm latency + mandatory authority-fence checks.
+// True WebSocket/TCP writableLength backpressure preemption is verified in gateway.test.mjs (Tests 11-13).
+test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authority-fenced stale command rejection (P1-V28-01, P2-V29-01)", async () => {
   const targetPort = 18990;
   const wsPort = 18991;
   const targetProc = spawn(path.join(ROOT, "build/host/aegis_target_host"), [String(targetPort)], {
@@ -330,7 +410,16 @@ test("Real slow-reading TCP receiver: timestamped Disarm receipt/inhibition and 
     const armedEpoch = armed.authority_epoch;
     const baselineRejects = armed.rearm_rejections_count ?? 0;
 
-    // 2. Engage slow-reading TCP proxy and flood pre-disarm target updates, disarm, and stale epoch-1 commands.
+    // 1b. Gateway rejects unfenced & partially fenced mutating commands fail-closed before TCP proxy delivery.
+    const preErrCount = errors.length;
+    ws.send(JSON.stringify({ cmd: "set_target", x: 1.0, y: 2.0, z: 0.0 }));
+    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "partial-deny", expected_epoch: armedEpoch }));
+    await sleep(100);
+    assert.equal(errors.length - preErrCount, 2, "Expected 2 gateway rejections for unfenced/partial commands");
+    assert.equal(errors[preErrCount].gateway_error, "missing_expected_epoch");
+    assert.equal(errors[preErrCount + 1].gateway_error, "missing_expected_boot_session");
+
+    // 2. Engage delayed TCP forwarding proxy and flood pre-disarm target updates, disarm, and stale/wrong-session commands.
     slowMode = true;
     const tPreTargetSubmit = performance.now();
     for (let k = 0; k < 4; k += 1) {
@@ -351,7 +440,7 @@ test("Real slow-reading TCP receiver: timestamped Disarm receipt/inhibition and 
     ws.send(JSON.stringify({ cmd: "disarm" }));
     await sleep(30);
 
-    // Commands fenced to armedEpoch arriving behind disarm MUST fail natively even after slow TCP delivery.
+    // Commands fenced to armedEpoch or wrong boot_session arriving behind disarm MUST fail natively even after slow TCP delivery.
     ws.send(
       JSON.stringify({
         cmd: "rearm_begin",
@@ -370,6 +459,14 @@ test("Real slow-reading TCP receiver: timestamped Disarm receipt/inhibition and 
     );
     ws.send(
       JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "wrong-session-after-disarm",
+        expected_boot_session: "0xDEADBEEF",
+        expected_epoch: armedEpoch + 1,
+      })
+    );
+    ws.send(
+      JSON.stringify({
         cmd: "set_target",
         x: 14.0,
         y: -9.0,
@@ -379,14 +476,14 @@ test("Real slow-reading TCP receiver: timestamped Disarm receipt/inhibition and 
       })
     );
 
-    // Wait until all commands sit inside the slow-reading TCP receiver queue.
+    // Wait until all 9 commands sit inside the delayed TCP forwarding queue.
     const waitQueueDeadline = performance.now() + 2000;
-    while (proxyQueued.length < 8 && performance.now() < waitQueueDeadline) {
+    while (proxyQueued.length < 9 && performance.now() < waitQueueDeadline) {
       await sleep(15);
     }
-    assert.ok(proxyQueued.length >= 8, `Expected >= 8 queued TCP commands in slow proxy, got ${proxyQueued.length}`);
+    assert.ok(proxyQueued.length >= 9, `Expected >= 9 queued TCP commands in delayed proxy, got ${proxyQueued.length}`);
 
-    // 3. Release queued TCP lines slowly (25 ms per line) into real aegis_target_host.
+    // 3. Release queued TCP lines gradually (25 ms per line) into real aegis_target_host.
     slowMode = false;
     releasing = true;
     flushSlowQueueTick();
@@ -404,25 +501,29 @@ test("Real slow-reading TCP receiver: timestamped Disarm receipt/inhibition and 
     const postDrainSnap = await waitForPacket(
       packets,
       (p) =>
-        (p.rearm_rejections_count ?? 0) >= baselineRejects + 2 &&
+        (p.rearm_rejections_count ?? 0) >= baselineRejects + 3 &&
         Array.isArray(p.events) &&
         p.events.some((e) => e.event === "CMD_EPOCH_REJECTED")
     );
 
     const disarmRec = forwardedCommands.find((c) => c.cmd.cmd === "disarm");
-    assert.ok(disarmRec && disarmRec.fwdMs !== null, "Slow proxy must record native forward timestamp for disarm");
+    assert.ok(disarmRec && disarmRec.fwdMs !== null, "Delayed proxy must record native forward timestamp for disarm");
+    const disarmForwardLatencyMs = disarmRec.fwdMs - tDisarmSubmit;
+    const disarmConfirmLatencyMs = tDisarmConfirmed - disarmRec.fwdMs;
     assert.ok(
       tPreTargetSubmit <= tDisarmSubmit &&
         tDisarmSubmit <= disarmRec.proxyRxMs &&
         disarmRec.proxyRxMs <= disarmRec.fwdMs &&
-        disarmRec.fwdMs <= tDisarmConfirmed,
-      "Timestamp ordering failed across submit -> slow TCP proxy -> native target -> telemetry confirm"
+        disarmRec.fwdMs <= tDisarmConfirmed &&
+        disarmForwardLatencyMs <= 600 &&
+        disarmConfirmLatencyMs <= 300,
+      `Disarm ordering/latency check failed: fwd=${disarmForwardLatencyMs.toFixed(1)}ms confirm=${disarmConfirmLatencyMs.toFixed(1)}ms`
     );
     assert.equal(disarmSnap.applied_laser_mw, 0);
-    assert.equal(postDrainSnap.authority_epoch, armedEpoch + 1, "Stale epoch-bound rearm must NOT advance epoch");
+    assert.equal(postDrainSnap.authority_epoch, armedEpoch + 1, "Stale/wrong-session fenced rearm must NOT advance epoch");
     assert.equal(postDrainSnap.motion_mode, "MOTION_INHIBITED", "Authority must remain inhibited after stale commands");
     assert.notEqual(Math.round(postDrainSnap.intent_target_mm[0]), 14, "Stale fenced set_target must NOT overwrite target");
-    assert.equal(errors.length, 0, `Unexpected gateway errors during slow-reader acceptance test: ${JSON.stringify(errors)}`);
+    assert.equal(errors.length, preErrCount + 2, `Unexpected extra gateway errors during delayed proxy test: ${JSON.stringify(errors)}`);
 
     // 4. Fresh rearm bound to the NEW post-disarm epoch succeeds cleanly.
     const postDisarmEpoch = postDrainSnap.authority_epoch;

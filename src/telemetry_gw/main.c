@@ -762,8 +762,13 @@ static int run_poll_lifecycle_selftest(void) {
         gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":-2.25,\"z\":0.5,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &p_compact) != GW_CMD_FORWARD_ARBITER ||
         gw_classify_cmd("{\t\"z\" : 0.5 , \"expected_boot_session\" : \"0x1AC4D78F6EF27\" , \"cmd\" : \"set_target\" , \"x\" : 1.5 , \"y\" : -2.25 , \"expected_epoch\" : 3 }", false, &p_spaced) != GW_CMD_FORWARD_ARBITER ||
         memcmp(&p_compact, &p_spaced, sizeof(p_compact)) != 0 ||
-        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0}", false, NULL) != GW_CMD_REJECT ||
-        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":-1}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":3}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":-1,\"expected_boot_session\":\"0x1\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"expected_epoch\":3,\"expected_boot_session\":\"0x1\"}", false, &p_compact) != GW_CMD_FORWARD_ARBITER ||
         gw_classify_cmd("{\"cmd\":\"set_mode\",\"mode\":\"mlp_resection\"}", false, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"bad nonce!\"}", true, NULL) != GW_CMD_REJECT) {
         fprintf(stderr, "[FAIL] exact JSON command dispatch check failed\n");

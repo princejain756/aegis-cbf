@@ -529,6 +529,7 @@ def verify_all(
         "gate5b_observed_state",
         "gate5b_cont_rc",
         "lost_encoder_steps",
+        "authority_fence_probes",
         "gate7b_probes",
     ):
         check(
@@ -877,6 +878,41 @@ def verify_all(
     all_g = m7b.groups()
     validate_gate7b_probe(probes[0], "standard", None, all_g[0:10])
     validate_gate7b_probe(probes[1], "reserved_nonce", "drop_telemetry", all_g[10:20])
+
+    m_fence = re.search(
+        rf"^\[PASS\] live_qnx_authority_fence: session={re.escape(gate_session)} cur_epoch=(\d+) "
+        rf"missing_fence=rejected partial_fence=rejected stale_epoch=rejected\((\d+)->(\d+)\) "
+        rf"wrong_session=rejected\((\d+)->(\d+)\)$",
+        gate_section,
+        re.M,
+    )
+    check(m_fence is not None, "Missing strict [PASS] live_qnx_authority_fence line in native-qnx-gates.txt")
+    fence_ep = int(m_fence.group(1))
+    st_before, st_after = int(m_fence.group(2)), int(m_fence.group(3))
+    ws_before, ws_after = int(m_fence.group(4)), int(m_fence.group(5))
+    check(fence_ep > 0 and st_after > st_before and ws_before == st_after and ws_after > ws_before, "Invalid live_qnx_authority_fence transcript progression")
+    fence_probes = gate_res.get("authority_fence_probes")
+    check(isinstance(fence_probes, list) and len(fence_probes) == 4, f"authority_fence_probes must be a 4-element list, got {fence_probes!r}")
+    expected_fence_kinds = ["missing_fence", "partial_fence", "stale_epoch", "wrong_session"]
+    check([p.get("kind") for p in fence_probes if isinstance(p, dict)] == expected_fence_kinds, f"authority_fence_probes kinds mismatch: {fence_probes!r}")
+    for fp in fence_probes:
+        check(
+            isinstance(fp, dict)
+            and fp.get("accepted") is False
+            and isinstance(fp.get("epoch_before"), int)
+            and fp.get("epoch_before") == fence_ep
+            and fp.get("epoch_after") == fence_ep,
+            f"Invalid authority_fence_probe invariants: {fp!r}",
+        )
+    check(
+        set(fence_probes[0].keys()) == {"kind", "accepted", "epoch_before", "epoch_after"}
+        and set(fence_probes[1].keys()) == {"kind", "accepted", "epoch_before", "epoch_after"}
+        and fence_probes[2].get("rearm_rejections_before") == st_before
+        and fence_probes[2].get("rearm_rejections_after") == st_after
+        and fence_probes[3].get("rearm_rejections_before") == ws_before
+        and fence_probes[3].get("rearm_rejections_after") == ws_after,
+        f"authority_fence_probes mismatch against live_qnx_authority_fence transcript: {fence_probes!r}",
+    )
     checked_gates = 8
 
     with open(os.path.join(root_dir, "docs/qnx-evidence.md"), "r", encoding="utf-8") as f:
@@ -1482,6 +1518,47 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
         def m_gate7b_reserved_epoch_mutated(d: str) -> None:
             mutate_gate7b_probe(d, 1, "reserved_nonce", "epoch")
 
+        def m_fence_missing_probe(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["authority_fence_probes"] = jdata["authority_fence_probes"][:3]
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["authority_fence_probes"] = jdata["authority_fence_probes"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_fence_accepted_true(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["authority_fence_probes"][0]["accepted"] = True
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["authority_fence_probes"] = jdata["authority_fence_probes"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_fence_transcript_rejection_flat(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            b = int(jdata["authority_fence_probes"][2]["rearm_rejections_before"])
+            a = int(jdata["authority_fence_probes"][2]["rearm_rejections_after"])
+            jdata["authority_fence_probes"][2]["rearm_rejections_after"] = b
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(rf"stale_epoch=rejected\({b}->{a}\)", f"stale_epoch=rejected({b}->{b})", txt, count=1)
+            check(n == 1, "Expected stale_epoch rejection count in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["authority_fence_probes"] = jdata["authority_fence_probes"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1513,6 +1590,9 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_29_gate7b_reserved_rtt_exceeds_250", m_gate7b_reserved_rtt_exceeds_250, False),
             ("case_30_gate7b_reserved_target_age_exceeds_250", m_gate7b_reserved_target_age_exceeds_250, False),
             ("case_31_gate7b_reserved_epoch_mutated", m_gate7b_reserved_epoch_mutated, False),
+            ("case_32_fence_missing_probe", m_fence_missing_probe, False),
+            ("case_33_fence_accepted_true", m_fence_accepted_true, False),
+            ("case_34_fence_transcript_rejection_flat", m_fence_transcript_rejection_flat, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1553,13 +1633,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 31-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 34-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 31/31 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 34/34 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

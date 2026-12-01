@@ -572,9 +572,15 @@ static void test_canonical_command_parser_differential(void) {
         false, &b));
     assert(a.kind == AEGIS_CMD_REARM && memcmp(&a, &b, sizeof(a)) == 0);
 
-    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\"}", false, &a));
-    assert(aegis_parse_operator_cmd_json("{\"mode\":\"adversarial_shortcut\",\"mode_id\":1,\"cmd\":\"set_planner_mode\"}", false, &b));
+    assert(aegis_parse_operator_cmd_json(
+        "{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
+        false, &a));
+    assert(aegis_parse_operator_cmd_json(
+        "{\"mode\":\"adversarial_shortcut\",\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"mode_id\":1,\"cmd\":\"set_planner_mode\",\"expected_epoch\":4}",
+        false, &b));
     assert(a.kind == AEGIS_CMD_SET_PLANNER_MODE && memcmp(&a, &b, sizeof(a)) == 0);
+    assert(aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u));
+    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 5u));
 
     assert(aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"drop_telemetry\"}", true, &a));
     assert(aegis_parse_operator_cmd_json(" { \"nonce\" : \"drop_telemetry\" , \"cmd\" : \"sync_clock\" } ", true, &b));
@@ -583,20 +589,42 @@ static void test_canonical_command_parser_differential(void) {
     /* Fail-closed negative cases */
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\"} trailing", false, &a));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"cmd\":\"disarm\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":true,\"z\":0}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":-1}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1.5}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_boot_session\":\"1234\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_boot_session\":\"0x0\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_mode\",\"mode\":\"mlp_resection\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"mode_id\":1}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"expected_epoch\":0,\"expected_boot_session\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":4}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":true,\"z\":0,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":-1,\"expected_boot_session\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1.5,\"expected_boot_session\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1,\"expected_boot_session\":\"1234\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1,\"expected_boot_session\":\"0x0\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_mode\",\"mode\":\"mlp_resection\",\"expected_epoch\":0,\"expected_boot_session\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"expected_epoch\":4}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"expected_boot_session\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"mode_id\":1,\"expected_epoch\":0,\"expected_boot_session\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"expected_epoch\":2,\"expected_boot_session\":\"0xABCDEF\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"request_id\":\"op-12\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"request_id\":\"op-12\",\"expected_epoch\":2}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm_begin\",\"request_id\":\"op-12\",\"expected_boot_session\":\"0xABCDEF\"}", false, &a));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"n1\",\"expected_epoch\":0}", true, &a));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"n1\",\"extra\":1}", true, &a));
 
-    printf("[PASS] test_canonical_command_parser_differential: compact_vs_spaced=OK fences=OK negative_14=OK\n");
+    /* Unfenced struct defense-in-depth: aegis_cmd_matches_fence rejects incomplete fence structs */
+    aegis_parsed_cmd_t raw_unfenced;
+    memset(&raw_unfenced, 0, sizeof(raw_unfenced));
+    raw_unfenced.kind = AEGIS_CMD_SET_TARGET;
+    assert(!aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u));
+    raw_unfenced.has_expected_epoch = true;
+    raw_unfenced.expected_epoch = 4u;
+    assert(!aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u));
+    raw_unfenced.has_expected_boot_session = true;
+    raw_unfenced.expected_boot_session = 0x1AC4D78F6EF27ULL;
+    assert(aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u));
+
+    printf("[PASS] test_canonical_command_parser_differential: compact_vs_spaced=OK fences=OK negative_24=OK\n");
 }
 
 int main(void) {

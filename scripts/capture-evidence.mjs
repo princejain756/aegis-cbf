@@ -534,13 +534,32 @@ try {
   const bootSession = bootPkt.boot_session;
   console.log(`[capture-evidence] Connected QNX boot_session=${bootSession} initial drv_pid=${bootPkt.driver_pid}`);
 
-  if (bootPkt.motion_mode !== "MOTION_INHIBITED" || bootPkt.planner_mode !== 0) {
+  if (bootPkt.motion_mode !== "MOTION_INHIBITED") {
     wsCmd.send({ cmd: "disarm" });
-    wsCmd.send({ cmd: "set_planner_mode", mode: "mlp_resection" });
+    await waitForWsCondition(
+      wsCmd,
+      (p) => p.motion_mode === "MOTION_INHIBITED",
+      "clean disarmed baseline",
+      8000
+    );
+  }
+  const basePkt = await waitForWsCondition(
+    wsCmd,
+    (p) => p.boot_session === bootSession,
+    "baseline fence snapshot",
+    8000
+  );
+  if (basePkt.planner_mode !== 0) {
+    wsCmd.send({
+      cmd: "set_planner_mode",
+      mode: "mlp_resection",
+      expected_boot_session: basePkt.boot_session,
+      expected_epoch: basePkt.authority_epoch,
+    });
     await waitForWsCondition(
       wsCmd,
       (p) => p.motion_mode === "MOTION_INHIBITED" && p.planner_mode === 0,
-      "clean disarmed baseline",
+      "clean baseline planner_mode",
       8000
     );
   }
@@ -574,9 +593,25 @@ try {
     let lastErr = null;
     for (let i = 0; i < reqIds.length; i += 1) {
       const rid = reqIds[i];
-      wsCmd.send({ cmd: "rearm_begin", request_id: rid });
+      const fencePkt = await waitForWsCondition(
+        wsCmd,
+        (p) => p.boot_session === bootSession && Number.isInteger(p.authority_epoch),
+        `${desc} fence packet`,
+        8000
+      );
+      wsCmd.send({
+        cmd: "rearm_begin",
+        request_id: rid,
+        expected_boot_session: fencePkt.boot_session,
+        expected_epoch: fencePkt.authority_epoch,
+      });
       await sleep(1050);
-      wsCmd.send({ cmd: "rearm", request_id: rid });
+      wsCmd.send({
+        cmd: "rearm",
+        request_id: rid,
+        expected_boot_session: fencePkt.boot_session,
+        expected_epoch: fencePkt.authority_epoch,
+      });
       try {
         await waitForWsCondition(wsCmd, (p) => pred(p, rid), desc, i === 0 ? 8000 : 12000);
         return;
