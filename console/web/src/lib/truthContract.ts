@@ -301,6 +301,14 @@ export function formatClearanceMm(d: number | null | undefined): string {
   return Math.abs(n - 2.0) < 0.05 ? `${n.toFixed(3)} mm` : `${n.toFixed(2)} mm`;
 }
 
+export function formatViewportWitnessLabel(
+  signedDistMm: number | null | undefined,
+  shaftCloser: boolean
+): string {
+  const witnessPrefix = shaftCloser ? "Shaft d" : "Tip d";
+  return `${witnessPrefix}(x): ${formatClearanceMm(signedDistMm)}`;
+}
+
 export function isTelemetryGap(
   prev: { rx_ms?: number; elapsed_ms: number },
   curr: { rx_ms?: number; elapsed_ms: number },

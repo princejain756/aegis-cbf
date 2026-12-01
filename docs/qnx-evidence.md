@@ -26,9 +26,9 @@ c9e24df8e539cb7238abe6284402555925ef3373584d09df4764edf1055dc811  build/qnx/ai_p
 c29413ed5db28666be63e6ea68982d47b13b56773f25f949ab77741c4b7e8f5c  build/qnx/telemetry_gw
 d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805  build/qnx/aegis.secpol.bin
 a5f6e115b26658c11eb7a3f6d5ad68de80255eaf44e6b7627a51646cf68a74d5  qemu-vm/output/ifs.bin
-016545d506f84fc833afbbcccc81a48f194a86613542ace6ce6b1573a220bff9  mockups/live_flagship_01_daylight.png
-098cb30990d062c2256149b1a64925bcf1fa2860f617b07446b4e3a8f1bbff6e  mockups/live_flagship_02_dark_fault.png
-c1a79b517bd31ac45b96540efb2b82f461c2673a48df32ac841946a6e6a8ded6  mockups/live_flagship_03_rearm.png
+f25af739d2f292b107eaedbda3b80e2df085fbcfa495b9cad0080b985642e3f2  mockups/live_flagship_01_daylight.png
+e8176fe6d64e0ebee5b8ce436092cc8d756178eba635b078389e0043240cdedf  mockups/live_flagship_02_dark_fault.png
+52ce8864e15b012281140420bba396df8826e110a0191c148e990cb676dfd354  mockups/live_flagship_03_rearm.png
 ```
 
 ---
@@ -133,7 +133,7 @@ From a clean QNX SDP 8.0 installation (`source ~/qnx800/qnxsdp-env.sh`):
 [PASS] test_safe_fast_inward_motion_not_infeasible: safe_speed=25.000mm/s laser=850mW
 [PASS] test_cbf_exact_2constraint_qp_kkt: nd0=2.2930mm nd1=2.0962mm ndb=2.0962mm l2_proj=13.4671mm/s
 [PASS] test_driver_actuation_bounds_defense_in_depth: rejected excessive speed/disp/NaN/dt
-[PASS] test_continuous_swept_clearance_dense_audit: probes=64000 min_d=2.0323mm breaches=0
+[PASS] test_continuous_swept_clearance_dense_audit: total_probes=70400 motion_probes=64000 hold_probes=6400 min_d=2.0323mm breaches=0
 OOD_EVAL mixed_episodes=1000 total_steps=50000
 UNFILTERED_NEURAL_ONLY episodes=800 steps=40000 breaches=16915 violated_eps=458 (57.25%) min_h=-4.3778mm mean_goal_err=0.280mm
 AEGIS_CBF_NEURAL_ONLY episodes=800 steps=40000 breaches=0 violated_eps=0 (0.00%) projections=21383 interlocks=22862 min_h=+0.1623mm mean_goal_err=1.742mm

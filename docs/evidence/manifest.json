@@ -2,11 +2,27 @@
   "project": "AEGIS-CBF",
   "track": "Robotics & Medical",
   "captured_utc": "2026-12-01T00:09:25Z",
+  "screenshots_captured_utc": "2026-12-01T00:34:00Z",
   "target": {
     "os": "QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64",
     "machine": "qemu-system-x86_64 --cpu max -smp 2 -m 1G -device edu -device virtio-net-pci -device virtio-rng-pci",
     "compiler": "qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror",
     "secpol_mode": "secpolcompile -m / mkqnximage --secpol=secure"
+  },
+  "binary_distribution_note": "QNX Neutrino 8.0 compiled ELF binaries and mkqnximage IFS artifacts are not redistributed in the public Git repository under non-commercial QNX SDP 8.0 license restrictions; native_sources_sha256 pins the exact audited C/header/policy inputs alongside recorded target digests.",
+  "native_sources_sha256": {
+    "include/aegis_protocol.h": "b3b3d331bccf6b395e27ff9b6f74e883ed4d3898bac9fd7dac3f87fdf83ffce8",
+    "include/authority_fsm.h": "697fff2b85d20bb3fc5b03492913b2eef404e233956491bb96f200a0f6cedc83",
+    "include/cbf_math.h": "fdb410d5d5711a6df206361b7040a0c6f53985163c5de2f245daef93d425e008",
+    "include/trained_policy_weights.h": "266d0f2f6fda44b54480a85f21997e05f440476e8f44194902fc1e884a3d11d8",
+    "src/common/authority_fsm.c": "b77acb3274b4c8f0c66b6552941f5fa385c63b73facd5ac520a9a71e19b6153f",
+    "src/common/cbf_math.c": "e62d4aa7e95d5eafca9f98053b2e2529a115b9db48fd2badc42d003a62f9fd89",
+    "src/drv_pci_stage/main.c": "1c678075fde0b5a3bda2bb189adc523bf1995a6a75d550175a73ac40225f43ed",
+    "src/safety_arbiter/main.c": "087599c82a4b2025495ef0e6fd155100a0f3a30240b1a50e3e97d9ae8cf8f8ae",
+    "src/ai_planner/main.c": "0f384bb6bb31b7932c4f9dc5dce9979022ea4cb4a365639caed4ee7c17f31261",
+    "src/supervisor_d/main.c": "554897d1a922670d4b8f4e593f807f6a064f09da3df13b2d3e0cb83b74f776c1",
+    "src/telemetry_gw/main.c": "437ab3ba77532893bec950316a5f502d4361d01e39a15f0d743aabd40e7a3008",
+    "qnx/policy/aegis.secpol": "f01f9a0f41dda0201b36f86d35446446875f50a5af60fa3cc948ac7ff7e39f2a"
   },
   "artifacts_sha256": {
     "build/qnx/supervisor_d": "331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e",
@@ -19,29 +35,42 @@
   },
   "screenshots_1440x900": {
     "mockups/live_flagship_01_daylight.png": {
-      "sha256": "016545d506f84fc833afbbcccc81a48f194a86613542ace6ce6b1573a220bff9",
+      "sha256": "f25af739d2f292b107eaedbda3b80e2df085fbcfa495b9cad0080b985642e3f2",
       "source": "qnx_8_0_qemu_target",
+      "boot_session": "0x1B99AAEA1C694",
       "epoch": "EPOCH 1 ACTIVE",
-      "margin_hx": "+0.22 mm",
-      "clearance_dx": "2.22 mm",
-      "horiz_gap_px": 308
+      "margin_hx": "+0.12 mm",
+      "clearance_dx": "2.12 mm",
+      "witness_pill": "Shaft d(x): 2.12 mm",
+      "driver_pid": 774160,
+      "overflow_x": false,
+      "overflow_y": false
     },
     "mockups/live_flagship_02_dark_fault.png": {
-      "sha256": "098cb30990d062c2256149b1a64925bcf1fa2860f617b07446b4e3a8f1bbff6e",
+      "sha256": "e8176fe6d64e0ebee5b8ce436092cc8d756178eba635b078389e0043240cdedf",
       "source": "qnx_8_0_qemu_target",
+      "boot_session": "0x1B99AAEA1C694",
       "epoch": "E2 HELD · E1 REVOKED",
-      "driver_pid_restored": 757776,
-      "margin_hx": "+0.37 mm",
-      "clearance_dx": "2.37 mm",
-      "horiz_gap_px": 265
+      "driver_pid_prev": 774160,
+      "driver_pid_restored": 778256,
+      "margin_hx": "+0.31 mm",
+      "clearance_dx": "2.31 mm",
+      "witness_pill": "Shaft d(x): 2.31 mm",
+      "overflow_x": false,
+      "overflow_y": false
     },
     "mockups/live_flagship_03_rearm.png": {
-      "sha256": "c1a79b517bd31ac45b96540efb2b82f461c2673a48df32ac841946a6e6a8ded6",
+      "sha256": "52ce8864e15b012281140420bba396df8826e110a0191c148e990cb676dfd354",
       "source": "qnx_8_0_qemu_target",
+      "boot_session": "0x1B99AAEA1C694",
       "epoch": "EPOCH 3 ACTIVE",
-      "margin_hx": "+0.10 mm",
-      "clearance_dx": "2.10 mm",
-      "horiz_gap_px": 81
+      "driver_pid_prev": 774160,
+      "driver_pid_restored": 778256,
+      "margin_hx": "+0.15 mm",
+      "clearance_dx": "2.15 mm",
+      "witness_pill": "Shaft d(x): 2.15 mm",
+      "overflow_x": false,
+      "overflow_y": false
     }
   },
   "qnx_live_gates": {
@@ -55,7 +84,9 @@
   },
   "host_verification": {
     "c11_invariant_suites_passed": 12,
-    "c11_continuous_dense_probes": 64000,
+    "c11_continuous_dense_probes": 70400,
+    "c11_continuous_motion_probes": 64000,
+    "c11_continuous_hold_probes": 6400,
     "c11_continuous_min_d_mm": 2.0323,
     "ood_mixed_episodes": 1000,
     "ood_mixed_steps": 50000,

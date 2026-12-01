@@ -371,9 +371,9 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
           ctx.lineTo(xB, axisY - 0.5);
           ctx.stroke();
           ctx.setLineDash([]);
-          if (wU >= 40) {
-            const pillTxt = "UNCONF";
-            ctx.font = '700 9px "Geist Mono", ui-monospace, monospace';
+          if (wU >= 44) {
+            const pillTxt = wU >= 74 ? "Unconfirmed" : "Unconf.";
+            ctx.font = '700 9.5px "Geist Mono", ui-monospace, monospace';
             const pw = ctx.measureText(pillTxt).width + 8;
             const pxU = xA + (wU - pw) * 0.5;
             const pyU = l3Top + 11;
@@ -701,7 +701,7 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
           </span>
           <span className="hidden lg:inline-flex items-center gap-1 numeral-optical whitespace-nowrap">
             <span className="h-2.5 w-2.5 rounded-xs border border-[#7C3AED] dark:border-[#A78BFA] bg-[#7C3AED]/25 dark:bg-[#A78BFA]/30" />
-            <span>Unconf</span>
+            <span>Unconfirmed</span>
           </span>
         </div>
       </div>

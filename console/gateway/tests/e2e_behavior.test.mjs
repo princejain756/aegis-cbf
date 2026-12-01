@@ -103,6 +103,27 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     const armed2 = await waitForPacket(packets, (p) => p.authority_epoch >= 2 && p.motion_mode !== "MOTION_INHIBITED");
     assert.equal(armed2.boundary_breaches_count, 0);
 
+    // 3b. Injected scheduling overrun (>100 ms via SIGSTOP/SIGCONT) while armed revokes authority fail-closed with DEADLINE_MISS
+    targetProc.kill("SIGSTOP");
+    await sleep(160);
+    targetProc.kill("SIGCONT");
+    const deadlineMiss = await waitForPacket(
+      packets,
+      (p) =>
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0 &&
+        p.driver_actuated === false &&
+        Array.isArray(p.events) &&
+        p.events.some((e) => e.event === "DEADLINE_MISS")
+    );
+    assert.equal(deadlineMiss.boundary_breaches_count, 0);
+
+    ws.send(JSON.stringify({ cmd: "rearm_begin", request_id: "e2e-arm-3" }));
+    await sleep(900);
+    ws.send(JSON.stringify({ cmd: "rearm", request_id: "e2e-arm-3" }));
+    const armed3 = await waitForPacket(packets, (p) => p.authority_epoch >= 3 && p.motion_mode !== "MOTION_INHIBITED");
+    assert.equal(armed3.boundary_breaches_count, 0);
+
     ws.send(JSON.stringify({ cmd: "crash_driver" }));
     const unconfirmed = await waitForPacket(packets, (p) => p.driver_online === false && p.actuator_output_confirmed === false);
     assert.equal(unconfirmed.motion_mode, "MOTION_INHIBITED");

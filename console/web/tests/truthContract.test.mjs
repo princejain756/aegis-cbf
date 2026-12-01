@@ -12,6 +12,7 @@ import {
   formatHeaderEpoch,
   formatMarginMm,
   formatViewportStatus,
+  formatViewportWitnessLabel,
   isTelemetryGap,
   isValidEventRow,
   isValidTelemetryPacket,
@@ -248,6 +249,9 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.ok(minorBreach.rawHMm < 0);
   assert.equal(formatMarginMm(minorBreach.rawHMm), "-0.001 mm");
   assert.equal(formatClearanceMm(minorBreach.rawDMm), "1.999 mm");
+  assert.equal(formatViewportWitnessLabel(1.999, false), "Tip d(x): 1.999 mm");
+  assert.equal(formatViewportWitnessLabel(1.999, true), "Shaft d(x): 1.999 mm");
+  assert.equal(formatViewportWitnessLabel(2.15, false), "Tip d(x): 2.15 mm");
   assert.equal(formatMarginMm(0.004), "+0.004 mm");
   assert.equal(formatMarginMm(0.34), "+0.34 mm");
 
@@ -297,6 +301,9 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
   assert.equal(drawer.includes("0x0041"), false);
   assert.equal(app.includes("0x0041"), false);
   assert.equal(drawer.includes("BAR0 0x010000ED match · checkpoint delta 0 steps"), false);
+  assert.equal(viewport.includes("formatViewportWitnessLabel("), true);
+  assert.equal(viewport.includes("signedDist.toFixed(2)"), false);
+  assert.equal(chart.includes("<span>Unconfirmed</span>"), true);
   for (const text of [authority, drawer, chart, viewport, hook, app]) {
     assert.equal(/[—–]/.test(text), false, "No em or en dashes allowed in UI copy");
   }

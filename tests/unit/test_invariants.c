@@ -448,7 +448,7 @@ static void test_driver_actuation_bounds_defense_in_depth(void) {
     printf("[PASS] test_driver_actuation_bounds_defense_in_depth: rejected excessive speed/disp/NaN/dt\n");
 }
 
-/* Suite 12: Continuous 64-substep inter-sample audit along high-speed bifurcation grazing */
+/* Suite 12: Continuous 64-substep inter-sample audit along high-speed bifurcation grazing + hold */
 static void test_continuous_swept_clearance_dense_audit(void) {
     aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
     aegis_vec3_t tip = { 2.0, 6.2, 0.0 };
@@ -456,6 +456,10 @@ static void test_continuous_swept_clearance_dense_audit(void) {
     double dt = 0.033;
     double min_continuous_d = 99.0;
     int breaches = 0;
+    uint64_t motion_probes = 0u;
+    uint64_t hold_probes = 0u;
+    uint64_t motion_steps = 0u;
+    uint64_t hold_steps = 0u;
 
     for (int step = 0; step < 1000; step++) {
         double theta = 0.17 * (double)step;
@@ -464,6 +468,7 @@ static void test_continuous_swept_clearance_dense_audit(void) {
             &tip, raw_v, &bif, phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, dt, 850u
         );
         if (!r.infeasible_hold) {
+            motion_steps += 1u;
             for (int sub = 1; sub <= 64; sub++) {
                 double tau = (double)sub / 64.0;
                 double phi_s = fmod(phase + bif.cardiac_freq_hz * tau * dt, 1.0);
@@ -475,18 +480,47 @@ static void test_continuous_swept_clearance_dense_audit(void) {
                 double d_s = aegis_bifurcation_probe_sdf(&p_s, &bif, phi_s, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
                 if (d_s < min_continuous_d) min_continuous_d = d_s;
                 if (d_s < AEGIS_MIN_SAFETY_MARGIN_MM) breaches++;
+                motion_probes += 1u;
             }
             tip = aegis_clamp_workspace_pos((aegis_vec3_t){
                 tip.x + r.safe_vel_mm_s[0] * dt,
                 tip.y + r.safe_vel_mm_s[1] * dt,
                 tip.z + r.safe_vel_mm_s[2] * dt
             });
+        } else {
+            hold_steps += 1u;
+            for (int sub = 1; sub <= 64; sub++) {
+                double tau = (double)sub / 64.0;
+                double phi_s = fmod(phase + bif.cardiac_freq_hz * tau * dt, 1.0);
+                double d_s = aegis_bifurcation_probe_sdf(&tip, &bif, phi_s, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+                if (d_s < min_continuous_d) min_continuous_d = d_s;
+                if (d_s < AEGIS_MIN_SAFETY_MARGIN_MM) breaches++;
+                hold_probes += 1u;
+            }
         }
         phase = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
     }
+    for (int step = 0; step < 100; step++) {
+        hold_steps += 1u;
+        for (int sub = 1; sub <= 64; sub++) {
+            double tau = (double)sub / 64.0;
+            double phi_s = fmod(phase + bif.cardiac_freq_hz * tau * dt, 1.0);
+            double d_s = aegis_bifurcation_probe_sdf(&tip, &bif, phi_s, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            if (d_s < min_continuous_d) min_continuous_d = d_s;
+            if (d_s < AEGIS_MIN_SAFETY_MARGIN_MM) breaches++;
+            hold_probes += 1u;
+        }
+        phase = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
+    }
+    assert(motion_steps + hold_steps == 1100u);
+    assert(motion_probes + hold_probes == 70400u && hold_probes >= 6400u);
     assert(breaches == 0 && min_continuous_d >= AEGIS_MIN_SAFETY_MARGIN_MM);
-    printf("[PASS] test_continuous_swept_clearance_dense_audit: probes=64000 min_d=%.4fmm breaches=%d\n",
-           min_continuous_d, breaches);
+    printf("[PASS] test_continuous_swept_clearance_dense_audit: total_probes=%llu motion_probes=%llu hold_probes=%llu min_d=%.4fmm breaches=%d\n",
+           (unsigned long long)(motion_probes + hold_probes),
+           (unsigned long long)motion_probes,
+           (unsigned long long)hold_probes,
+           min_continuous_d,
+           breaches);
 }
 
 int main(void) {

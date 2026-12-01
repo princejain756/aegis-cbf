@@ -3,6 +3,7 @@ import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
 import { STAGE_CALIBRATION, sampleVesselBoundsAtXNorm } from "../lib/stageCalibration";
 import {
   formatViewportStatus,
+  formatViewportWitnessLabel,
   resolveCanonicalClearance,
 } from "../lib/truthContract";
 
@@ -467,8 +468,7 @@ export function SurgicalViewport({
       drawDiamond();
       ctx.fill();
 
-      const witnessPrefix = shaftCloser ? "Shaft d" : "Tip d";
-      const labelText = `${witnessPrefix}(x): ${signedDist.toFixed(2)} mm`;
+      const labelText = formatViewportWitnessLabel(signedDist, shaftCloser);
       ctx.font = `600 ${rect.vw < 820 ? 10 : 11}px "Geist Mono", ui-monospace, monospace`;
       const textW = ctx.measureText(labelText).width;
       pillW = textW + 14;
@@ -878,7 +878,7 @@ export function SurgicalViewport({
       {/* Bottom-right complete vector, target, contact & shell legend (desktop/tablet) */}
       <div
         data-testid="viewport-legend-card"
-        className={`pointer-events-none absolute bottom-3 hidden sm:flex ${isCompactHud ? "right-3 px-2 py-1 text-[10px] gap-x-2 gap-y-0.5 flex-wrap justify-end max-w-[340px]" : "right-4 px-2.5 py-1.5 text-[10.5px] gap-2"} items-center text-[var(--text-muted)] bg-[var(--bg-surface)]/92 border border-[var(--border-line)] rounded backdrop-blur-[2px]`}
+        className={`pointer-events-none absolute bottom-3 hidden sm:flex ${isCompactHud ? "right-3 px-2 py-1 text-[11px] gap-x-2 gap-y-0.5 flex-wrap justify-end max-w-[360px]" : "right-4 px-2.5 py-1.5 text-[11px] gap-2"} items-center text-[var(--text-muted)] bg-[var(--bg-surface)]/92 border border-[var(--border-line)] rounded backdrop-blur-[2px]`}
       >
         <span className="inline-flex items-center gap-1 whitespace-nowrap">
           <span className="w-3 h-1.5 border-t-2 border-[#0284C7] dark:border-[#38BDF8] bg-[#0284C7]/20 dark:bg-[#38BDF8]/20" />

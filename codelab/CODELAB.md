@@ -10,24 +10,37 @@ This standalone tutorial teaches you how to isolate an untrusted AI motion plann
 
 ## Module 0: Clean-Room Setup, Base QNX 8.0 QEMU Image & Policy Merge
 
-Starting from a clean QNX SDP 8.0 workstation without an existing `merged.secpol`, bootstrap the QEMU workspace and merge `qnx/policy/aegis.secpol` cleanly:
+Starting from a clean QNX SDP 8.0 workstation without an existing `merged.secpol`, bootstrap the QEMU workspace, export the generated base policy from the running guest once, transfer it back to your host, and merge `qnx/policy/aegis.secpol`:
 
 ```bash
+# 1. Source QNX SDP 8.0 and generate a base --secpol=generate QEMU image
 source ~/qnx800/qnxsdp-env.sh
 mkdir -p /tmp/aegis-qemu && cd /tmp/aegis-qemu
-# 1. Generate a base QEMU workspace & policy once via --secpol=generate
 mkqnximage --type=qemu --arch=x86_64 --secpol=generate --build
-#    Boot the generated VM once (or export existing base policy on target):
-#    secpolgenerate -u -S /tmp/secpol.bin -c /tmp/base.secpol
 
-# 2. Cross-compile AEGIS-CBF and merge base + aegis.secpol into merged.secpol
+# 2. Boot the generated guest once and export its full base security policy
+qemu-system-x86_64 -m 1G -smp 2 -nographic \
+  -kernel /tmp/aegis-qemu/output/ifs.bin \
+  -drive file=/tmp/aegis-qemu/output/disk-qemu.vmdk,if=ide,id=drv0 \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:22222-:22 \
+  -device virtio-net-pci,netdev=n0
+
+# Inside the booted QNX 8.0 guest shell:
+#   secpolgenerate -u -S /tmp/secpol.bin -c /tmp/base.secpol
+# From a second host terminal, copy the exported base policy back to host:
+scp -P 22222 root@127.0.0.1:/tmp/base.secpol /tmp/aegis-qemu/base.secpol
+# Stop the temporary generate guest before rebuilding in enforcing mode.
+
+# 3. Cross-compile AEGIS-CBF binaries and merge base.secpol + aegis.secpol
 cd /path/to/aegis-cbf
 ./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
-./scripts/merge-secpol.sh --base /tmp/base.secpol --out /tmp/aegis-qemu/merged.secpol
+./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
+
+# 4. Rebuild the QEMU image in strict enforcing (--secpol=secure) mode
 (cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
 ```
 
-**Verify & Expected Failure:** Running `secpolcompile -m` inside `scripts/merge-secpol.sh` prints `[merge-secpol] Verified binary policy compilation cleanly via secpolcompile -m.` Omitting `--base` on a fresh workspace fails immediately with `base QNX QEMU policy text file not found` instead of generating an unbootable partial policy.
+**Verify & Expected Failure:** Running `./scripts/merge-secpol.sh` invokes `secpolcompile -m` to compile-check the merged policy AST and prints `[merge-secpol] Verified binary policy compilation cleanly via secpolcompile -m.` Skipping step 2 (`./scripts/merge-secpol.sh --out /tmp/aegis-qemu/merged.secpol` without `--base`) exits immediately with `Error: base QNX QEMU policy text file not found.` so you never overwrite the VM with an unbootable policy missing base system types.
 
 ---
 
@@ -235,7 +248,7 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 - *Module 1*: Unlinking `/dev/urandom` or running without `random_t` connect rights causes `supervisor_d` to exit immediately (`FATAL`) rather than falling back to a constant session ID.
 - *Module 2*: Running `on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once --probe-operator --probe-priority` must fail every probe with `errno=1 (Operation not permitted)`.
 - *Module 3/4/5*: Executing `kill -11 <drv_pid>` revokes the active epoch, confirms `lost=0` across `/aegis_stage_shm`, and keeps motion `INHIBITED`; sending `{"cmd":"rearm"}` without a >= 750 ms `rearm_begin` hold increments `rearm_rejections_count`.
-- *Module 6/7*: `make host-test && make host-eval` must verify 12/12 C11 invariants (including 64,000 dense swept probes, driver bounds rejection, and 4-baseline 200-step comparative evaluation) with `breaches=0`.
+- *Module 6/7*: `make host-test && make host-eval` must verify 12/12 C11 invariants (including 70,400 dense continuous probes: 64,000 motion + 6,400 stationary hold, driver bounds rejection, and 4-baseline 200-step comparative evaluation) with `breaches=0`.
 
 ## Module 7: Reproducing All 5 Live QNX 8.0 Verification Gates
 
@@ -267,4 +280,4 @@ source ~/qnx800/qnxsdp-env.sh
 - [ ] All 5 `pidin` processes run under distinct confined `secpol` types with `drv_pci_stage` (`72f`) and `safety_arbiter` (`68f`) isolated above the `1..63` unprivileged band via `_NTO_CHF_FIXED_PRIORITY`.
 - [ ] `ai_planner` returns `EPERM` on all 4 negative probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`, and `SCHED_FIFO:68`).
 - [ ] `kill -11` revokes authority and recovers `/aegis_stage_shm` with `lost_encoder_steps == 0` while remaining `MOTION_INHIBITED`.
-- [ ] C11 invariant suite records `12/12` passes (`50,000` bifurcation steps + `64,000` continuous swept probes, `breaches = 0`) and `1,000`-episode OOD eval matches unfiltered accuracy on feasible targets (`0.154 mm` vs `0.152 mm`, `100.00% < 1.0 mm`) with `0.00%` violations.
+- [ ] C11 invariant suite records `12/12` passes (`50,000` bifurcation steps + `70,400` continuous dense probes [`64,000` motion + `6,400` stationary hold], `breaches = 0`) and `1,000`-episode OOD eval matches unfiltered accuracy on feasible targets (`0.154 mm` vs `0.152 mm`, `100.00% < 1.0 mm`) with `0.00%` violations.

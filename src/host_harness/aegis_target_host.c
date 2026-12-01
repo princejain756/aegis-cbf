@@ -61,6 +61,7 @@ typedef struct {
     bool cbf_active;
     bool laser_latched_off;
     bool actuator_output_confirmed;
+    bool driver_actuated_tick;
     bool infeasible_hold;
     uint32_t applied_laser_mw;
     aegis_planner_mode_t planner_mode;
@@ -317,6 +318,7 @@ static void handle_command(const char *line, int64_t now) {
 }
 
 static void sim_step(int64_t now, double dt) {
+    g_sim.driver_actuated_tick = false;
     g_sim.t_sec = (double)(now - g_sim.boot_ns) / 1e9;
     g_sim.cardiac_phase = fmod(g_sim.t_sec * g_sim.carotid_bif.cardiac_freq_hz, 1.0);
     if (g_sim.cardiac_phase < 0.0) g_sim.cardiac_phase += 1.0;
@@ -337,6 +339,7 @@ static void sim_step(int64_t now, double dt) {
         g_sim.raw_vel_mm_s[0] = g_sim.raw_vel_mm_s[1] = g_sim.raw_vel_mm_s[2] = 0.0;
         g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
         g_sim.laser_latched_off = true;
+        g_sim.applied_laser_mw = 0u;
         g_sim.actuator_output_confirmed = false;
         compute_wall_witness();
         return;
@@ -350,7 +353,7 @@ static void sim_step(int64_t now, double dt) {
         push_event(now, "drv_pci_stage", "LEASE_EXPIRED", "Inhibited", "250 ms lease expired; 0 mW hold");
     }
 
-    if (!g_sim.planner_frozen && g_sim.planner_online && g_sim.auth.state == AEGIS_AUTH_ARMED) {
+    if (dt > 0.0 && !g_sim.planner_frozen && g_sim.planner_online && g_sim.auth.state == AEGIS_AUTH_ARMED) {
         g_sim.planner_seq += 1u;
         double raw_v[3] = { 0.0, 0.0, 0.0 };
         uint32_t laser_req = 850u;
@@ -387,14 +390,15 @@ static void sim_step(int64_t now, double dt) {
             g_sim.raw_vel_mm_s[0] = cbf.raw_vel_mm_s[0];
             g_sim.raw_vel_mm_s[1] = cbf.raw_vel_mm_s[1];
             g_sim.raw_vel_mm_s[2] = cbf.raw_vel_mm_s[2];
-            g_sim.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
-            g_sim.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
-            g_sim.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
             g_sim.last_psi = cbf.cbf_psi;
             g_sim.infeasible_hold = cbf.infeasible_hold;
             g_sim.cbf_active = cbf.cbf_active;
             if (cbf.cbf_active) g_sim.cbf_projections_count += 1u;
-            if (!cbf.infeasible_hold) {
+            bool bounds_ok = !cbf.infeasible_hold && aegis_validate_actuation_bounds(cbf.safe_vel_mm_s, dt);
+            if (bounds_ok) {
+                g_sim.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
+                g_sim.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
+                g_sim.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
                 g_sim.tip_pos_mm = aegis_clamp_workspace_pos((aegis_vec3_t){
                     g_sim.tip_pos_mm.x + g_sim.safe_vel_mm_s[0] * dt,
                     g_sim.tip_pos_mm.y + g_sim.safe_vel_mm_s[1] * dt,
@@ -402,9 +406,14 @@ static void sim_step(int64_t now, double dt) {
                 });
                 g_sim.actuated_seq = frame.sequence;
                 g_sim.ckpt_gen += 1u;
+                g_sim.driver_actuated_tick = true;
+                g_sim.laser_latched_off = cbf.laser_latched_off;
+                g_sim.applied_laser_mw = cbf.applied_laser_mw;
+            } else {
+                g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
+                g_sim.laser_latched_off = true;
+                g_sim.applied_laser_mw = 0u;
             }
-            g_sim.laser_latched_off = cbf.laser_latched_off;
-            g_sim.applied_laser_mw = cbf.applied_laser_mw;
             g_sim.actuator_output_confirmed = true;
             compute_wall_witness();
             return;
@@ -459,7 +468,6 @@ static void send_snapshot(int client_fd, int64_t now) {
     snprintf(events_json + off, sizeof(events_json) - off, "]");
 
     const aegis_capsule_t *act_cap = (g_sim.active_branch == 1) ? &g_sim.carotid_bif.branch : &g_sim.carotid_bif.trunk;
-    bool driver_actuated = (g_sim.driver_online && g_sim.auth.state == AEGIS_AUTH_ARMED && !g_sim.planner_frozen && !g_sim.infeasible_hold);
     char buf[6144];
     int n = snprintf(
         buf, sizeof(buf),
@@ -528,7 +536,7 @@ static void send_snapshot(int client_fd, int64_t now) {
         g_sim.cbf_active ? "true" : "false",
         g_sim.laser_latched_off ? "true" : "false",
         g_sim.actuator_output_confirmed ? "true" : "false",
-        driver_actuated ? "true" : "false",
+        g_sim.driver_actuated_tick ? "true" : "false",
         g_sim.infeasible_hold ? "true" : "false",
         g_sim.applied_laser_mw,
         (unsigned long long)g_sim.cbf_projections_count,
@@ -613,7 +621,25 @@ int main(int argc, char **argv) {
 
         if (now - last_tick >= 33333333LL) {
             double dt = (double)(now - last_tick) / 1e9;
-            if (dt > 0.05) dt = 0.033;
+            if (dt > 0.1) {
+                if (g_sim.auth.state == AEGIS_AUTH_ARMED) {
+                    uint64_t prev = g_sim.auth.authority_epoch;
+                    aegis_authority_on_fault(&g_sim.auth, AEGIS_AUTH_HOLD_LEASE_EXPIRED);
+                    g_sim.revoked_epoch = prev;
+                    memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
+                    g_sim.pending_rearm_start_ns = 0;
+                    g_sim.laser_latched_off = true;
+                    g_sim.applied_laser_mw = 0u;
+                    char d[156];
+                    snprintf(d, sizeof(d),
+                             "Control tick overrun %.1f ms; epoch %llu revoked -> fail-closed hold",
+                             dt * 1000.0, (unsigned long long)prev);
+                    push_event(now, "safety_arbiter", "DEADLINE_MISS", "Inhibited", d);
+                }
+                dt = 0.0;
+            } else if (dt <= 0.0) {
+                dt = 0.0;
+            }
             last_tick = now;
             sim_step(now, dt);
             for (int i = 0; i < 8; i++) {

@@ -315,7 +315,7 @@
   <header class="topbar">
     <div class="brand">
       <span>AEGIS-CBF Codelab</span>
-      <span class="pill">QNX 8.0 x86_64 · 7 Modules</span>
+      <span class="pill">QNX 8.0 x86_64 · 8 Modules</span>
     </div>
     <div class="topbar-actions">
       <a href="https://youtu.be/2YUwGOpZJxM" target="_blank" rel="noreferrer">Demo Video</a>
@@ -343,7 +343,7 @@
         <li class="toc-item"><a href="#m7"><span>7. Verify Gates 1 to 5</span><span class="toc-check" data-toc="m7"></span></a></li>
       </ul>
       <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-line);font-size:11.5px;color:var(--text-meta);">
-        QNX Global Hackathon 2026 standalone Codelab. Non-clinical research reference only.
+        QNX Global Hackathon 2026 standalone Codelab. Checkboxes track local reading progress only; independent runtime verification runs via <code>./scripts/verify-gates.sh --mode qnx</code>. Non-clinical research reference only.
       </div>
     </aside>
 
@@ -368,20 +368,34 @@
           <h2>Module 0: Clean-Room Setup, Base QEMU Image &amp; Policy Merge</h2>
           <span class="module-time">~5 min · scripts/merge-secpol.sh</span>
         </div>
-        <p>Bootstrap a clean QEMU VM workspace, export its base QNX 8.0 security policy once, and merge <code>qnx/policy/aegis.secpol</code> deterministically before building <code>ifs.bin</code>:</p>
+        <p>Bootstrap a clean QEMU VM workspace, boot the generated guest once to export its base QNX 8.0 security policy, transfer it back to your host, and merge <code>qnx/policy/aegis.secpol</code> deterministically before building <code>ifs.bin</code>:</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
-<pre><code>source ~/qnx800/qnxsdp-env.sh
+<pre><code># 1. Source QNX SDP 8.0 &amp; build a base --secpol=generate QEMU workspace
+source ~/qnx800/qnxsdp-env.sh
 mkdir -p /tmp/aegis-qemu &amp;&amp; cd /tmp/aegis-qemu
 mkqnximage --type=qemu --arch=x86_64 --secpol=generate --build
 
+# 2. Boot the generated guest once to export base system policy
+qemu-system-x86_64 -m 1G -smp 2 -nographic \
+  -kernel /tmp/aegis-qemu/output/ifs.bin \
+  -drive file=/tmp/aegis-qemu/output/disk-qemu.vmdk,if=ide,id=drv0 \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:22222-:22 \
+  -device virtio-net-pci,netdev=n0
+
+# Inside booted QNX 8.0 guest:
+#   secpolgenerate -u -S /tmp/secpol.bin -c /tmp/base.secpol
+# From a second host shell, copy base.secpol to host &amp; stop generate VM:
+scp -P 22222 root@127.0.0.1:/tmp/base.secpol /tmp/aegis-qemu/base.secpol
+
+# 3. Cross-compile AEGIS-CBF, merge base + aegis.secpol &amp; rebuild secure IFS
 cd /path/to/aegis-cbf
 ./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
-./scripts/merge-secpol.sh --base /path/to/base.secpol --out /tmp/aegis-qemu/merged.secpol
+./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
 (cd /tmp/aegis-qemu &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)</code></pre>
         </div>
         <div class="callout-teal">
-          <strong>Verify &amp; Expected Failure:</strong> Running <code>merge-secpol.sh</code> invokes <code>secpolcompile -m</code> to validate the combined AST before building QEMU. Omitting <code>--base</code> on an uninitialized directory exits with <code>base QNX QEMU policy text file not found</code> rather than compiling a stripped policy lacking base system drivers.
+          <strong>Verify &amp; Expected Failure:</strong> Running <code>merge-secpol.sh</code> invokes <code>secpolcompile -m</code> and prints <code>[merge-secpol] Verified binary policy compilation cleanly via secpolcompile -m.</code> Omitting <code>--base</code> on an uninitialized directory exits with <code>Error: base QNX QEMU policy text file not found.</code> rather than compiling a stripped policy lacking base system drivers.
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m0" /> Completed Module 0 setup &amp; merge</label>
       </section>
@@ -565,7 +579,7 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
 }</code></pre>
         </div>
         <div class="callout-teal">
-          <strong>Verify &amp; Zero Hidden Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 12 strict C11 suites against <code>0.00 mm</code> (<code>h(x, t) &gt;= 0.0</code>), including <code>64,000</code> continuous 64-substep grazing probes (<code>min_d = 2.0323 mm</code>, <code>breaches = 0</code>) and driver speed/displacement rejection, while <code>1,000</code> OOD episodes match raw tracking accuracy on feasible goals (<code>0.154 mm</code> vs <code>0.152 mm</code>, <code>100.00% &lt; 1.0 mm</code>) with <code>0.00%</code> breaches.
+          <strong>Verify &amp; Zero Hidden Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 12 strict C11 suites against <code>0.00 mm</code> (<code>h(x, t) &gt;= 0.0</code>), including <code>70,400</code> continuous 64-substep probes (<code>64,000</code> motion + <code>6,400</code> stationary hold, <code>min_d = 2.0323 mm</code>, <code>breaches = 0</code>) and driver speed/displacement rejection, while <code>1,000</code> OOD episodes match raw tracking accuracy on feasible goals (<code>0.154 mm</code> vs <code>0.152 mm</code>, <code>100.00% &lt; 1.0 mm</code>) with <code>0.00%</code> breaches.
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m6" /> Completed Module 6 verification</label>
       </section>
@@ -583,9 +597,9 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
 
 # 2. Cross-compile QNX 8.0 ELF binaries, merge policy &amp; rebuild secure QEMU image
 source ~/qnx800/qnxsdp-env.sh
-./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
-./scripts/merge-secpol.sh --base /path/to/base.secpol --out /path/to/qemu-vm/merged.secpol
-(cd /path/to/qemu-vm &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/qemu-vm/merged.secpol --build)
+./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
+./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
+(cd /tmp/aegis-qemu &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
 
 # 3. Boot QEMU and run live QNX Gates 1 to 5b
 ./scripts/run-qemu.sh --background
