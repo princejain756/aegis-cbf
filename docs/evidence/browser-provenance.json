@@ -1,13 +1,13 @@
 {
   "schema": 1,
-  "capture_build_commit": "0514094bd31a98085e041cebc16a6a02c35098b7",
-  "boot_session": "0x1B64C602007B9",
+  "capture_build_commit": "79fa55e58b003a3b7dc2489a3a4426c59ff118ee",
+  "boot_session": "0x18F2A0993AE19",
   "console_files_sha256": {
     "console/gateway/package-lock.json": "7853bb41b86c422558c3f982caf1eb9a40f7593c788c05973fb9489541271c27",
     "console/gateway/package.json": "b9f21bcafe1d900de87500756f94762bca4918e30227df9f07c365801f54aa1e",
-    "console/gateway/server.mjs": "1057b06331b60f3167b81c06e0988303deb518d1e3d35cc3546807dc3756a734",
-    "console/gateway/tests/e2e_behavior.test.mjs": "4dac03cc1a20416545ebe8662ca927eaab8ed625c04aa62984b3c562b5806c40",
-    "console/gateway/tests/gateway.test.mjs": "4cb5f0951be67aab2034886acb364d948371c413b48057b73968d394bcd0ebaf",
+    "console/gateway/server.mjs": "1b1651cd8ecf2aeb03684395eb6ecfaae91e2e120a571a758f2ff21b33266fd5",
+    "console/gateway/tests/e2e_behavior.test.mjs": "685cadaf31fe0ac53775a579a87d9b7e4a1eab774f74cfcea7a3d8d2eb6f38ed",
+    "console/gateway/tests/gateway.test.mjs": "c28e8aa48ce2139638cb83efc84cbfec4646174cbb6e5e6ea985d871e0d22bd3",
     "console/web/index.html": "f579b8d49e6d6ccb8caacbedb42f8bb2e6c2e5069c47fa45863635d97c06b949",
     "console/web/package-lock.json": "2d24d817ef666d3320ae00d2b79457fa215a9447ac3ede3488016b180b359099",
     "console/web/package.json": "29b3d281a8bda3fb45be8ae8646411a3544bfec936a06c16ae45693598adea55",
