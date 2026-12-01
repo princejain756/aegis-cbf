@@ -1,7 +1,7 @@
 {
   "project": "AEGIS-CBF",
   "track": "Robotics & Medical",
-  "captured_utc": "2026-12-01T01:48:47Z",
+  "captured_utc": "2026-12-01T02:06:55Z",
   "screenshots_captured_utc": "2026-12-01T00:34:00Z",
   "target": {
     "os": "QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64",
@@ -29,11 +29,11 @@
     "scripts/build-qnx.sh": "ab82da4f47edc260f4347420c416737a2cc3a7f76e7c69fb381303a7ce2664d7",
     "scripts/merge-secpol.sh": "b7e93c97e9723ef52e1b4100f931ccc8e564524245d26051d6e3ea6e4b0d9100",
     "scripts/run-qemu.sh": "caa3ba272b3c9e0a1754dee1d9a30c39d29efe703c395fb8e198035b46fa2cdf",
-    "scripts/verify-gates.sh": "ed7996413542827bd8f06667243635dddd1f6c05f11f38ebd0a68c9d727b6efb"
+    "scripts/verify-gates.sh": "4451bbe5612599b8a073118ab5e3ddf1ea888455ac9fa19186e8fb48beb354d7"
   },
   "qnx_build_receipt": {
     "native_sources_commit": "61f7848a073d460fe8ce890800bd3ee1c0aa47d2",
-    "script_snapshot_note": "All 12 native_sources_sha256 C/header/secpol inputs and all 5 build_inputs_sha256 scripts match commit 61f7848a073d460fe8ce890800bd3ee1c0aa47d2 byte-for-byte.",
+    "script_snapshot_note": "All 12 native_sources_sha256 C/header/secpol inputs remain byte-identical to commit 61f7848a073d460fe8ce890800bd3ee1c0aa47d2; build_inputs_sha256 reflects updated scripts/verify-gates.sh (Gate 4b pre-freeze fresh nominal frame isolation).",
     "qcc_target": "12.2.0,gcc_ntox86_64",
     "qnx_compiler_version": "Toolchain: 12.2.0 Version: gcc_ntox86_64",
     "build_command": "./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu && ./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol && (cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)",
@@ -50,7 +50,7 @@
       "qemu-vm/local/options": "f7d8b233ba92d60dae7b4d4febc83f14479a1ca6e5326fb89a75498d914556e3",
       "qemu-vm/output/build/secpol.bin": "e7d3d6be74d28bde72617514f23e36c289eb0c1ae6f91655a500cf2e35544856"
     },
-    "target_host_verified_utc": "2026-12-01T01:48:47Z"
+    "target_host_verified_utc": "2026-12-01T02:06:55Z"
   },
   "artifacts_sha256": {
     "build/qnx/supervisor_d": "331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e",
@@ -59,11 +59,11 @@
     "build/qnx/ai_planner": "c9e24df8e539cb7238abe6284402555925ef3373584d09df4764edf1055dc811",
     "build/qnx/telemetry_gw": "c29413ed5db28666be63e6ea68982d47b13b56773f25f949ab77741c4b7e8f5c",
     "build/qnx/aegis.secpol.bin": "d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805",
-    "qemu-vm/output/ifs.bin": "c2c0c7326fea202150b11a09439cac53ee57a68d372282a53efff15912eb7dd4"
+    "qemu-vm/output/ifs.bin": "182330f902e8501c5f59ec740b96ea61bcf39369cf8f5019a0b8672c0c663030"
   },
   "pre_boot_disk_artifacts_sha256": {
     "qemu-vm/output/disk-qemu.vmdk": "7c64601b880ec45742be917ea32f77707ac3ddd59e3dab59909919e30fe81bbc",
-    "qemu-vm/output/disk-qemu": "5dd563db4aef91c4bdbe34ac40a289457594cdfb03a76e82f6ab4879eafe4523",
+    "qemu-vm/output/disk-qemu": "d407a5b5e4724fe463c1cd187342d8ba5ea3fae4183320f08607af1b5598c1d4",
     "note": "Captured immediately after mkqnximage --build and strictly prior to QEMU boot; runtime guest filesystem writes mutate disk state after boot."
   },
   "screenshots_1440x900": {
@@ -113,11 +113,14 @@
     "pci_edu_liveness": "0x5AA50FF0",
     "msi_irq_vector": 259,
     "gate4_mode1_frame_seq": 295,
-    "gate4_mode1_post_ack_projections": 2,
+    "gate4_mode1_post_ack_projections": 1,
     "gate4_mode3_rejected_seq": 299,
-    "gate4_mode3_post_ack_rejections": 2,
-    "gate4b_planner_sigstop_pid": 446483,
-    "sigsegv_respawn_pids": [442384, 819216],
+    "gate4_mode3_post_ack_rejections": 1,
+    "gate4b_pre_freeze_act_seq": 302,
+    "gate4b_pre_freeze_lease_ms": 197,
+    "gate4b_lease_expired_delta_ms": 216,
+    "gate4b_planner_sigstop_pid": 462870,
+    "sigsegv_respawn_pids": [446466, 819202],
     "lost_encoder_steps": 0
   },
   "host_verification": {

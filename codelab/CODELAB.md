@@ -248,14 +248,14 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 - *Module 3/4/5*: Executing `kill -11 <drv_pid>` revokes the active epoch, confirms `lost=0` across `/aegis_stage_shm`, and keeps motion `INHIBITED`; sending `{"cmd":"rearm"}` without a >= 750 ms `rearm_begin` hold increments `rearm_rejections_count`.
 - *Module 6/7*: `make host-test && make host-eval` must verify 12/12 C11 invariants (including 70,400 dense continuous probes: 64,000 motion + 6,400 stationary hold, driver bounds rejection, and 4-baseline 200-step comparative evaluation) with `breaches=0`.
 
-## Module 7: Reproducing All 5 Live QNX 8.0 Verification Gates
+## Module 7: Reproducing All 7 Live QNX 8.0 Verification Gates (Gates 1, 2, 3, 4, 4b, 5, and 5b)
 
 From the repository root, verify all host invariants (12/12 C11 suites + 4-baseline OOD eval + WebSocket E2E + truthContract tests):
 ```bash
 ./scripts/verify-gates.sh --mode host
 ```
 
-Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the `/tmp/aegis-qemu` image, boot QEMU against `/tmp/aegis-qemu/output`, and execute all live QNX gates (`scripts/verify-gates.sh --mode qnx` performs bounded serial readiness polling until `uname -a` confirms QNX 8.0):
+Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the `/tmp/aegis-qemu` image, boot QEMU against `/tmp/aegis-qemu/output`, and execute all 7 named live QNX gates (Gates 1, 2, 3, 4, 4b, 5, and 5b; `scripts/verify-gates.sh --mode qnx` performs bounded serial readiness polling until `uname -a` confirms QNX 8.0):
 ```bash
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
@@ -269,10 +269,10 @@ QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_POR
 ```text
 [PASS] Gate 1 & Gate 2: QNX 8.0 processes, SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=295 mode=1, +2 post-ack projections, breaches=0) + Mode-3 stale replay (rejected seq=299 mode=3 epoch=0 cur_epoch=1, last_actuated_seq=298 < 299, +2 post-ack rejections) verified
-[PASS] Gate 4b: Planner SIGSTOP (pid=446483) triggered native 250 ms LEASE_EXPIRED hold (epoch 1 revoked, 0 mW confirmed, held across SIGCONT)
-[PASS] Gate 5: SIGSEGV pid 442384 -> 819216, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=446466 was SIGSTOPped
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=295 mode=1, +1 post-ack projections, breaches=0) + Mode-3 stale replay (rejected seq=299 mode=3 epoch=0 cur_epoch=1, last_actuated_seq=298 < 299, +1 post-ack rejections) verified
+[PASS] Gate 4b: Fresh nominal frame (seq=302, lease=197ms) -> OS SIGSTOP (pid=462870, rc=0) -> LEASE_EXPIRED hold (+216ms, epoch 1 revoked, 0 mW confirmed, held across SIGCONT)
+[PASS] Gate 5: SIGSEGV pid 446466 -> 819202, 0 lost steps, CRC valid, held until rearm
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819202) inhibited 850 mW -> 0 mW while safety_arbiter pid=446485 was SIGSTOPped
 ```
 
 **Final Self-Check Rubric:**

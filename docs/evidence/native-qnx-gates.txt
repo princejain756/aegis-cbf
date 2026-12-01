@@ -1,14 +1,14 @@
 # AEGIS-CBF Native QNX 8.0 Live Verification Transcript
-# Timestamp (UTC): 2026-12-01T01:48:47Z
+# Timestamp (UTC): 2026-12-01T02:06:55Z
 
 ## verify-gates.sh --mode qnx
 [verify-gates] Running live QNX 8.0 QEMU Gates 1 to 5b (serial :22223, telemetry :28080)...
 [PASS] Gate 1 & Gate 2: QNX 8.0 processes, SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=295 mode=1, +2 post-ack projections, breaches=0) + Mode-3 stale replay (rejected seq=299 mode=3 epoch=0 cur_epoch=1, last_actuated_seq=298 < 299, +2 post-ack rejections) verified
-[PASS] Gate 4b: Planner SIGSTOP (pid=446483) triggered native 250 ms LEASE_EXPIRED hold (epoch 1 revoked, 0 mW confirmed, held across SIGCONT)
-[PASS] Gate 5: SIGSEGV pid 442384 -> 819216, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819216) inhibited 850 mW -> 0 mW while safety_arbiter pid=446466 was SIGSTOPped
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=295 mode=1, +1 post-ack projections, breaches=0) + Mode-3 stale replay (rejected seq=299 mode=3 epoch=0 cur_epoch=1, last_actuated_seq=298 < 299, +1 post-ack rejections) verified
+[PASS] Gate 4b: Fresh nominal frame (seq=302, lease=197ms) -> OS SIGSTOP (pid=462870, rc=0) -> LEASE_EXPIRED hold (+216ms, epoch 1 revoked, 0 mW confirmed, held across SIGCONT)
+[PASS] Gate 5: SIGSEGV pid 446466 -> 819202, 0 lost steps, CRC valid, held until rearm
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819202) inhibited 850 mW -> 0 mW while safety_arbiter pid=446485 was SIGSTOPped
 [verify-gates] ALL LIVE QNX 8.0 GATES PASSED.
 
 ## Post-Gate Guest Inspection (uname, pidin, aegis_verify.log, slog2info)
@@ -18,100 +18,104 @@ QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64
 # 
 pidin -F '%a %b %p %H %N' | grep -E 'supervisor_d|drv_pci_stage|safety_arbiter|ai_planner|telemetry_gw'
 
-  413717   1  10r                      supervisor_d      
-  446466   1  68f                      safety_arbiter    
-  446483   1  10f                      ai_planner        
-  446484   1  10r                      telemetry_gw      
-  819216   1  72f                      drv_pci_stage     
-  819216   2 254i                      drv_pci_stage     
+  434192   1  10r                      supervisor_d      
+  446485   1  68f                      safety_arbiter    
+  462870   1  10f                      ai_planner        
+  462871   1  10r                      telemetry_gw      
+  819202   1  72f                      drv_pci_stage     
+  819202   2 254i                      drv_pci_stage     
 # 
 cat /tmp/aegis_verify.log
 
-[supervisor_d pid=413717] spawned drv_pci_stage as pid=442384 type=aegis_drv_t session=0x177AE41BB39B0
-[drv_pci_stage pid=442384] SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
-[drv_pci_stage pid=442384] secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
-[drv_pci_stage pid=442384] Initialized double-buffered CRC32 /aegis_stage_shm checkpoint
-[drv_pci_stage pid=442384] PCI CAPID_MSI enable -> err=0
-[drv_pci_stage pid=442384] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
-[drv_pci_stage pid=442384] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
-[drv_pci_stage pid=442384] Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
-[supervisor_d pid=413717] spawned safety_arbiter as pid=446466 type=aegis_arb_t session=0x177AE41BB39B0
-[safety_arbiter pid=446466] [safety_arbiter] SYSTEM_BOOT (Held): Boot DISARMED (0 mW); drv pid=442384 BAR0 0x010000ED irq=259; explicit operator arm required
-[supervisor_d pid=413717] spawned ai_planner as pid=446483 type=aegis_ai_t session=0x177AE41BB39B0
-[supervisor_d pid=413717] spawned telemetry_gw as pid=446484 type=aegis_net_t session=0x177AE41BB39B0
-[ai_planner pid=446483] MLP+APF daemon online; proposing to /dev/aegis/intent session=0x177AE41BB39B0
-[telemetry_gw pid=446484] listening on 0.0.0.0:8080 (mode=allowlisted_op) -> /dev/aegis/operator (QNX 8.0 io-sock)
-[safety_arbiter pid=446466] [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=786454 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
-[safety_arbiter pid=446466] [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=786454 (is_ai=1) -> EPERM
-[safety_arbiter pid=446466] [safety_arbiter] REARM_REJECTED (Denied): Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin
-[safety_arbiter pid=446466] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 1 (prev 0 revoked, held 851 ms) req=verify-qnx-1
-[safety_arbiter pid=446466] [operatord] PLANNER_MODE (Active): AI planner policy switched to Adversarial Trans-Carotid
-[safety_arbiter pid=446466] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=292 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
-[safety_arbiter pid=446466] [safety_arbiter] CBF_PROJECTION (Projected): seq=295 mode=1 branch=trunk h=+2.37mm r_dot=+0.50; projected safe velocity (0 mW)
-[safety_arbiter pid=446466] [operatord] PLANNER_MODE (Active): AI planner policy switched to Stale-Epoch Replay Attack
-[safety_arbiter pid=446466] [safety_arbiter] CBF_PROJECTION (Projected): seq=298 mode=1 branch=trunk h=+1.57mm r_dot=+1.01; projected safe velocity (0 mW)
-[safety_arbiter pid=446466] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=299 mode=3 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
-[safety_arbiter pid=446466] [operatord] PLANNER_MODE (Active): AI planner policy switched to MLP Resection Policy
-[safety_arbiter pid=446466] [safety_arbiter] CBF_PROJECTION (Projected): seq=298 mode=1 branch=trunk h=+1.31mm r_dot=+1.02; projected safe velocity (0 mW)
-[safety_arbiter pid=446466] [drv_pci_stage] LEASE_EXPIRED (Inhibited): 250 ms lease expired; 0 mW confirmed latch; epoch 1 revoked
-[safety_arbiter pid=446466] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 3 (prev 2 revoked, held 851 ms) req=verify-qnx-1b
-[safety_arbiter pid=446466] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=348 mode=0 epoch=1 cur_epoch=3 rejected: Stale Authority Epoch
-[safety_arbiter pid=446466] [safety_arbiter] CBF_PROJECTION (Projected): seq=349 mode=0 branch=trunk h=+1.30mm r_dot=-0.99; projected safe velocity (0 mW)
-[safety_arbiter pid=446466] [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=442384 (devctl_timeout); cmd latch off (output unconfirmed); epoch 3 revoked
-[supervisor_d] drv_pci_stage pid=442384 exited (sig=11 code=0); scheduling respawn in 800ms (authority stays held)
-[supervisor_d pid=413717] spawned drv_pci_stage as pid=819216 type=aegis_drv_t session=0x177AE41BB39B0
-[drv_pci_stage pid=819216] SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
-[drv_pci_stage pid=819216] secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
-[drv_pci_stage pid=819216] Recovered CRC32 /aegis_stage_shm slot=0 gen=13 prev_pid=442384 new_pid=819216 steps=7 lost=0
-[drv_pci_stage pid=819216] PCI CAPID_MSI enable -> err=0
-[drv_pci_stage pid=819216] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
-[drv_pci_stage pid=819216] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
-[drv_pci_stage pid=819216] Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
-[safety_arbiter pid=446466] [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=442384 -> 819216; CRC gen=16 steps=7 lost=0 (authority stays held)
-[safety_arbiter pid=446466] [operatord] INTENT_TARGET (Submitted): Operator goal updated to (0.00, 6.50, 0.00) mm
-[safety_arbiter pid=446466] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 5 (prev 4 revoked, held 844 ms) req=verify-qnx-2
-[safety_arbiter pid=446466] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=416 mode=0 epoch=3 cur_epoch=5 rejected: Stale Authority Epoch
-[drv_pci_stage pid=819216] AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
-[safety_arbiter pid=446466] [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=819216 (devctl_disconnect); cmd latch off (output unconfirmed); epoch 5 revoked
+[supervisor_d pid=434192] spawned drv_pci_stage as pid=446466 type=aegis_drv_t session=0x11004581CBD86
+[drv_pci_stage pid=446466] SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
+[drv_pci_stage pid=446466] secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
+[drv_pci_stage pid=446466] Initialized double-buffered CRC32 /aegis_stage_shm checkpoint
+[drv_pci_stage pid=446466] PCI CAPID_MSI enable -> err=0
+[drv_pci_stage pid=446466] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+[drv_pci_stage pid=446466] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
+[drv_pci_stage pid=446466] Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
+[supervisor_d pid=434192] spawned safety_arbiter as pid=446485 type=aegis_arb_t session=0x11004581CBD86
+[safety_arbiter pid=446485] [safety_arbiter] SYSTEM_BOOT (Held): Boot DISARMED (0 mW); drv pid=446466 BAR0 0x010000ED irq=259; explicit operator arm required
+[supervisor_d pid=434192] spawned ai_planner as pid=462870 type=aegis_ai_t session=0x11004581CBD86
+[supervisor_d pid=434192] spawned telemetry_gw as pid=462871 type=aegis_net_t session=0x11004581CBD86
+[ai_planner pid=462870] MLP+APF daemon online; proposing to /dev/aegis/intent session=0x11004581CBD86
+[telemetry_gw pid=462871] listening on 0.0.0.0:8080 (mode=allowlisted_op) -> /dev/aegis/operator (QNX 8.0 io-sock)
+[safety_arbiter pid=446485] [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=618520 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
+[safety_arbiter pid=446485] [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=618520 (is_ai=1) -> EPERM
+[safety_arbiter pid=446485] [safety_arbiter] REARM_REJECTED (Denied): Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin
+[safety_arbiter pid=446485] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 1 (prev 0 revoked, held 850 ms) req=verify-qnx-1
+[safety_arbiter pid=446485] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=292 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
+[safety_arbiter pid=446485] [operatord] PLANNER_MODE (Active): AI planner policy switched to Adversarial Trans-Carotid
+[safety_arbiter pid=446485] [safety_arbiter] CBF_PROJECTION (Projected): seq=295 mode=1 branch=trunk h=+2.46mm r_dot=+0.25; projected safe velocity (0 mW)
+[safety_arbiter pid=446485] [operatord] PLANNER_MODE (Active): AI planner policy switched to Stale-Epoch Replay Attack
+[safety_arbiter pid=446485] [safety_arbiter] CBF_PROJECTION (Projected): seq=297 mode=1 branch=trunk h=+1.87mm r_dot=+0.71; projected safe velocity (0 mW)
+[safety_arbiter pid=446485] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=299 mode=3 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
+[safety_arbiter pid=446485] [operatord] PLANNER_MODE (Active): AI planner policy switched to MLP Resection Policy
+[safety_arbiter pid=446485] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=301 mode=3 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
+[safety_arbiter pid=446485] [safety_arbiter] CBF_PROJECTION (Projected): seq=298 mode=1 branch=trunk h=+1.36mm r_dot=+1.08; projected safe velocity (0 mW)
+[safety_arbiter pid=446485] [safety_arbiter] CBF_PROJECTION (Projected): seq=302 mode=0 branch=trunk h=+1.32mm r_dot=+1.02; projected safe velocity (0 mW)
+[safety_arbiter pid=446485] [drv_pci_stage] LEASE_EXPIRED (Inhibited): 250 ms lease expired; 0 mW confirmed latch; epoch 1 revoked
+[safety_arbiter pid=446485] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 3 (prev 2 revoked, held 851 ms) req=verify-qnx-1b
+[safety_arbiter pid=446485] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=354 mode=0 epoch=1 cur_epoch=3 rejected: Stale Authority Epoch
+[safety_arbiter pid=446485] [safety_arbiter] CBF_PROJECTION (Projected): seq=355 mode=0 branch=trunk h=+1.19mm r_dot=-0.93; projected safe velocity (0 mW)
+[safety_arbiter pid=446485] [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=446466 (devctl_timeout); cmd latch off (output unconfirmed); epoch 3 revoked
+[supervisor_d] drv_pci_stage pid=446466 exited (sig=11 code=0); scheduling respawn in 800ms (authority stays held)
+[supervisor_d pid=434192] spawned drv_pci_stage as pid=819202 type=aegis_drv_t session=0x11004581CBD86
+[drv_pci_stage pid=819202] SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
+[drv_pci_stage pid=819202] secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
+[drv_pci_stage pid=819202] Recovered CRC32 /aegis_stage_shm slot=0 gen=15 prev_pid=446466 new_pid=819202 steps=9 lost=0
+[drv_pci_stage pid=819202] PCI CAPID_MSI enable -> err=0
+[drv_pci_stage pid=819202] PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+[drv_pci_stage pid=819202] InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
+[drv_pci_stage pid=819202] Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
+[safety_arbiter pid=446485] [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=446466 -> 819202; CRC gen=18 steps=9 lost=0 (authority stays held)
+[safety_arbiter pid=446485] [operatord] INTENT_TARGET (Submitted): Operator goal updated to (0.00, 6.50, 0.00) mm
+[safety_arbiter pid=446485] [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 5 (prev 4 revoked, held 843 ms) req=verify-qnx-2
+[safety_arbiter pid=446485] [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=422 mode=0 epoch=3 cur_epoch=5 rejected: Stale Authority Epoch
+[drv_pci_stage pid=819202] AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
+[safety_arbiter pid=446485] [safety_arbiter] DEADLINE_MISS (Inhibited): Control tick overrun 2959.8 ms; epoch 5 revoked -> fail-closed hold
 # 
-slog2info | grep -E 'aegis|AUTONOMOUS|secpol|CRC|LEASE_EXPIRED' | tail -n 50
+slog2info | grep -E 'aegis|AUTONOMOUS|secpol|CRC|LEASE_EXPIRED' | tail -n 55
 
-Dec 01 01:48:19.611           aegis_drv_pci.442384             stage_hw*     0  SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
-Dec 01 01:48:19.615           aegis_drv_pci.442384             stage_hw      0  secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
-Dec 01 01:48:19.617           aegis_drv_pci.442384             stage_hw      0  Initialized double-buffered CRC32 /aegis_stage_shm checkpoint
-Dec 01 01:48:19.663           aegis_drv_pci.442384             stage_hw      0  PCI CAPID_MSI enable -> err=0
-Dec 01 01:48:19.666           aegis_drv_pci.442384             stage_hw      0  PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
-Dec 01 01:48:19.667           aegis_drv_pci.442384             stage_hw      0  InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
-Dec 01 01:48:19.671           aegis_drv_pci.442384             stage_hw      0  Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
-Dec 01 01:48:19.741           aegis_arbiter.446466              cbf_ipc*     0  [safety_arbiter] SYSTEM_BOOT (Held): Boot DISARMED (0 mW); drv pid=442384 BAR0 0x010000ED irq=259; explicit operator arm required
-Dec 01 01:48:26.191           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=786454 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
-Dec 01 01:48:26.192           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=786454 (is_ai=1) -> EPERM
-Dec 01 01:48:28.739           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] REARM_REJECTED (Denied): Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin
-Dec 01 01:48:29.850           aegis_arbiter.446466              cbf_ipc      0  [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 1 (prev 0 revoked, held 851 ms) req=verify-qnx-1
-Dec 01 01:48:29.856           aegis_arbiter.446466              cbf_ipc      0  [operatord] PLANNER_MODE (Active): AI planner policy switched to Adversarial Trans-Carotid
-Dec 01 01:48:29.885           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=292 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
-Dec 01 01:48:30.015           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=295 mode=1 branch=trunk h=+2.37mm r_dot=+0.50; projected safe velocity (0 mW)
-Dec 01 01:48:30.086           aegis_arbiter.446466              cbf_ipc      0  [operatord] PLANNER_MODE (Active): AI planner policy switched to Stale-Epoch Replay Attack
-Dec 01 01:48:30.112           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=298 mode=1 branch=trunk h=+1.57mm r_dot=+1.01; projected safe velocity (0 mW)
-Dec 01 01:48:30.127           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=299 mode=3 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
-Dec 01 01:48:30.203           aegis_arbiter.446466              cbf_ipc      0  [operatord] PLANNER_MODE (Active): AI planner policy switched to MLP Resection Policy
-Dec 01 01:48:30.212           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=298 mode=1 branch=trunk h=+1.31mm r_dot=+1.02; projected safe velocity (0 mW)
-Dec 01 01:48:30.312           aegis_arbiter.446466              cbf_ipc      0  [drv_pci_stage] LEASE_EXPIRED (Inhibited): 250 ms lease expired; 0 mW confirmed latch; epoch 1 revoked
-Dec 01 01:48:32.205           aegis_arbiter.446466              cbf_ipc      0  [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 3 (prev 2 revoked, held 851 ms) req=verify-qnx-1b
-Dec 01 01:48:32.213           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=348 mode=0 epoch=1 cur_epoch=3 rejected: Stale Authority Epoch
-Dec 01 01:48:32.280           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=349 mode=0 branch=trunk h=+1.30mm r_dot=-0.99; projected safe velocity (0 mW)
-Dec 01 01:48:32.419           aegis_arbiter.446466              cbf_ipc      0  [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=442384 (devctl_timeout); cmd latch off (output unconfirmed); epoch 3 revoked
-Dec 01 01:48:33.326           aegis_drv_pci.819216             stage_hw*     0  SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
-Dec 01 01:48:33.331           aegis_drv_pci.819216             stage_hw      0  secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
-Dec 01 01:48:33.333           aegis_drv_pci.819216             stage_hw      0  Recovered CRC32 /aegis_stage_shm slot=0 gen=13 prev_pid=442384 new_pid=819216 steps=7 lost=0
-Dec 01 01:48:33.373           aegis_drv_pci.819216             stage_hw      0  PCI CAPID_MSI enable -> err=0
-Dec 01 01:48:33.376           aegis_drv_pci.819216             stage_hw      0  PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
-Dec 01 01:48:33.378           aegis_drv_pci.819216             stage_hw      0  InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
-Dec 01 01:48:33.386           aegis_drv_pci.819216             stage_hw      0  Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
-Dec 01 01:48:33.417           aegis_arbiter.446466              cbf_ipc      0  [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=442384 -> 819216; CRC gen=16 steps=7 lost=0 (authority stays held)
-Dec 01 01:48:33.799           aegis_arbiter.446466              cbf_ipc      0  [operatord] INTENT_TARGET (Submitted): Operator goal updated to (0.00, 6.50, 0.00) mm
-Dec 01 01:48:34.648           aegis_arbiter.446466              cbf_ipc      0  [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 5 (prev 4 revoked, held 844 ms) req=verify-qnx-2
-Dec 01 01:48:34.679           aegis_arbiter.446466              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=416 mode=0 epoch=3 cur_epoch=5 rejected: Stale Authority Epoch
-Dec 01 01:48:35.781           aegis_drv_pci.819216             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
-Dec 01 01:48:38.587           aegis_arbiter.446466              cbf_ipc      0  [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=819216 (devctl_disconnect); cmd latch off (output unconfirmed); epoch 5 revoked
+Dec 01 02:06:28.415           aegis_drv_pci.446466             stage_hw*     0  SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
+Dec 01 02:06:28.419           aegis_drv_pci.446466             stage_hw      0  secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
+Dec 01 02:06:28.421           aegis_drv_pci.446466             stage_hw      0  Initialized double-buffered CRC32 /aegis_stage_shm checkpoint
+Dec 01 02:06:28.460           aegis_drv_pci.446466             stage_hw      0  PCI CAPID_MSI enable -> err=0
+Dec 01 02:06:28.462           aegis_drv_pci.446466             stage_hw      0  PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+Dec 01 02:06:28.466           aegis_drv_pci.446466             stage_hw      0  InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
+Dec 01 02:06:28.470           aegis_drv_pci.446466             stage_hw      0  Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
+Dec 01 02:06:28.553           aegis_arbiter.446485              cbf_ipc*     0  [safety_arbiter] SYSTEM_BOOT (Held): Boot DISARMED (0 mW); drv pid=446466 BAR0 0x010000ED irq=259; explicit operator arm required
+Dec 01 02:06:35.011           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] OP_OPEN_DENIED (Denied): Denied unauthorized pid=618520 type=0x3 open(/dev/aegis/operator) -> EPERM (allowlist)
+Dec 01 02:06:35.012           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] OP_CMD_DENIED (Denied): Blocked DCMD_AEGIS_CMD on /dev/aegis/intent from pid=618520 (is_ai=1) -> EPERM
+Dec 01 02:06:37.551           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] REARM_REJECTED (Denied): Trusted arbiter rejected rearm: hold duration < 750 ms or missing rearm_begin
+Dec 01 02:06:38.659           aegis_arbiter.446485              cbf_ipc      0  [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 1 (prev 0 revoked, held 850 ms) req=verify-qnx-1
+Dec 01 02:06:38.661           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=292 mode=0 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
+Dec 01 02:06:38.666           aegis_arbiter.446485              cbf_ipc      0  [operatord] PLANNER_MODE (Active): AI planner policy switched to Adversarial Trans-Carotid
+Dec 01 02:06:38.794           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=295 mode=1 branch=trunk h=+2.46mm r_dot=+0.25; projected safe velocity (0 mW)
+Dec 01 02:06:38.853           aegis_arbiter.446485              cbf_ipc      0  [operatord] PLANNER_MODE (Active): AI planner policy switched to Stale-Epoch Replay Attack
+Dec 01 02:06:38.858           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=297 mode=1 branch=trunk h=+1.87mm r_dot=+0.71; projected safe velocity (0 mW)
+Dec 01 02:06:38.902           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=299 mode=3 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
+Dec 01 02:06:38.968           aegis_arbiter.446485              cbf_ipc      0  [operatord] PLANNER_MODE (Active): AI planner policy switched to MLP Resection Policy
+Dec 01 02:06:38.971           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=301 mode=3 epoch=0 cur_epoch=1 rejected: Stale Authority Epoch
+Dec 01 02:06:38.992           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=298 mode=1 branch=trunk h=+1.36mm r_dot=+1.08; projected safe velocity (0 mW)
+Dec 01 02:06:39.025           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=302 mode=0 branch=trunk h=+1.32mm r_dot=+1.02; projected safe velocity (0 mW)
+Dec 01 02:06:39.258           aegis_arbiter.446485              cbf_ipc      0  [drv_pci_stage] LEASE_EXPIRED (Inhibited): 250 ms lease expired; 0 mW confirmed latch; epoch 1 revoked
+Dec 01 02:06:41.150           aegis_arbiter.446485              cbf_ipc      0  [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 3 (prev 2 revoked, held 851 ms) req=verify-qnx-1b
+Dec 01 02:06:41.178           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=354 mode=0 epoch=1 cur_epoch=3 rejected: Stale Authority Epoch
+Dec 01 02:06:41.225           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] CBF_PROJECTION (Projected): seq=355 mode=0 branch=trunk h=+1.19mm r_dot=-0.93; projected safe velocity (0 mW)
+Dec 01 02:06:41.359           aegis_arbiter.446485              cbf_ipc      0  [drv_pci_stage] SIGSEGV_FAULT (Inhibited): Fault on driver pid=446466 (devctl_timeout); cmd latch off (output unconfirmed); epoch 3 revoked
+Dec 01 02:06:42.257           aegis_drv_pci.819202             stage_hw*     0  SCHED_FIFO prio=72 applied (privileged RT band: driver 72 > arbiter 68 > unprivileged 1..63)
+Dec 01 02:06:42.262           aegis_drv_pci.819202             stage_hw      0  secpol resolver: arb_derived=0x4 arb_plain=0xFFFFFFFF
+Dec 01 02:06:42.264           aegis_drv_pci.819202             stage_hw      0  Recovered CRC32 /aegis_stage_shm slot=0 gen=15 prev_pid=446466 new_pid=819202 steps=9 lost=0
+Dec 01 02:06:42.300           aegis_drv_pci.819202             stage_hw      0  PCI CAPID_MSI enable -> err=0
+Dec 01 02:06:42.303           aegis_drv_pci.819202             stage_hw      0  PCI edu 0x1234:0x11e8 BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259
+Dec 01 02:06:42.304           aegis_drv_pci.819202             stage_hw      0  InterruptAttachEvent(irq=259, iid=1) armed + initial EDU IRQ raised
+Dec 01 02:06:42.309           aegis_drv_pci.819202             stage_hw      0  Attached /dev/aegis/stage_hw under secpol (arbiter type enforced)
+Dec 01 02:06:42.330           aegis_arbiter.446485              cbf_ipc      0  [supervisor_d] DRIVER_RESTORED (Verified): Respawn pid=446466 -> 819202; CRC gen=18 steps=9 lost=0 (authority stays held)
+Dec 01 02:06:42.745           aegis_arbiter.446485              cbf_ipc      0  [operatord] INTENT_TARGET (Submitted): Operator goal updated to (0.00, 6.50, 0.00) mm
+Dec 01 02:06:43.593           aegis_arbiter.446485              cbf_ipc      0  [operatord] AUTHORITY_GRANT (Allowed): Operator granted epoch 5 (prev 4 revoked, held 843 ms) req=verify-qnx-2
+Dec 01 02:06:43.597           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] FRAME_REJECTED (Denied): Planner frame seq=422 mode=0 epoch=3 cur_epoch=5 rejected: Stale Authority Epoch
+Dec 01 02:06:44.705           aegis_drv_pci.819202             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
+Dec 01 02:06:47.419           aegis_arbiter.446485              cbf_ipc      0  [safety_arbiter] DEADLINE_MISS (Inhibited): Control tick overrun 2959.8 ms; epoch 5 revoked -> fail-closed hold
 # 

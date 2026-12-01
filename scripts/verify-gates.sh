@@ -337,6 +337,9 @@ assert stale_snap is not None and rej_seq is not None, (
     f"(switch_ev={m3_switch_ev_seq}, rej_seq={rej_seq}, post_ack_stale={post_ack_stale})"
 )
 delta_m3_stale = stale_snap["stale_epochs_rejected"] - post_ack_stale
+post_g4_planner_seq = stale_snap["last_planner_seq"]
+post_g4_act_seq = stale_snap["last_actuated_seq"]
+post_g4_epoch = stale_snap["authority_epoch"]
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"mlp_resection"}\n')
 print(
     f"[PASS] Gate 4: Mode-1 CBF projection (frame seq={m1_ack_frame_seq} mode=1, +{delta_m1_proj} post-ack projections, breaches=0) "
@@ -344,36 +347,64 @@ print(
     f"last_actuated_seq={frozen_act_seq} < {rej_seq}, +{delta_m3_stale} post-ack rejections) verified"
 )
 
-# Gate 4b: Native OS-level ai_planner freeze (SIGSTOP) triggers 250 ms LEASE_EXPIRED hold and remains held across SIGCONT
+# Gate 4b: Native OS-level ai_planner freeze (SIGSTOP) from a fresh nominal frame triggers 250 ms LEASE_EXPIRED hold and remains held across SIGCONT
 pre_freeze_snap = None
-for _ in range(30):
+for _ in range(45):
     snap = json.loads(stream.readline())
-    if snap["planner_mode"] == 0 and snap["planner_pid"] > 0 and snap["motion_mode"] != "MOTION_INHIBITED":
+    if (
+        snap["planner_mode"] == 0
+        and snap["authority_epoch"] == post_g4_epoch
+        and snap["planner_pid"] > 0
+        and snap["motion_mode"] != "MOTION_INHIBITED"
+        and snap["last_planner_seq"] > post_g4_planner_seq
+        and snap["last_actuated_seq"] > post_g4_act_seq
+        and snap["lease_remaining_ms"] >= 140
+    ):
         pre_freeze_snap = snap
         break
 if pre_freeze_snap is None:
     sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-1a"}\n')
     time.sleep(0.85)
     sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-1a"}\n')
+    rearm_1a_snap = None
     for _ in range(60):
         snap = json.loads(stream.readline())
         if snap["receipt"].get("request_id") == "verify-qnx-1a" and snap["planner_pid"] > 0 and snap["motion_mode"] != "MOTION_INHIBITED":
+            rearm_1a_snap = snap
+            break
+    assert rearm_1a_snap is not None, "Gate 4b fallback rearm (verify-qnx-1a) did not restore active state"
+    for _ in range(45):
+        snap = json.loads(stream.readline())
+        if (
+            snap["planner_mode"] == 0
+            and snap["authority_epoch"] == rearm_1a_snap["authority_epoch"]
+            and snap["planner_pid"] > 0
+            and snap["motion_mode"] != "MOTION_INHIBITED"
+            and snap["last_planner_seq"] > 0
+            and snap["last_actuated_seq"] > 0
+            and snap["lease_remaining_ms"] >= 140
+        ):
             pre_freeze_snap = snap
             break
-assert pre_freeze_snap is not None, "Gate 4b could not establish armed pre-freeze planner state"
+assert pre_freeze_snap is not None, "Gate 4b could not establish fresh nominal-mode pre-freeze baseline (lease_remaining_ms >= 140)"
 planner_pid = pre_freeze_snap["planner_pid"]
 pre_exp = pre_freeze_snap["lease_expiries_count"]
 pre_freeze_ev_seq = pre_freeze_snap["event_seq"]
 pre_freeze_epoch = pre_freeze_snap["authority_epoch"]
+pre_freeze_act_seq = pre_freeze_snap["last_actuated_seq"]
+pre_freeze_lease_ms = pre_freeze_snap["lease_remaining_ms"]
+pre_freeze_elapsed_ms = pre_freeze_snap["elapsed_ms"]
 lease_snap = None
+lease_ev = None
 try:
-    run_cmd(f"kill -STOP {planner_pid}", 0.4)
+    stop_out = run_cmd(f"kill -STOP {planner_pid}; echo STOP_RC=$?", 0.4)
+    assert "STOP_RC=0" in stop_out, f"Gate 4b SIGSTOP failed on pid={planner_pid}:\n{stop_out}"
     for _ in range(90):
         snap = json.loads(stream.readline())
         assert snap["boundary_breaches_count"] == 0, f"Gate 4b breach={snap['boundary_breaches_count']}"
-        has_lease_ev = any(
-            ev["seq"] > pre_freeze_ev_seq and ev["event"] == "LEASE_EXPIRED" and "250 ms lease expired" in ev["detail"]
-            for ev in snap.get("events", [])
+        matched_ev = next(
+            (ev for ev in snap.get("events", []) if ev["seq"] > pre_freeze_ev_seq and ev["event"] == "LEASE_EXPIRED" and "250 ms lease expired" in ev["detail"]),
+            None,
         )
         if (
             snap["lease_expiries_count"] > pre_exp
@@ -381,28 +412,37 @@ try:
             and snap["motion_mode"] == "MOTION_INHIBITED"
             and snap["applied_laser_mw"] == 0
             and snap.get("actuator_output_confirmed") is True
-            and has_lease_ev
+            and matched_ev is not None
         ):
             lease_snap = snap
+            lease_ev = matched_ev
             break
-    assert lease_snap is not None, f"Gate 4b failed: SIGSTOP on ai_planner pid={planner_pid} did not trigger LEASE_EXPIRED"
+    assert lease_snap is not None and lease_ev is not None, f"Gate 4b failed: SIGSTOP on ai_planner pid={planner_pid} did not trigger LEASE_EXPIRED"
+    assert lease_ev["elapsed_ms"] >= pre_freeze_elapsed_ms + 140, (
+        f"Gate 4b LEASE_EXPIRED arrived too early ({lease_ev['elapsed_ms']} < {pre_freeze_elapsed_ms} + 140); lease was not isolated"
+    )
 finally:
     run_cmd(f"kill -CONT {planner_pid}", 0.5)
 
+lease_elapsed_delta_ms = lease_ev["elapsed_ms"] - pre_freeze_elapsed_ms
 post_cont_ticks = 0
 for _ in range(90):
     snap = json.loads(stream.readline())
     assert snap["motion_mode"] == "MOTION_INHIBITED", f"Gate 4b silent-resumed after SIGCONT: {snap.get('motion_mode')}"
     assert snap["applied_laser_mw"] == 0, f"Gate 4b laser active after SIGCONT: {snap.get('applied_laser_mw')}"
     assert snap["authority_label"] == "Hold: Lease Expired", f"Gate 4b unexpected authority_label={snap.get('authority_label')}"
+    assert snap["last_actuated_seq"] == lease_snap["last_actuated_seq"], (
+        f"Gate 4b actuated seq advanced while held after SIGCONT: {lease_snap['last_actuated_seq']} -> {snap['last_actuated_seq']}"
+    )
     if snap["elapsed_ms"] >= lease_snap["elapsed_ms"] + 600:
         post_cont_ticks += 1
         if post_cont_ticks >= 12:
             break
 assert post_cont_ticks >= 12, f"Gate 4b failed to observe 12 held ticks after SIGCONT (got {post_cont_ticks})"
 print(
-    f"[PASS] Gate 4b: Planner SIGSTOP (pid={planner_pid}) triggered native 250 ms LEASE_EXPIRED hold "
-    f"(epoch {pre_freeze_epoch} revoked, 0 mW confirmed, held across SIGCONT)"
+    f"[PASS] Gate 4b: Fresh nominal frame (seq={pre_freeze_act_seq}, lease={pre_freeze_lease_ms}ms) -> "
+    f"OS SIGSTOP (pid={planner_pid}, rc=0) -> LEASE_EXPIRED hold (+{lease_elapsed_delta_ms}ms, "
+    f"epoch {pre_freeze_epoch} revoked, 0 mW confirmed, held across SIGCONT)"
 )
 
 sock.sendall(b'{"cmd":"rearm_begin","request_id":"verify-qnx-1b"}\n')
@@ -413,6 +453,7 @@ for _ in range(60):
     snap = json.loads(stream.readline())
     if (
         snap["receipt"].get("request_id") == "verify-qnx-1b"
+        and snap["authority_epoch"] > lease_snap["authority_epoch"]
         and snap["motion_mode"] != "MOTION_INHIBITED"
         and snap.get("last_actuated_seq", 0) > 0
     ):
