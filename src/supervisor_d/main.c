@@ -14,8 +14,10 @@
 #include "aegis_protocol.h"
 
 #ifdef __QNX__
+#include <pthread.h>
 #include <secpol/secpol.h>
 #include <spawn.h>
+#include <sys/neutrino.h>
 #include <sys/slog2.h>
 
 typedef struct {
@@ -42,7 +44,7 @@ static int64_t monotonic_ns(void) {
 
 static uint64_t mint_boot_session(void) {
     uint64_t s = 0u;
-    int fd = open("/dev/urandom", O_RDONLY);
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         ssize_t n = read(fd, &s, sizeof(s));
         close(fd);
@@ -84,25 +86,142 @@ static int spawn_confined_argv(const char *path, char *const argv[], const char 
     return 0;
 }
 
-static int run_confined_ai_probe(const char *bin_dir, const char *session_arg, const char *flag, pid_t *out_pid) {
+typedef enum {
+    SUP_PROBE_IDLE = 0,
+    SUP_PROBE_HW_RUNNING = 1,
+    SUP_PROBE_OP_RUNNING = 2
+} sup_probe_stage_t;
+
+static int sup_open_operator_bounded(void) {
+    uint64_t tmo_ns = 15000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    int fd = open(AEGIS_DEV_OPERATOR, O_RDWR | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return fd;
+}
+
+static int sup_devctl_bounded(int fd, int dcmd, void *buf, size_t len) {
+    uint64_t tmo_ns = 50000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    return devctl(fd, dcmd, buf, len, NULL);
+}
+
+static void sup_close_bounded(int fd) {
+    if (fd < 0) return;
+    uint64_t tmo_ns = 50000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    if (close(fd) != 0) {
+        ConnectDetach(fd);
+    }
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    int             running;
+    uint32_t        arbiter_gen;
+    uint32_t        latest_probe_req_seq;
+    int             pending_report;
+    int32_t         report_pid;
+    int32_t         report_errno;
+} sup_ipc_shared_t;
+
+static void *op_monitor_thread(void *arg) {
+    sup_ipc_shared_t *sh = (sup_ipc_shared_t *)arg;
+    int op_fd = -1;
+    uint32_t seen_arb_gen = 0u;
+    int64_t next_retry_ns = 0;
+
+    while (1) {
+        pthread_mutex_lock(&sh->mu);
+        int running = sh->running;
+        uint32_t cur_arb_gen = sh->arbiter_gen;
+        int has_report = sh->pending_report;
+        int32_t rep_pid = sh->report_pid;
+        int32_t rep_errno = sh->report_errno;
+        pthread_mutex_unlock(&sh->mu);
+
+        if (!running) break;
+
+        if (cur_arb_gen != seen_arb_gen) {
+            seen_arb_gen = cur_arb_gen;
+            if (op_fd >= 0) {
+                sup_close_bounded(op_fd);
+                op_fd = -1;
+            }
+            next_retry_ns = 0;
+        }
+
+        int64_t now = monotonic_ns();
+        if (op_fd < 0 && now >= next_retry_ns) {
+            op_fd = sup_open_operator_bounded();
+            if (op_fd < 0) {
+                next_retry_ns = now + 200000000LL;
+            }
+        }
+
+        if (op_fd >= 0 && now >= next_retry_ns) {
+            if (has_report) {
+                aegis_sup_probe_report_t rep = { rep_pid, rep_errno };
+                int rc = sup_devctl_bounded(op_fd, DCMD_AEGIS_EXPLOIT_PROBE, &rep, sizeof(rep));
+                if (rc == EOK) {
+                    pthread_mutex_lock(&sh->mu);
+                    sh->pending_report = 0;
+                    pthread_mutex_unlock(&sh->mu);
+                } else if (rc == ETIMEDOUT) {
+                    next_retry_ns = now + 200000000LL;
+                } else {
+                    sup_close_bounded(op_fd);
+                    op_fd = -1;
+                    next_retry_ns = now + 200000000LL;
+                }
+            }
+
+            if (op_fd >= 0 && now >= next_retry_ns) {
+                aegis_full_snapshot_t snap;
+                memset(&snap, 0, sizeof(snap));
+                int rc = sup_devctl_bounded(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap));
+                if (rc == EOK) {
+                    pthread_mutex_lock(&sh->mu);
+                    sh->latest_probe_req_seq = snap.exploit_probe_req_seq;
+                    pthread_mutex_unlock(&sh->mu);
+                } else if (rc == ETIMEDOUT) {
+                    next_retry_ns = now + 200000000LL;
+                } else {
+                    sup_close_bounded(op_fd);
+                    op_fd = -1;
+                    next_retry_ns = now + 200000000LL;
+                }
+            }
+        }
+        usleep(50000);
+    }
+
+    if (op_fd >= 0) {
+        sup_close_bounded(op_fd);
+    }
+    return NULL;
+}
+
+static pid_t spawn_confined_ai_probe(const char *bin_dir, const char *session_arg, const char *flag, bool with_errno_exit) {
     char path[256];
     snprintf(path, sizeof(path), "%s/ai_planner", bin_dir);
-    char *argv[5];
-    argv[0] = path;
-    argv[1] = (char *)flag;
-    argv[2] = (char *)"--boot-session";
-    argv[3] = (char *)session_arg;
-    argv[4] = NULL;
+    char *argv[6];
+    int idx = 0;
+    argv[idx++] = path;
+    argv[idx++] = (char *)flag;
+    if (with_errno_exit) {
+        argv[idx++] = (char *)"--probe-errno-exit";
+    }
+    argv[idx++] = (char *)"--boot-session";
+    argv[idx++] = (char *)session_arg;
+    argv[idx] = NULL;
     pid_t child_pid = -1;
     if (spawn_confined_argv(path, argv, "aegis_ai_t", &child_pid) != 0) {
         return -1;
     }
-    if (out_pid) *out_pid = child_pid;
-    int wstatus = 0;
-    if (waitpid(child_pid, &wstatus, 0) != child_pid) {
-        return -1;
-    }
-    return WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+    return child_pid;
 }
 
 static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc_t *c) {
@@ -192,51 +311,96 @@ int main(int argc, char **argv) {
         }
     }
 
-    int op_fd = -1;
+    sup_ipc_shared_t shared;
+    memset(&shared, 0, sizeof(shared));
+    pthread_mutex_init(&shared.mu, NULL);
+    shared.running = 1;
+
+    pthread_t ipc_tid;
+    if (pthread_create(&ipc_tid, NULL, op_monitor_thread, &shared) == 0) {
+        pthread_detach(ipc_tid);
+    }
+
     uint32_t last_probe_seq = 0u;
+    sup_probe_stage_t probe_stage = SUP_PROBE_IDLE;
+    pid_t probe_pid = -1;
+    int64_t probe_deadline_ns = 0;
 
     while (g_running) {
         int status = 0;
-        pid_t dead = waitpid(-1, &status, WNOHANG);
-        if (dead > 0 && (WIFEXITED(status) || WIFSIGNALED(status))) {
-            int sig = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-            int code = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
-            for (int i = 0; i < 4; i++) {
-                if (procs[i].pid == dead) {
-                    procs[i].pid = -1;
-                    procs[i].respawn_at_ns = monotonic_ns() + 800000000LL;
-                    fprintf(stdout,
-                            "[supervisor_d] %s pid=%d exited (sig=%d code=%d); scheduling respawn in 800ms (authority stays held)\n",
-                            procs[i].name, (int)dead, sig, code);
-                    fflush(stdout);
-                    break;
-                }
-            }
-        }
-
-        if (op_fd < 0) {
-            op_fd = open(AEGIS_DEV_OPERATOR, O_RDWR);
-        }
-        if (op_fd >= 0) {
-            aegis_full_snapshot_t snap;
-            memset(&snap, 0, sizeof(snap));
-            if (devctl(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
-                if (snap.exploit_probe_req_seq > last_probe_seq) {
-                    last_probe_seq = snap.exploit_probe_req_seq;
-                    pid_t hw_probe_pid = -1;
-                    if (run_confined_ai_probe(bin_dir, session_arg, "--probe-once", &hw_probe_pid) == 0 && hw_probe_pid > 0) {
-                        aegis_sup_probe_report_t rep = { (int32_t)hw_probe_pid, EPERM };
-                        devctl(op_fd, DCMD_AEGIS_EXPLOIT_PROBE, &rep, sizeof(rep), NULL);
+        pid_t dead = -1;
+        while ((dead = waitpid(-1, &status, WNOHANG)) > 0) {
+            if (dead == probe_pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+                if (probe_stage == SUP_PROBE_HW_RUNNING) {
+                    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+                    int obs_errno = (exit_code > 100 && exit_code <= 225) ? (exit_code - 100) : 0;
+                    if (obs_errno == EPERM || obs_errno == EACCES) {
+                        pthread_mutex_lock(&shared.mu);
+                        shared.report_pid = (int32_t)dead;
+                        shared.report_errno = (int32_t)obs_errno;
+                        shared.pending_report = 1;
+                        pthread_mutex_unlock(&shared.mu);
                     }
-                    (void)run_confined_ai_probe(bin_dir, session_arg, "--probe-operator", NULL);
+                    probe_pid = spawn_confined_ai_probe(bin_dir, session_arg, "--probe-operator", false);
+                    if (probe_pid > 0) {
+                        probe_stage = SUP_PROBE_OP_RUNNING;
+                        probe_deadline_ns = monotonic_ns() + 2000000000LL;
+                    } else {
+                        probe_stage = SUP_PROBE_IDLE;
+                        probe_deadline_ns = 0;
+                    }
+                } else {
+                    probe_pid = -1;
+                    probe_stage = SUP_PROBE_IDLE;
+                    probe_deadline_ns = 0;
                 }
-            } else {
-                close(op_fd);
-                op_fd = -1;
+                continue;
+            }
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                int sig = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+                int code = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+                for (int i = 0; i < 4; i++) {
+                    if (procs[i].pid == dead) {
+                        procs[i].pid = -1;
+                        procs[i].respawn_at_ns = monotonic_ns() + 800000000LL;
+                        if (i == 1) {
+                            pthread_mutex_lock(&shared.mu);
+                            shared.arbiter_gen += 1u;
+                            pthread_mutex_unlock(&shared.mu);
+                        }
+                        fprintf(stdout,
+                                "[supervisor_d] %s pid=%d exited (sig=%d code=%d); scheduling respawn in 800ms (authority stays held)\n",
+                                procs[i].name, (int)dead, sig, code);
+                        fflush(stdout);
+                        break;
+                    }
+                }
             }
         }
 
         int64_t now = monotonic_ns();
+        if (probe_pid > 0 && probe_deadline_ns > 0 && now >= probe_deadline_ns) {
+            kill(probe_pid, SIGKILL);
+            probe_deadline_ns = now + 200000000LL;
+        }
+
+        pthread_mutex_lock(&shared.mu);
+        uint32_t req_seq = shared.latest_probe_req_seq;
+        pthread_mutex_unlock(&shared.mu);
+
+        if (req_seq < last_probe_seq) {
+            last_probe_seq = req_seq;
+        }
+        if (probe_stage == SUP_PROBE_IDLE && req_seq > last_probe_seq) {
+            last_probe_seq = req_seq;
+            probe_pid = spawn_confined_ai_probe(bin_dir, session_arg, "--probe-once", true);
+            if (probe_pid > 0) {
+                probe_stage = SUP_PROBE_HW_RUNNING;
+                probe_deadline_ns = now + 2000000000LL;
+            }
+        }
+
+        now = monotonic_ns();
         for (int i = 0; i < 4; i++) {
             if (procs[i].pid < 0 && procs[i].respawn_at_ns > 0 && now >= procs[i].respawn_at_ns) {
                 if (spawn_role(bin_dir, session_arg, &procs[i]) <= 0) {
@@ -250,7 +414,11 @@ int main(int argc, char **argv) {
         usleep(50000);
     }
 
-    if (op_fd >= 0) close(op_fd);
+    pthread_mutex_lock(&shared.mu);
+    shared.running = 0;
+    pthread_mutex_unlock(&shared.mu);
+
+    if (probe_pid > 0) kill(probe_pid, SIGTERM);
 
     for (int i = 3; i >= 0; i--) {
         if (procs[i].pid > 0) {

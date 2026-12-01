@@ -14,6 +14,7 @@ const OPERATOR_TOKEN = process.env.AEGIS_OPERATOR_TOKEN || "";
 
 const ALLOWED_SIMPLE_CMDS = new Set([
   "disarm",
+  "operator_heartbeat",
   "freeze_planner",
   "resume_planner",
   "crash_driver",
@@ -232,13 +233,36 @@ export function startGateway(opts = {}) {
   let reconnectTimer = null;
   let closed = false;
   const clientStates = new Map();
+  const operatorClients = new Set();
+  let lastTargetSnapshot = null;
   let upstreamPaused = false;
   let upstreamStallTimer = null;
   let pendingDisarm = null;
-  let mustDisarmOnReconnect = false;
+  let disarmRequired = false;
+  let disarmMinEpoch = 0;
+  let disarmTargetBoot = null;
+  let disarmWasArmed = false;
+  let lastDisarmResendMs = 0;
   const pendingControl = [];
   let pendingTarget = null;
   let pendingSync = null;
+
+  function markDisarmRequired() {
+    disarmRequired = true;
+    if (lastTargetSnapshot) {
+      const ep = Number.isInteger(lastTargetSnapshot.authority_epoch) ? lastTargetSnapshot.authority_epoch : 0;
+      const bs = typeof lastTargetSnapshot.boot_session === "string" ? lastTargetSnapshot.boot_session : null;
+      const armedNow = lastTargetSnapshot.motion_mode !== "MOTION_INHIBITED";
+      if (!disarmTargetBoot || (bs && disarmTargetBoot !== bs)) {
+        disarmTargetBoot = bs;
+        disarmMinEpoch = ep;
+        disarmWasArmed = armedNow;
+      } else {
+        disarmMinEpoch = Math.max(disarmMinEpoch, ep);
+        if (armedNow) disarmWasArmed = true;
+      }
+    }
+  }
 
   function clearUpstreamStallTimer() {
     if (upstreamStallTimer) {
@@ -257,7 +281,7 @@ export function startGateway(opts = {}) {
 
   function clearUpstreamQueues(reason) {
     if (pendingDisarm) {
-      mustDisarmOnReconnect = true;
+      markDisarmRequired();
       notifyUpstreamError(pendingDisarm, reason);
       pendingDisarm = null;
     }
@@ -295,18 +319,32 @@ export function startGateway(opts = {}) {
   }
 
   function writeUpstreamEntry(sock, entry) {
+    if (entry.cmd === "disarm") {
+      lastDisarmResendMs = nowMs();
+    }
     let ok = false;
     try {
       ok = sock.write(entry.line + "\n", (err) => {
-        if (err && entry.ws && entry.ws.readyState === 1) {
-          sendBounded(
-            entry.ws,
-            JSON.stringify({ gateway_error: "target_write_failed", cmd: entry.cmd }),
-            { kind: "control_error" }
-          );
+        if (err) {
+          if (entry.cmd === "disarm") {
+            markDisarmRequired();
+            if (tcpSock === sock && !sock.destroyed) {
+              sock.destroy();
+            }
+          }
+          if (entry.ws && entry.ws.readyState === 1) {
+            sendBounded(
+              entry.ws,
+              JSON.stringify({ gateway_error: "target_write_failed", cmd: entry.cmd }),
+              { kind: "control_error" }
+            );
+          }
         }
       });
     } catch {
+      if (entry.cmd === "disarm") {
+        markDisarmRequired();
+      }
       notifyUpstreamError(entry, "target_write_failed");
       return false;
     }
@@ -361,6 +399,7 @@ export function startGateway(opts = {}) {
   }
 
   function clearClientState(ws) {
+    operatorClients.delete(ws);
     const st = clientStates.get(ws);
     if (!st) return;
     if (st.drainTimer) {
@@ -369,6 +408,43 @@ export function startGateway(opts = {}) {
     }
     st.pendingLine = null;
     clientStates.delete(ws);
+  }
+
+  function dispatchSystemDisarm() {
+    markDisarmRequired();
+    pendingTarget = null;
+    for (let i = pendingControl.length - 1; i >= 0; i -= 1) {
+      const queued = pendingControl[i];
+      if (queued.cmd === "rearm_begin" || queued.cmd === "rearm") {
+        pendingControl.splice(i, 1);
+        notifyUpstreamError(queued, "disarm_preempted");
+      }
+    }
+    if (!tcpSock || tcpSock.destroyed || tcpSock.connecting || !tcpSock.writable) {
+      return;
+    }
+    const entry = {
+      ws: null,
+      line: '{"cmd":"disarm"}',
+      cmd: "disarm",
+      queuedAtMs: nowMs(),
+    };
+    if ((tcpSock.writableLength || 0) <= maxUpstreamHardBytes) {
+      writeUpstreamEntry(tcpSock, entry);
+    } else {
+      pendingSync = null;
+      pendingDisarm = entry;
+      upstreamPaused = true;
+      armUpstreamStallTimer(tcpSock);
+    }
+  }
+
+  function onWsRemoved(ws) {
+    const wasOperator = operatorClients.has(ws);
+    clearClientState(ws);
+    if (!closed && !readOnly && wasOperator && operatorClients.size === 0) {
+      dispatchSystemDisarm();
+    }
   }
 
   function getClientState(ws) {
@@ -386,7 +462,7 @@ export function startGateway(opts = {}) {
   }
 
   function terminateClient(ws) {
-    clearClientState(ws);
+    onWsRemoved(ws);
     try {
       ws.terminate();
     } catch {
@@ -470,11 +546,19 @@ export function startGateway(opts = {}) {
       if (typeof sock.setNoDelay === "function") {
         sock.setNoDelay(true);
       }
-      if (mustDisarmOnReconnect) {
-        mustDisarmOnReconnect = false;
+      if (disarmRequired) {
+        lastDisarmResendMs = nowMs();
         try {
-          sock.write('{"cmd":"disarm"}\n');
-        } catch {}
+          sock.write('{"cmd":"disarm"}\n', (err) => {
+            if (err && tcpSock === sock && !sock.destroyed) {
+              markDisarmRequired();
+              sock.destroy();
+            }
+          });
+        } catch {
+          markDisarmRequired();
+          if (!sock.destroyed) sock.destroy();
+        }
       }
       console.log(`[gateway] connected to target ${targetHost}:${targetPort}`);
     });
@@ -502,8 +586,46 @@ export function startGateway(opts = {}) {
         return;
       }
       if (completeLines.length > 0) {
+        const newestLine = completeLines[completeLines.length - 1];
+        try {
+          const parsedSnap = JSON.parse(newestLine);
+          if (parsedSnap && parsedSnap.schema === 2) {
+            lastTargetSnapshot = parsedSnap;
+            if (disarmRequired) {
+              const isInhibitedConfirmed =
+                parsedSnap.motion_mode === "MOTION_INHIBITED" &&
+                parsedSnap.applied_laser_mw === 0 &&
+                (parsedSnap.actuator_output_confirmed === true || parsedSnap.driver_online === false);
+              const epochAdvanced =
+                !disarmWasArmed ||
+                !disarmTargetBoot ||
+                parsedSnap.boot_session !== disarmTargetBoot ||
+                (Number.isInteger(parsedSnap.authority_epoch) && parsedSnap.authority_epoch > disarmMinEpoch);
+              if (isInhibitedConfirmed && epochAdvanced) {
+                disarmRequired = false;
+                disarmWasArmed = false;
+              } else if (
+                parsedSnap.motion_mode !== "MOTION_INHIBITED" &&
+                nowMs() - lastDisarmResendMs >= 400 &&
+                !sock.destroyed &&
+                sock.writable
+              ) {
+                lastDisarmResendMs = nowMs();
+                try {
+                  sock.write('{"cmd":"disarm"}\n', (err) => {
+                    if (err && tcpSock === sock && !sock.destroyed) sock.destroy();
+                  });
+                } catch {
+                  if (!sock.destroyed) sock.destroy();
+                }
+              }
+            }
+          }
+        } catch {
+          // Non-JSON line does not clear disarmRequired.
+        }
         // Coalesce burst arrivals to the newest snapshot so stalled frames never accumulate.
-        broadcast(completeLines[completeLines.length - 1]);
+        broadcast(newestLine);
       }
     });
 
@@ -534,8 +656,8 @@ export function startGateway(opts = {}) {
 
   wss.on("connection", (ws) => {
     getClientState(ws);
-    ws.on("close", () => clearClientState(ws));
-    ws.on("error", () => clearClientState(ws));
+    ws.on("close", () => onWsRemoved(ws));
+    ws.on("error", () => onWsRemoved(ws));
     ws.on("message", (raw) => {
       const res = validateCommandMessage(raw, { readOnly });
       if (!res.ok) {
@@ -550,6 +672,12 @@ export function startGateway(opts = {}) {
         }
       } catch {
         cmdName = null;
+      }
+      if (!readOnly && cmdName && cmdName !== "sync_clock" && cmdName !== "disarm") {
+        operatorClients.add(ws);
+      }
+      if (cmdName === "disarm") {
+        markDisarmRequired();
       }
       if (!tcpSock || tcpSock.destroyed || tcpSock.connecting || !tcpSock.writable) {
         sendBounded(ws, JSON.stringify({ gateway_error: "target_unavailable", cmd: cmdName }), {

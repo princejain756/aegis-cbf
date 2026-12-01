@@ -920,3 +920,114 @@ test("validateCommandMessage and startGateway enforce authority fence fields and
     await wss.shutdown();
   }
 });
+
+test("startGateway retains disarm across disconnected target, write error, and repeated reconnect failure until snapshot confirmation (P1-V30-02)", async () => {
+  const validHeartbeat = validateCommandMessage(JSON.stringify({ cmd: "operator_heartbeat" }));
+  assert.equal(validHeartbeat.ok, true);
+  const roHeartbeat = validateCommandMessage(JSON.stringify({ cmd: "operator_heartbeat" }), { readOnly: true });
+  assert.equal(roHeartbeat.ok, false);
+
+  let attempt = 0;
+  const sockWrites = [[], [], []];
+  const makeSock = (idx, { connectOpen = true, failWrite = false } = {}) => {
+    const s = new EventEmitter();
+    s.destroyed = false;
+    s.connecting = !connectOpen;
+    s.writable = connectOpen;
+    s.writableLength = 0;
+    s.destroy = () => {
+      s.destroyed = true;
+      s.writable = false;
+      queueMicrotask(() => s.emit("close"));
+    };
+    s.write = (data, cb) => {
+      sockWrites[idx].push(String(data).trim());
+      if (failWrite) {
+        if (cb) queueMicrotask(() => cb(new Error("EPIPE")));
+        return false;
+      }
+      if (cb) queueMicrotask(() => cb(null));
+      return true;
+    };
+    return s;
+  };
+
+  let curSock = null;
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    createConnection: () => {
+      attempt += 1;
+      if (attempt === 1) {
+        curSock = makeSock(0, { connectOpen: false, failWrite: false });
+        setTimeout(() => {
+          if (!curSock.destroyed) curSock.destroy();
+        }, 120);
+        return curSock;
+      }
+      if (attempt === 2) {
+        curSock = makeSock(1, { connectOpen: true, failWrite: true });
+        queueMicrotask(() => curSock.emit("connect"));
+        return curSock;
+      }
+      curSock = makeSock(2, { connectOpen: true, failWrite: false });
+      queueMicrotask(() => curSock.emit("connect"));
+      return curSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const client = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+    await new Promise((resolve, reject) => {
+      client.once("open", resolve);
+      client.once("error", reject);
+    });
+
+    const received = [];
+    client.on("message", (b) => received.push(JSON.parse(b.toString("utf8"))));
+
+    // 1) Disarm while target is unavailable -> gateway returns error AND arms disarmRequired
+    client.send(JSON.stringify({ cmd: "disarm" }));
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(received.some((m) => m.gateway_error === "target_unavailable" && m.cmd === "disarm"));
+
+    // 2) Wait through attempt 1 close + 600ms reconnect (attempt 2 EPIPE) + 600ms reconnect (attempt 3 success)
+    await new Promise((r) => setTimeout(r, 1550));
+    assert.ok(attempt >= 3, `Expected >= 3 TCP connection attempts, got ${attempt}`);
+    assert.ok(sockWrites[1].includes('{"cmd":"disarm"}'), "Attempt 2 must have attempted disarm on connect");
+    assert.ok(sockWrites[2].includes('{"cmd":"disarm"}'), "Attempt 3 must persist disarm after attempt 2 write error");
+
+    // 3) Feed inhibited + confirmed snapshot -> clears disarmRequired cleanly without flooding further disarms
+    curSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          authority_epoch: 2,
+          motion_mode: "MOTION_INHIBITED",
+          applied_laser_mw: 0,
+          actuator_output_confirmed: true,
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(received.some((m) => m.schema === 2 && m.motion_mode === "MOTION_INHIBITED"));
+
+    client.close();
+  } finally {
+    await wss.shutdown();
+  }
+});

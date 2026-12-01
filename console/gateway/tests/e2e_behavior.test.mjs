@@ -25,6 +25,54 @@ async function waitForPacket(queue, pred, timeoutMs = 4000) {
   throw new Error("Timed out waiting for matching telemetry packet");
 }
 
+async function waitForTcpReady(port, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await new Promise((resolve) => {
+      const probe = net.createConnection({ host: "127.0.0.1", port });
+      probe.once("connect", () => {
+        probe.destroy();
+        resolve(true);
+      });
+      probe.once("error", () => resolve(false));
+    });
+    if (ok) return;
+    await sleep(40);
+  }
+  throw new Error(`Timed out waiting for target TCP port ${port}`);
+}
+
+async function startGatewayProc(targetPort, wsPort) {
+  await waitForTcpReady(targetPort);
+  const proc = spawn("node", [path.join(ROOT, "console/gateway/server.mjs")], {
+    env: {
+      ...process.env,
+      AEGIS_TARGET_HOST: "127.0.0.1",
+      AEGIS_TARGET_PORT: String(targetPort),
+      AEGIS_WS_PORT: String(wsPort),
+    },
+    stdio: "ignore",
+  });
+  return { proc, wsUrl: `ws://127.0.0.1:${wsPort}` };
+}
+
+async function openWs(wsUrl) {
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      return await new Promise((resolve, reject) => {
+        const sock = new WebSocket(wsUrl, {
+          headers: { Origin: "http://127.0.0.1:4173" },
+        });
+        sock.once("open", () => resolve(sock));
+        sock.once("error", reject);
+      });
+    } catch {
+      await sleep(60);
+    }
+  }
+  throw new Error(`Failed to connect to gateway WebSocket ${wsUrl}`);
+}
+
 test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm denial, and crash recovery", async () => {
   const targetPort = 18980;
   const wsPort = 18981;
@@ -579,8 +627,10 @@ test("Operator transport loss revokes armed authority natively while planner rem
     throw new Error("Timed out connecting to aegis_target_host");
   };
 
+  let sock1 = null;
+  let sock2 = null;
   try {
-    const sock1 = await connectTarget();
+    sock1 = await connectTarget();
     let buf1 = "";
     const pkts1 = [];
     sock1.on("data", (chunk) => {
@@ -618,7 +668,7 @@ test("Operator transport loss revokes armed authority natively while planner rem
     sock1.destroy();
     await sleep(150);
 
-    const sock2 = await connectTarget();
+    sock2 = await connectTarget();
     let buf2 = "";
     const pkts2 = [];
     sock2.on("data", (chunk) => {
@@ -641,7 +691,249 @@ test("Operator transport loss revokes armed authority natively while planner rem
         p.events.some((e) => e.event === "OP_LINK_LOST")
     );
     assert.equal(postLoss.boundary_breaches_count, 0);
+  } finally {
+    if (sock2 && !sock2.destroyed) sock2.destroy();
+    if (sock1 && !sock1.destroyed) sock1.destroy();
+    targetProc.kill("SIGTERM");
+  }
+});
+
+test("Closing sole authenticated operator WebSocket revokes native authority while gateway and planner stay alive (P1-V30-02)", async () => {
+  const targetPort = 18993;
+  const targetProc = spawn(path.join(ROOT, "build/host/aegis_target_host"), [String(targetPort)], {
+    stdio: "ignore",
+  });
+  let gwProc = null;
+
+  try {
+    const gw = await startGatewayProc(targetPort, 18994);
+    gwProc = gw.proc;
+    const wsUrl = gw.wsUrl;
+    const observer = await openWs(wsUrl);
+    const obsPackets = [];
+    observer.on("message", (buf) => {
+      try {
+        const obj = JSON.parse(buf.toString("utf8"));
+        if (obj.schema === 2) obsPackets.push(obj);
+      } catch {}
+    });
+
+    const opWs = await openWs(wsUrl);
+    const opPackets = [];
+    opWs.on("message", (buf) => {
+      try {
+        const obj = JSON.parse(buf.toString("utf8"));
+        if (obj.schema === 2) opPackets.push(obj);
+      } catch {}
+    });
+
+    const boot = await waitForPacket(opPackets, (p) => p.schema === 2 && p.driver_online === true);
+    const bootSession = boot.boot_session;
+    opWs.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "ws-close-1",
+        expected_boot_session: bootSession,
+        expected_epoch: boot.authority_epoch,
+      })
+    );
+    await sleep(850);
+    opWs.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "ws-close-1",
+        expected_boot_session: bootSession,
+        expected_epoch: boot.authority_epoch,
+      })
+    );
+    const armed = await waitForPacket(opPackets, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
+
+    // Closing the ONLY authenticated operator WS (observer never sent writable cmds) must revoke authority!
+    const baselineEvSeq = armed.event_seq;
+    opWs.close();
+    const revoked = await waitForPacket(
+      obsPackets,
+      (p) =>
+        p.event_seq > baselineEvSeq &&
+        p.authority_epoch >= armed.authority_epoch + 1 &&
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0
+    );
+    assert.equal(revoked.revoked_epoch, armed.authority_epoch);
+    observer.close();
+  } finally {
+    if (gwProc) gwProc.kill("SIGTERM");
+    targetProc.kill("SIGTERM");
+  }
+});
+
+test("Passive 30 Hz snapshot polling without operator_heartbeat expires native operator lease (P1-V30-02)", async () => {
+  const targetPort = 18995;
+  const targetProc = spawn(path.join(ROOT, "build/host/aegis_target_host"), [String(targetPort)], {
+    stdio: "ignore",
+  });
+  let gwProc = null;
+
+  try {
+    const gw = await startGatewayProc(targetPort, 18996);
+    gwProc = gw.proc;
+    const ws = await openWs(gw.wsUrl);
+    const packets = [];
+    ws.on("message", (buf) => {
+      try {
+        const obj = JSON.parse(buf.toString("utf8"));
+        if (obj.schema === 2) packets.push(obj);
+      } catch {}
+    });
+
+    const boot = await waitForPacket(packets, (p) => p.schema === 2 && p.driver_online === true);
+    const bootSession = boot.boot_session;
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "idle-lease-1",
+        expected_boot_session: bootSession,
+        expected_epoch: boot.authority_epoch,
+      })
+    );
+    await sleep(850);
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "idle-lease-1",
+        expected_boot_session: bootSession,
+        expected_epoch: boot.authority_epoch,
+      })
+    );
+    const armed = await waitForPacket(packets, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
+
+    // Keep WS and TCP polling 30 Hz snapshots open, send ZERO operator_heartbeats for > 1500 ms -> OP_LINK_LOST!
+    const expired = await waitForPacket(
+      packets,
+      (p) =>
+        p.authority_epoch >= armed.authority_epoch + 1 &&
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0 &&
+        Array.isArray(p.events) &&
+        p.events.some((e) => e.event === "OP_LINK_LOST" && e.seq > armed.event_seq),
+      4000
+    );
+    assert.equal(expired.revoked_epoch, armed.authority_epoch);
+    ws.close();
+  } finally {
+    if (gwProc) gwProc.kill("SIGTERM");
+    targetProc.kill("SIGTERM");
+  }
+});
+
+test("Host transport parity: fragmented/coalesced TCP frames and connection replacement clear pending rearm (P1-V31-01, P2-V31-03)", async () => {
+  const targetPort = 18997;
+  const targetProc = spawn(path.join(ROOT, "build/host/aegis_target_host"), [String(targetPort)], {
+    stdio: "ignore",
+  });
+
+  const connectTarget = async () => {
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        return await new Promise((resolve, reject) => {
+          const s = net.createConnection({ host: "127.0.0.1", port: targetPort });
+          s.once("connect", () => resolve(s));
+          s.once("error", reject);
+        });
+      } catch {
+        await sleep(50);
+      }
+    }
+    throw new Error("Timed out connecting to aegis_target_host");
+  };
+
+  try {
+    const sock1 = await connectTarget();
+    const pkts1 = [];
+    let buf1 = "";
+    sock1.on("data", (chunk) => {
+      buf1 += chunk.toString("utf8");
+      const lines = buf1.split("\n");
+      buf1 = lines.pop() || "";
+      for (const ln of lines) {
+        if (ln.trim()) pkts1.push(JSON.parse(ln.trim()));
+      }
+    });
+
+    const boot = await waitForPacket(pkts1, (p) => p.driver_online === true);
+    const bootSession = boot.boot_session;
+
+    // 1) Fragmented JSON + coalesced 2-command TCP write across persistent newline framing
+    const fragCmd = JSON.stringify({
+      cmd: "set_target",
+      x: 3.25,
+      y: 4.5,
+      z: -1.25,
+      expected_boot_session: bootSession,
+      expected_epoch: boot.authority_epoch,
+    });
+    const half = Math.floor(fragCmd.length / 2);
+    sock1.write(fragCmd.slice(0, half));
+    await sleep(30);
+    sock1.write(
+      fragCmd.slice(half) +
+        "\n" +
+        JSON.stringify({
+          cmd: "set_planner_mode",
+          mode: "adversarial_shortcut",
+          expected_boot_session: bootSession,
+          expected_epoch: boot.authority_epoch,
+        }) +
+        "\n"
+    );
+    const updated = await waitForPacket(
+      pkts1,
+      (p) =>
+        Math.abs(p.intent_target_mm[0] - 3.25) < 1e-6 &&
+        Math.abs(p.intent_target_mm[1] - 4.5) < 1e-6 &&
+        p.planner_mode === 1
+    );
+
+    // 2) Start rearm_begin on sock1, replace with sock2 while held -> matching rearm on sock2 MUST fail!
+    sock1.write(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "conn-replace-1",
+        expected_boot_session: bootSession,
+        expected_epoch: updated.authority_epoch,
+      }) + "\n"
+    );
+    await sleep(100);
+
+    const sock2 = await connectTarget();
+    const pkts2 = [];
+    let buf2 = "";
+    sock2.on("data", (chunk) => {
+      buf2 += chunk.toString("utf8");
+      const lines = buf2.split("\n");
+      buf2 = lines.pop() || "";
+      for (const ln of lines) {
+        if (ln.trim()) pkts2.push(JSON.parse(ln.trim()));
+      }
+    });
+    await sleep(800);
+    const preRejSnap = await waitForPacket(pkts2, (p) => p.schema === 2);
+    sock2.write(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "conn-replace-1",
+        expected_boot_session: bootSession,
+        expected_epoch: preRejSnap.authority_epoch,
+      }) + "\n"
+    );
+    const rejected = await waitForPacket(
+      pkts2,
+      (p) => (p.rearm_rejections_count ?? 0) > (preRejSnap.rearm_rejections_count ?? 0)
+    );
+    assert.equal(rejected.motion_mode, "MOTION_INHIBITED");
+    assert.equal(rejected.applied_laser_mw, 0);
     sock2.destroy();
+    sock1.destroy();
   } finally {
     targetProc.kill("SIGTERM");
   }

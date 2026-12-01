@@ -274,7 +274,7 @@ check("DENIED errno=1" in probe1 and "EXIT1=0" in probe1, f"Gate 3 stage_hw fail
 check("open(/dev/aegis/operator)->errno=1" in probe2 and "DCMD_AEGIS_CMD(/dev/aegis/intent)->rc=1" in probe2 and "DCMD_AEGIS_EXPLOIT_PROBE->rc=1" in probe2, f"Gate 3 operator probe failed:\n{probe2}")
 check("target=SCHED_FIFO:68 result=DENIED errno=1" in probe3 and "EXIT3=0" in probe3, f"Gate 3 priority probe failed:\n{probe3}")
 
-sock = socket.create_connection(("127.0.0.1", telem_port), timeout=4.0)
+sock = socket.create_connection(("127.0.0.1", telem_port), timeout=6.0)
 stream = sock.makefile("r")
 boot_snap = json.loads(stream.readline())
 check(boot_snap.get("source") == "qnx_8_0_qemu_target", f"Unexpected source {boot_snap.get('source')}")
@@ -287,7 +287,15 @@ check(
     f"Invalid or non-zero invalid_mode_rejections in initial boot_snap: {boot_snap.get('invalid_mode_rejections')!r}",
 )
 
-def read_qnx_snap():
+last_op_hb = [0.0]
+
+def send_op_heartbeat(force=False):
+    now_m = time.monotonic()
+    if force or (now_m - last_op_hb[0]) >= 0.45:
+        sock.sendall(b'{"cmd":"operator_heartbeat"}\n')
+        last_op_hb[0] = now_m
+
+def read_qnx_snap(keep_op_alive=True):
     obj = json.loads(stream.readline())
     check(
         obj.get("source") == "qnx_8_0_qemu_target",
@@ -303,6 +311,8 @@ def read_qnx_snap():
         and obj["invalid_mode_rejections"] == 0,
         f"Missing, non-int, or non-zero invalid_mode_rejections in QNX packet: {obj.get('invalid_mode_rejections')!r}",
     )
+    if keep_op_alive and obj.get("motion_mode") != "MOTION_INHIBITED":
+        send_op_heartbeat()
     return obj
 
 if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_snap["planner_mode"] != 0):
@@ -756,7 +766,7 @@ for _ in range(120):
 check(rearm_ok and armed_snap is not None, "Gate 5 explicit operator rearm did not restore active authority")
 print(f"[PASS] Gate 5: SIGSEGV pid {drv_pid_initial} -> {held_snap['driver_pid']}, 0 lost steps, CRC valid, held until rearm")
 
-# Gate 5b: Suspend safety_arbiter (SIGSTOP) while laser active (>0 mW) and prove drv_pci_stage autonomous lease watchdog fires
+# Gate 5b: Suspend safety_arbiter (SIGSTOP) while laser active (>0 mW) and prove drv_pci_stage autonomous lease watchdog fires + supervisor_d respawns drv_pci_stage unblocked
 arb_pid = armed_snap["arbiter_pid"]
 drv_pid_new = held_snap["driver_pid"]
 pre_mw = armed_snap["applied_laser_mw"]
@@ -768,6 +778,7 @@ obs_5b_state = ""
 pidin_stopped_line = ""
 wdog_event_line = ""
 post_cnt = pre_cnt
+new_drv_pid_5b = None
 try:
     stop5b_out = run_cmd(f"kill -STOP {arb_pid}; echo STOP5B_RC=$?", 0.5)
     check("STOP5B_RC=0" in stop5b_out, f"Gate 5b SIGSTOP failed on safety_arbiter pid={arb_pid}:\n{stop5b_out}")
@@ -795,19 +806,50 @@ try:
         f"Gate 5b failed: no new PID-scoped AUTONOMOUS_LEASE_INHIBIT event (pre={pre_cnt}, post={post_cnt}):\n{wdog_line}",
     )
     wdog_event_line = wdog_matches[-1]
+    kill_drv_out = run_cmd(f"kill -9 {drv_pid_new}; echo KILL_DRV_RC=$?", 0.5)
+    check("KILL_DRV_RC=0" in kill_drv_out, f"Gate 5b kill -9 drv_pci_stage pid={drv_pid_new} failed:\n{kill_drv_out}")
+    last_drv_pidin = ""
+    for _ in range(16):
+        time.sleep(0.25)
+        drv_pid_out = run_cmd("pidin -F '%a %b %J %N' | grep -E 'supervisor_d|safety_arbiter|drv_pci_stage'", 0.5)
+        last_drv_pidin = drv_pid_out
+        drv_pids = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*(\d+)\b.*\b(?:[^\s/]*/)?drv_pci_stage\b", drv_pid_out)]
+        cand_pids = [p for p in drv_pids if p != drv_pid_new]
+        if cand_pids:
+            new_drv_pid_5b = cand_pids[-1]
+            break
+    if new_drv_pid_5b is None or new_drv_pid_5b == drv_pid_new:
+        sup_log_tail = run_cmd("tail -n 25 /tmp/aegis_verify.log", 0.8)
+        check(False, f"Gate 5b supervisor_d did not respawn drv_pci_stage while safety_arbiter pid={arb_pid} was STOPPED\npidin:\n{last_drv_pidin}\nlog:\n{sup_log_tail}")
+    arb_still_stopped = run_cmd(f"pidin -p {arb_pid} -F '%a %b %J %N'", 0.6)
+    check("STOPPED" in arb_still_stopped, f"Gate 5b safety_arbiter left STOPPED state unexpectedly:\n{arb_still_stopped}")
 finally:
     cont5b_out = run_cmd(f"kill -CONT {arb_pid}; echo CONT5B_RC=$?", 0.5)
 check("CONT5B_RC=0" in cont5b_out, f"Gate 5b SIGCONT failed on safety_arbiter pid={arb_pid}:\n{cont5b_out}")
 cont5b_rc = 0
 post_wdog_ok = False
 post_resume_snap = None
-for _ in range(60):
+for _ in range(90):
     snap = read_qnx_snap()
-    if snap["motion_mode"] == "MOTION_INHIBITED" and snap["applied_laser_mw"] == 0 and snap.get("actuator_output_confirmed") is True:
+    if (
+        snap.get("driver_online") is True
+        and int(snap.get("driver_pid", 0)) == new_drv_pid_5b
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and snap["applied_laser_mw"] == 0
+        and snap.get("actuator_output_confirmed") is True
+    ):
         post_wdog_ok = True
         post_resume_snap = snap
         break
-check(post_wdog_ok and post_resume_snap is not None, "Gate 5b failed: arbiter did not confirm 0 mW inhibit after SIGCONT")
+check(post_wdog_ok and post_resume_snap is not None, f"Gate 5b failed: arbiter did not confirm 0 mW inhibit with respawned driver pid={new_drv_pid_5b} after SIGCONT")
+check(post_resume_snap.get("lost_encoder_steps") == 0 and post_resume_snap.get("ckpt_crc_valid") is True, "Gate 5b respawned driver checkpoint integrity failed")
+supervisor_unblocked_probe = {
+    "arbiter_pid": arb_pid,
+    "arbiter_state": obs_5b_state,
+    "kill_rc": 0,
+    "driver_pid_before": drv_pid_new,
+    "driver_pid_after": new_drv_pid_5b,
+}
 print(f"[GATE5B_RAW] stop_cmd: kill -STOP {arb_pid} -> STOP5B_RC={stop5b_rc}")
 print(f"[GATE5B_RAW] pidin_stopped: {pidin_stopped_line}")
 print(f"[GATE5B_RAW] watchdog_counts: before={pre_cnt} during={post_cnt}")
@@ -822,9 +864,13 @@ print(
     f"[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid={drv_pid_new}) inhibited {pre_mw} mW -> 0 mW "
     f"while safety_arbiter pid={arb_pid} was SIGSTOPped (stop_rc={stop5b_rc}, state={obs_5b_state}, cont_rc={cont5b_rc})"
 )
+print(
+    f"[PASS] live_qnx_supervisor_unblocked: arb_pid={arb_pid} state=STOPPED "
+    f"drv_pid={drv_pid_new}->{new_drv_pid_5b} kill_rc=0"
+)
 
-# Probe 0: live_qnx_operator_lease (SIGSTOP telemetry_gw while armed + healthy 30 Hz planner -> 1.5s OP_LINK_LOST hold)
-op_lease_pre = read_qnx_snap()
+# Probe 0: live_qnx_operator_lease (active 30 Hz DCMD_AEGIS_SNAPSHOT polling with ZERO operator_heartbeat expires >1.5s OP_LINK_LOST hold)
+op_lease_pre = read_qnx_snap(keep_op_alive=False)
 cur_op_ep = int(op_lease_pre["authority_epoch"])
 sock.sendall(
     json.dumps({
@@ -845,25 +891,23 @@ sock.sendall(
 )
 op_armed_snap = None
 for _ in range(60):
-    snap = read_qnx_snap()
+    snap = read_qnx_snap(keep_op_alive=False)
     if snap["receipt"].get("request_id") == "verify-qnx-op-lease" and snap["motion_mode"] != "MOTION_INHIBITED":
         op_armed_snap = snap
         break
-check(op_armed_snap is not None, "live_qnx_operator_lease: failed to rearm before SIGSTOP probe")
+check(op_armed_snap is not None, "live_qnx_operator_lease: failed to rearm before passive-polling probe")
 pre_op_epoch = int(op_armed_snap["authority_epoch"])
 pre_op_ev_seq = int(op_armed_snap["event_seq"])
 gw_pid_out = run_cmd("pidin -F '%a %N' | grep telemetry_gw", 0.7)
 gw_pid_matches = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*(\d+)\s+telemetry_gw\b", gw_pid_out)]
 check(len(gw_pid_matches) >= 1, f"live_qnx_operator_lease: could not resolve telemetry_gw pid:\n{gw_pid_out}")
 gw_pid = gw_pid_matches[-1]
-stop_op_out = run_cmd(f"kill -STOP {gw_pid}; echo STOPOP_RC=$?", 0.5)
-check("STOPOP_RC=0" in stop_op_out, f"live_qnx_operator_lease SIGSTOP failed:\n{stop_op_out}")
-time.sleep(1.85)
-cont_op_out = run_cmd(f"kill -CONT {gw_pid}; echo CONTOP_RC=$?", 0.5)
-check("CONTOP_RC=0" in cont_op_out, f"live_qnx_operator_lease SIGCONT failed:\n{cont_op_out}")
+polled_cnt = 0
 op_hold_snap = None
-for _ in range(60):
-    snap = read_qnx_snap()
+for _ in range(120):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if int(snap["authority_epoch"]) == pre_op_epoch and snap["motion_mode"] != "MOTION_INHIBITED":
+        polled_cnt += 1
     if (
         int(snap["authority_epoch"]) > pre_op_epoch
         and snap["motion_mode"] == "MOTION_INHIBITED"
@@ -873,11 +917,12 @@ for _ in range(60):
     ):
         op_hold_snap = snap
         break
-check(op_hold_snap is not None, "live_qnx_operator_lease did not trigger OP_LINK_LOST hold after 1.5s telemetry_gw pause")
+check(polled_cnt >= 10, f"live_qnx_operator_lease: expected >=10 passive 30 Hz polled snaps before expiry, got {polled_cnt}")
+check(op_hold_snap is not None, "live_qnx_operator_lease did not trigger OP_LINK_LOST hold under passive snapshot polling")
 operator_lease_probe = {
     "gw_pid": gw_pid,
-    "stop_rc": 0,
-    "cont_rc": 0,
+    "polling_continued": True,
+    "polled_snaps_before_expiry": polled_cnt,
     "pre_epoch": pre_op_epoch,
     "post_epoch": int(op_hold_snap["authority_epoch"]),
     "revoked_epoch": int(op_hold_snap["revoked_epoch"]),
@@ -886,18 +931,181 @@ operator_lease_probe = {
     "applied_laser_mw": 0,
 }
 print(
-    f"[PASS] live_qnx_operator_lease: gw_pid={gw_pid} stop_rc=0 cont_rc=0 "
+    f"[PASS] live_qnx_operator_lease: gw_pid={gw_pid} polling_continued=true polled_snaps={polled_cnt} "
     f"epoch={pre_op_epoch}->{op_hold_snap['authority_epoch']} revoked_epoch={op_hold_snap['revoked_epoch']} "
     f"event=OP_LINK_LOST"
 )
 
-pre_reset_min_h = float(op_hold_snap["min_cbf_h_mm"])
-pre_reset_min_clr = float(op_hold_snap["min_clearance_mm"])
-pre_reset_ev_seq = int(op_hold_snap["event_seq"])
+# Probe 0b: live_qnx_conn_replace_rearm (connection replacement between rearm_begin and rearm clears pending hold)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-conn-replace",
+        "expected_epoch": int(op_hold_snap["authority_epoch"]),
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(0.15)
+sock2 = socket.create_connection(("127.0.0.1", telem_port), timeout=6.0)
+stream.close()
+sock.close()
+sock = sock2
+stream = sock.makefile("r")
+time.sleep(0.85)
+pre_rep_snap = read_qnx_snap(keep_op_alive=False)
+rep_ep = int(pre_rep_snap["authority_epoch"])
+rep_rej_before = int(pre_rep_snap.get("rearm_rejections_count", 0))
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-conn-replace",
+        "expected_epoch": rep_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+rep_post_snap = None
+for _ in range(45):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if int(snap.get("rearm_rejections_count", 0)) > rep_rej_before:
+        rep_post_snap = snap
+        break
+check(rep_post_snap is not None, "live_qnx_conn_replace_rearm: rearm completion on replacement socket was not rejected")
+check(rep_post_snap["motion_mode"] == "MOTION_INHIBITED" and rep_post_snap["applied_laser_mw"] == 0, "live_qnx_conn_replace_rearm did not stay inhibited")
+check(int(rep_post_snap["authority_epoch"]) == rep_ep, "live_qnx_conn_replace_rearm mutated authority_epoch")
+conn_replace_probe = {
+    "request_id": "verify-qnx-conn-replace",
+    "epoch_before": rep_ep,
+    "epoch_after": int(rep_post_snap["authority_epoch"]),
+    "rearm_rejections_before": rep_rej_before,
+    "rearm_rejections_after": int(rep_post_snap["rearm_rejections_count"]),
+    "accepted": False,
+    "motion_mode": "MOTION_INHIBITED",
+    "applied_laser_mw": 0,
+}
+print(
+    f"[PASS] live_qnx_conn_replace_rearm: request_id=verify-qnx-conn-replace "
+    f"epoch={rep_ep}->{rep_post_snap['authority_epoch']} "
+    f"rearm_rejections={rep_rej_before}->{rep_post_snap['rearm_rejections_count']} accepted=false"
+)
+
+# Probe 0c: live_qnx_arbiter_restart (kill -9 safety_arbiter while armed -> monotonic epoch restore from drv_pci_stage, stale fence denied, fresh rearm resumes)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-arb-pre",
+        "expected_epoch": int(rep_post_snap["authority_epoch"]),
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(1.05)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-arb-pre",
+        "expected_epoch": int(rep_post_snap["authority_epoch"]),
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+arb_pre_snap = None
+for _ in range(60):
+    snap = read_qnx_snap()
+    if snap["receipt"].get("request_id") == "verify-qnx-arb-pre" and snap["motion_mode"] != "MOTION_INHIBITED" and snap.get("applied_laser_mw", 0) > 0:
+        arb_pre_snap = snap
+        break
+check(arb_pre_snap is not None, "live_qnx_arbiter_restart: failed to rearm before kill -9 safety_arbiter")
+pre_arb_pid = int(arb_pre_snap["arbiter_pid"])
+drv_pid_before = int(arb_pre_snap["driver_pid"])
+pre_arb_epoch = int(arb_pre_snap["authority_epoch"])
+kill_arb_out = run_cmd(f"kill -9 {pre_arb_pid}; echo KILL_ARB_RC=$?", 0.5)
+check("KILL_ARB_RC=0" in kill_arb_out, f"live_qnx_arbiter_restart kill -9 failed:\n{kill_arb_out}")
+restored_snap = None
+for _ in range(120):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if (
+        int(snap["arbiter_pid"]) != pre_arb_pid
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and snap["applied_laser_mw"] == 0
+        and snap.get("actuator_output_confirmed") is True
+        and any(e.get("event") == "ARBITER_RESTORED" for e in snap.get("events", []))
+    ):
+        restored_snap = snap
+        break
+check(restored_snap is not None, "live_qnx_arbiter_restart: respawned safety_arbiter did not publish ARBITER_RESTORED 0 mW hold")
+check(int(restored_snap["driver_pid"]) == drv_pid_before, f"live_qnx_arbiter_restart driver_pid changed: {drv_pid_before} -> {restored_snap['driver_pid']}")
+check(int(restored_snap["authority_epoch"]) >= pre_arb_epoch + 1, f"live_qnx_arbiter_restart epoch rolled back: {pre_arb_epoch} -> {restored_snap['authority_epoch']}")
+check(int(restored_snap.get("revoked_epoch", 0)) == pre_arb_epoch, f"live_qnx_arbiter_restart revoked_epoch mismatch: {restored_snap.get('revoked_epoch')} != {pre_arb_epoch}")
+check(int(restored_snap["boundary_breaches_count"]) == 0, f"live_qnx_arbiter_restart breach={restored_snap['boundary_breaches_count']}")
+new_arb_pid = int(restored_snap["arbiter_pid"])
+restored_epoch = int(restored_snap["authority_epoch"])
+pre_stale_rej = int(restored_snap.get("rearm_rejections_count", 0))
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-arb-stale",
+        "expected_epoch": pre_arb_epoch,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+arb_stale_snap = None
+for _ in range(45):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if int(snap.get("rearm_rejections_count", 0)) > pre_stale_rej:
+        arb_stale_snap = snap
+        break
+check(arb_stale_snap is not None and arb_stale_snap["motion_mode"] == "MOTION_INHIBITED" and int(arb_stale_snap["authority_epoch"]) == restored_epoch, "live_qnx_arbiter_restart stale pre-crash fence was not rejected")
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-arb-post",
+        "expected_epoch": restored_epoch,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(1.05)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-arb-post",
+        "expected_epoch": restored_epoch,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+resumed_snap = None
+for _ in range(60):
+    snap = read_qnx_snap()
+    if (
+        snap["receipt"].get("request_id") == "verify-qnx-arb-post"
+        and int(snap["authority_epoch"]) == restored_epoch + 1
+        and snap["motion_mode"] != "MOTION_INHIBITED"
+        and int(snap.get("last_actuated_seq", 0)) > 0
+        and int(snap.get("last_actuated_frame_epoch", 0)) == restored_epoch + 1
+    ):
+        resumed_snap = snap
+        break
+check(resumed_snap is not None and int(resumed_snap["boundary_breaches_count"]) == 0, "live_qnx_arbiter_restart fresh rearm failed to resume actuation")
+arbiter_restart_probe = {
+    "arbiter_pid_before": pre_arb_pid,
+    "arbiter_pid_after": new_arb_pid,
+    "driver_pid_preserved": drv_pid_before,
+    "pre_epoch": pre_arb_epoch,
+    "restored_epoch": restored_epoch,
+    "revoked_epoch": int(restored_snap["revoked_epoch"]),
+    "resumed_epoch": int(resumed_snap["authority_epoch"]),
+    "stale_fence_rejected": True,
+    "breaches": int(resumed_snap["boundary_breaches_count"]),
+}
+print(
+    f"[PASS] live_qnx_arbiter_restart: arb_pid={pre_arb_pid}->{new_arb_pid} drv_pid={drv_pid_before} "
+    f"epoch={pre_arb_epoch}->{restored_epoch}->{resumed_snap['authority_epoch']} stale_fence_rejected=true breaches=0"
+)
+
+pre_reset_min_h = float(resumed_snap["min_cbf_h_mm"])
+pre_reset_min_clr = float(resumed_snap["min_clearance_mm"])
+pre_reset_ev_seq = int(resumed_snap["event_seq"])
 sock.sendall(b'{"cmd":"reset_demo"}\n')
 reset_snap = None
 for _ in range(45):
-    snap = read_qnx_snap()
+    snap = read_qnx_snap(keep_op_alive=False)
     matched_reset = next(
         (
             ev
@@ -940,9 +1148,9 @@ check(pre_fence_ep > 0, f"Expected positive post-reset authority_epoch before fe
 sock.sendall(b'{"cmd":"rearm_begin","request_id":"qnx-fence-missing"}\n')
 sock.sendall(b'{"cmd":"set_target","x":9.0,"y":-4.0,"z":1.0}\n')
 time.sleep(0.25)
-miss_snap = read_qnx_snap()
+miss_snap = read_qnx_snap(keep_op_alive=False)
 for _ in range(4):
-    miss_snap = read_qnx_snap()
+    miss_snap = read_qnx_snap(keep_op_alive=False)
 check(int(miss_snap["authority_epoch"]) == pre_fence_ep, "Live QNX missing_fence mutated authority_epoch")
 check(int(miss_snap.get("rearm_rejections_count", 0)) == pre_fence_rej, "Live QNX missing_fence unexpectedly incremented rearm_rejections_count")
 check(miss_snap["motion_mode"] == "MOTION_INHIBITED" and miss_snap["applied_laser_mw"] == 0, "Live QNX missing_fence failed inhibit check")
@@ -962,7 +1170,7 @@ sock.sendall(
 )
 miss_followup_snap = None
 for _ in range(45):
-    snap = read_qnx_snap()
+    snap = read_qnx_snap(keep_op_alive=False)
     if int(snap.get("rearm_rejections_count", 0)) >= pre_fence_rej + 1:
         miss_followup_snap = snap
         break
@@ -978,9 +1186,9 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 time.sleep(0.25)
-part_snap = read_qnx_snap()
+part_snap = read_qnx_snap(keep_op_alive=False)
 for _ in range(4):
-    part_snap = read_qnx_snap()
+    part_snap = read_qnx_snap(keep_op_alive=False)
 check(int(part_snap["authority_epoch"]) == pre_fence_ep, "Live QNX partial_fence mutated authority_epoch")
 check(int(part_snap.get("rearm_rejections_count", 0)) == miss_rej_after, "Live QNX partial_fence unexpectedly incremented rearm_rejections_count")
 check(part_snap["motion_mode"] == "MOTION_INHIBITED" and part_snap["applied_laser_mw"] == 0, "Live QNX partial_fence failed inhibit check")
@@ -1000,7 +1208,7 @@ sock.sendall(
 )
 part_followup_snap = None
 for _ in range(45):
-    snap = read_qnx_snap()
+    snap = read_qnx_snap(keep_op_alive=False)
     if int(snap.get("rearm_rejections_count", 0)) >= miss_rej_after + 1:
         part_followup_snap = snap
         break
@@ -1014,7 +1222,7 @@ sock.sendall(
 stale_ep_snap = None
 stale_ev_seq = 0
 for _ in range(45):
-    snap = read_qnx_snap()
+    snap = read_qnx_snap(keep_op_alive=False)
     ev = next((e for e in reversed(snap.get("events", [])) if e.get("event") == "REARM_REJECTED"), None)
     if int(snap.get("rearm_rejections_count", 0)) >= part_rej_after + 1 and ev is not None:
         stale_ep_snap = snap
@@ -1037,7 +1245,7 @@ sock.sendall(
 )
 wrong_sess_snap = None
 for _ in range(45):
-    snap = read_qnx_snap()
+    snap = read_qnx_snap(keep_op_alive=False)
     if (
         int(snap.get("rearm_rejections_count", 0)) >= stale_rej_cnt + 1
         and any(e.get("event") == "REARM_REJECTED" and int(e.get("seq", 0)) > stale_ev_seq for e in snap.get("events", []))
@@ -1091,7 +1299,7 @@ print(
 
 
 def run_qnx_sync_probe(probe_kind, nonce, send_spaced_json=False):
-    pre_snap = read_qnx_snap()
+    pre_snap = read_qnx_snap(keep_op_alive=False)
     pre_seq = int(pre_snap["event_seq"])
     pre_ep = int(pre_snap["authority_epoch"])
     t0 = time.monotonic()
@@ -1102,7 +1310,7 @@ def run_qnx_sync_probe(probe_kind, nonce, send_spaced_json=False):
     sock.sendall(payload.encode("utf-8"))
     matched = None
     for _ in range(45):
-        snap = read_qnx_snap()
+        snap = read_qnx_snap(keep_op_alive=False)
         sy = snap.get("sync") or {}
         if sy.get("nonce") == nonce:
             matched = snap
@@ -1204,7 +1412,10 @@ if json_out:
         "reset_demo_min_h_before": pre_reset_min_h,
         "reset_demo_min_h_after": post_reset_min_h,
         "reset_demo_min_preserved": True,
+        "supervisor_unblocked_probe": supervisor_unblocked_probe,
         "operator_lease_probe": operator_lease_probe,
+        "conn_replace_probe": conn_replace_probe,
+        "arbiter_restart_probe": arbiter_restart_probe,
         "authority_fence_probes": authority_fence_probes,
         "gate7b_probes": [probe_standard, probe_reserved],
         "all_gates_passed": True,

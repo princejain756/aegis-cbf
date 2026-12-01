@@ -45,6 +45,21 @@ static void on_sigterm(int sig) {
     g_running = 0;
 }
 
+static int ai_propose_bounded(int fd, aegis_intent_devctl_t *d) {
+    uint64_t tmo_ns = 50000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    return devctl(fd, DCMD_AEGIS_PROPOSE, d, sizeof(*d), NULL);
+}
+
+static void ai_close_bounded(int fd) {
+    if (fd < 0) return;
+    uint64_t tmo_ns = 50000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    if (close(fd) != 0) {
+        ConnectDetach(fd);
+    }
+}
+
 static int probe_stage_hw_access(void) {
     int fd = open(AEGIS_DEV_STAGE_HW, O_RDWR);
     if (fd >= 0) {
@@ -92,6 +107,7 @@ static int probe_operator_boundaries(int intent_fd) {
 
 int main(int argc, char **argv) {
     bool probe_once = false;
+    bool probe_errno_exit = false;
     bool probe_operator = false;
     bool probe_priority = false;
     uint64_t boot_session = 0x0001000000000001ULL;
@@ -99,6 +115,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--probe-once") == 0) {
             probe_once = true;
+        } else if (strcmp(argv[i], "--probe-errno-exit") == 0) {
+            probe_errno_exit = true;
         } else if (strcmp(argv[i], "--probe-operator") == 0) {
             probe_operator = true;
         } else if (strcmp(argv[i], "--probe-priority") == 0) {
@@ -131,11 +149,14 @@ int main(int argc, char **argv) {
         if (err == 0) {
             fprintf(stdout, "SECPOL_PROBE pid=%d result=ALLOWED (unexpected)\n", (int)getpid());
             fflush(stdout);
-            return 1;
+            return probe_errno_exit ? 0 : 1;
         }
         fprintf(stdout, "SECPOL_PROBE pid=%d target=%s result=DENIED errno=%d (%s)\n",
                 (int)getpid(), AEGIS_DEV_STAGE_HW, err, strerror(err));
         fflush(stdout);
+        if (probe_errno_exit) {
+            return (err > 0 && err <= 125) ? (100 + err) : 1;
+        }
         return (err == EPERM || err == EACCES) ? 0 : 2;
     }
 
@@ -200,7 +221,7 @@ int main(int argc, char **argv) {
         }
 
         if (intent_fd < 0) {
-            intent_fd = open(AEGIS_DEV_INTENT, O_RDWR);
+            intent_fd = open(AEGIS_DEV_INTENT, O_RDWR | O_CLOEXEC);
             if (intent_fd < 0) {
                 continue;
             }
@@ -236,9 +257,12 @@ int main(int argc, char **argv) {
         d.req.frame.laser_req_mw = laser_req;
         d.req.frame.planner_mode = (uint32_t)active_mode;
 
-        int rc = devctl(intent_fd, DCMD_AEGIS_PROPOSE, &d, sizeof(d), NULL);
+        int rc = ai_propose_bounded(intent_fd, &d);
+        if (rc == ETIMEDOUT) {
+            continue;
+        }
         if (rc != EOK) {
-            close(intent_fd);
+            ai_close_bounded(intent_fd);
             intent_fd = -1;
             continue;
         }
@@ -261,7 +285,7 @@ int main(int argc, char **argv) {
     if (have_timer) timer_delete(tid);
     if (self_coid >= 0) ConnectDetach(self_coid);
     if (chid >= 0) ChannelDestroy(chid);
-    if (intent_fd >= 0) close(intent_fd);
+    if (intent_fd >= 0) ai_close_bounded(intent_fd);
     return 0;
 }
 #else

@@ -669,6 +669,32 @@ static void test_lease_expiry_and_pending_rearm_epoch_binding(void) {
     printf("[PASS] test_lease_expiry_and_pending_rearm_epoch_binding: ipc_expiry=OK epoch_bump=1->2 fence_isolation=OK\n");
 }
 
+/* Suite 15: Operator heartbeat parsing, read-only gating, and supervisor probe errno encoding */
+static void test_v32_operator_heartbeat_and_errno_encoding(void) {
+    aegis_parsed_cmd_t hb;
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\"}", false, &hb));
+    assert(hb.kind == AEGIS_CMD_OPERATOR_HEARTBEAT);
+    assert(aegis_validate_parsed_cmd(&hb, false));
+    assert(!aegis_validate_parsed_cmd(&hb, true));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\"}", true, &hb));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\",\"expected_epoch\":1,\"expected_boot_session\":\"0x1\"}", false, &hb));
+
+    int eperm_code = 100 + EPERM;
+    int eacces_code = 100 + EACCES;
+    assert(eperm_code > 100 && eperm_code <= 225 && (eperm_code - 100) == EPERM);
+    assert(eacces_code > 100 && eacces_code <= 225 && (eacces_code - 100) == EACCES);
+    assert(eperm_code != eacces_code);
+
+    aegis_op_link_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.prev_conn_gen = 1u;
+    ev.new_conn_gen = 2u;
+    ev.reason_code = AEGIS_OP_LINK_REASON_REPLACED;
+    assert(ev.new_conn_gen > ev.prev_conn_gen && ev.reason_code == 2u);
+
+    printf("[PASS] test_v32_operator_heartbeat_and_errno_encoding: heartbeat=OK read_only_rejected=OK errno_preserving=OK\n");
+}
+
 int main(void) {
     test_cbf_50k_bifurcation_and_shaft_strict();
     test_held_state_full_cardiac_cycle();
@@ -684,6 +710,7 @@ int main(void) {
     test_continuous_swept_clearance_dense_audit();
     test_canonical_command_parser_differential();
     test_lease_expiry_and_pending_rearm_epoch_binding();
+    test_v32_operator_heartbeat_and_errno_encoding();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

@@ -102,6 +102,8 @@ typedef struct {
     int64_t pending_rearm_start_ns;
     uint64_t pending_rearm_epoch;
     uint64_t pending_rearm_boot_session;
+    uint64_t pending_rearm_conn_gen;
+    uint64_t active_op_conn_gen;
 
     uint64_t revoked_epoch;
     char last_receipt_req_id[64];
@@ -185,21 +187,29 @@ static void clear_pending_rearm(void) {
     g_sim.pending_rearm_start_ns = 0;
     g_sim.pending_rearm_epoch = 0u;
     g_sim.pending_rearm_boot_session = 0u;
+    g_sim.pending_rearm_conn_gen = 0u;
 }
 
-static void revoke_on_operator_link_lost(int64_t now, const char *reason) {
+static void revoke_on_operator_link_lost(int64_t now, const char *reason, uint64_t new_conn_gen) {
+    clear_pending_rearm();
+    if (new_conn_gen > 0u) {
+        g_sim.active_op_conn_gen = new_conn_gen;
+    }
     if (g_sim.auth.state != AEGIS_AUTH_ARMED) return;
     uint64_t pre_epoch = g_sim.auth.authority_epoch;
     g_sim.revoked_epoch = pre_epoch;
     aegis_authority_on_fault(&g_sim.auth, AEGIS_AUTH_HOLD_OPERATOR);
-    clear_pending_rearm();
     g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
     g_sim.laser_latched_off = true;
     g_sim.applied_laser_mw = 0u;
     g_sim.driver_actuated_tick = false;
     g_sim.cbf_active = false;
     char d[140];
-    snprintf(d, sizeof(d), "%s; epoch %llu revoked (0 mW hold)", reason, (unsigned long long)pre_epoch);
+    snprintf(d, sizeof(d),
+             g_sim.actuator_output_confirmed
+                 ? "%s; epoch %llu revoked (0 mW confirmed hold)"
+                 : "%s; epoch %llu revoked (cmd latch off, output unconfirmed)",
+             reason, (unsigned long long)pre_epoch);
     push_event(now, "safety_arbiter", "OP_LINK_LOST", "Inhibited", d);
 }
 
@@ -218,16 +228,13 @@ static void check_and_handle_lease_expiry(int64_t now) {
     if (g_sim.auth.state == AEGIS_AUTH_ARMED &&
         g_sim.last_operator_liveness_ns > 0 &&
         (now - g_sim.last_operator_liveness_ns) > AEGIS_OP_LEASE_NS) {
-        revoke_on_operator_link_lost(now, "Operator control lease expired (>1500 ms)");
+        revoke_on_operator_link_lost(now, "Operator control lease expired (>1500 ms)", 0u);
     }
 }
 
-static void handle_command(const char *line, int64_t now) {
+static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) {
     aegis_parsed_cmd_t cmd;
     if (!aegis_parse_operator_cmd_json(line, false, &cmd)) return;
-    if (cmd.kind != AEGIS_CMD_SYNC_CLOCK) {
-        g_sim.last_operator_liveness_ns = now;
-    }
     check_and_handle_lease_expiry(now);
 
     switch ((aegis_cmd_kind_t)cmd.kind) {
@@ -241,6 +248,8 @@ static void handle_command(const char *line, int64_t now) {
                 push_event(now, "safety_arbiter", "CMD_EPOCH_REJECTED", "Denied", d);
                 return;
             }
+            g_sim.last_operator_liveness_ns = now;
+            if (op_conn_gen > 0u) g_sim.active_op_conn_gen = op_conn_gen;
             double x = cmd.x;
             double y = cmd.y;
             double z = cmd.z;
@@ -266,6 +275,8 @@ static void handle_command(const char *line, int64_t now) {
                 push_event(now, "safety_arbiter", "CMD_EPOCH_REJECTED", "Denied", d);
                 return;
             }
+            g_sim.last_operator_liveness_ns = now;
+            if (op_conn_gen > 0u) g_sim.active_op_conn_gen = op_conn_gen;
             g_sim.planner_mode = (aegis_planner_mode_t)cmd.planner_mode;
             char d[140];
             snprintf(d, sizeof(d), "AI planner mode set to %s", aegis_planner_mode_label(g_sim.planner_mode));
@@ -338,6 +349,9 @@ static void handle_command(const char *line, int64_t now) {
             g_sim.pending_rearm_start_ns = now;
             g_sim.pending_rearm_epoch = g_sim.auth.authority_epoch;
             g_sim.pending_rearm_boot_session = g_sim.auth.boot_session;
+            g_sim.pending_rearm_conn_gen = op_conn_gen;
+            g_sim.last_operator_liveness_ns = now;
+            if (op_conn_gen > 0u) g_sim.active_op_conn_gen = op_conn_gen;
             break;
         }
         case AEGIS_CMD_REARM: {
@@ -361,7 +375,8 @@ static void handle_command(const char *line, int64_t now) {
                                  (g_sim.pending_rearm_id[0] != '\0') &&
                                  (strcmp(cmd.request_id, g_sim.pending_rearm_id) == 0) &&
                                  (g_sim.pending_rearm_boot_session == g_sim.auth.boot_session) &&
-                                 (g_sim.pending_rearm_epoch == g_sim.auth.authority_epoch);
+                                 (g_sim.pending_rearm_epoch == g_sim.auth.authority_epoch) &&
+                                 (g_sim.pending_rearm_conn_gen == op_conn_gen);
                 bool hold_ok = req_match &&
                                (held_ns >= AEGIS_REARM_MIN_HOLD_NS) &&
                                (held_ns <= 5000000000LL);
@@ -376,6 +391,7 @@ static void handle_command(const char *line, int64_t now) {
                 uint64_t prev = g_sim.auth.authority_epoch;
                 uint64_t next = aegis_authority_rearm(&g_sim.auth, now, AEGIS_MAX_LEASE_NS);
                 g_sim.last_operator_liveness_ns = now;
+                g_sim.active_op_conn_gen = op_conn_gen;
                 g_sim.planner_seq = 0u;
                 g_sim.last_receipt_prev_epoch = prev;
                 g_sim.last_receipt_new_epoch = next;
@@ -395,8 +411,7 @@ static void handle_command(const char *line, int64_t now) {
         case AEGIS_CMD_RESET_DEMO: {
             g_sim.revoked_epoch = g_sim.auth.authority_epoch;
             aegis_authority_disarm(&g_sim.auth);
-            memset(g_sim.pending_rearm_id, 0, sizeof(g_sim.pending_rearm_id));
-            g_sim.pending_rearm_start_ns = 0;
+            clear_pending_rearm();
             g_sim.tip_pos_mm = (aegis_vec3_t){ AEGIS_INIT_TIP_X_MM, AEGIS_INIT_TIP_Y_MM, AEGIS_INIT_TIP_Z_MM };
             g_sim.intent_target_mm = (aegis_vec3_t){ AEGIS_INIT_TARGET_X_MM, AEGIS_INIT_TARGET_Y_MM, AEGIS_INIT_TARGET_Z_MM };
             g_sim.raw_vel_mm_s[0] = g_sim.raw_vel_mm_s[1] = g_sim.raw_vel_mm_s[2] = 0.0;
@@ -418,6 +433,12 @@ static void handle_command(const char *line, int64_t now) {
         case AEGIS_CMD_SYNC_CLOCK: {
             snprintf(g_sim.sync_nonce, sizeof(g_sim.sync_nonce), "%s", cmd.nonce);
             g_sim.sync_elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
+            break;
+        }
+        case AEGIS_CMD_OPERATOR_HEARTBEAT: {
+            if (op_conn_gen == 0u || g_sim.active_op_conn_gen == 0u || op_conn_gen == g_sim.active_op_conn_gen) {
+                g_sim.last_operator_liveness_ns = now;
+            }
             break;
         }
         case AEGIS_CMD_INVALID:
@@ -756,7 +777,7 @@ static int run_authority_lifecycle_selftest(void) {
     snprintf(cmd_buf, sizeof(cmd_buf),
              "{\"cmd\":\"rearm_begin\",\"request_id\":\"armed-begin\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
              (unsigned long long)ep1, (unsigned long long)g_sim.auth.boot_session);
-    handle_command(cmd_buf, t0 + 10000000LL);
+    handle_command(cmd_buf, 1u, t0 + 10000000LL);
     if (g_sim.rearm_rejections_count != 1u || g_sim.pending_rearm_id[0] != '\0') {
         fprintf(stderr, "[FAIL] authority_lifecycle: rearm_begin while armed did not reject\n");
         return 1;
@@ -768,6 +789,7 @@ static int run_authority_lifecycle_selftest(void) {
     g_sim.pending_rearm_start_ns = t_exp - 10000000LL;
     g_sim.pending_rearm_epoch = ep1;
     g_sim.pending_rearm_boot_session = g_sim.auth.boot_session;
+    g_sim.pending_rearm_conn_gen = 1u;
     g_sim.last_operator_liveness_ns = t_exp;
     check_and_handle_lease_expiry(t_exp);
 
@@ -790,27 +812,45 @@ static int run_authority_lifecycle_selftest(void) {
         return 1;
     }
 
-    /* 4) Cross-epoch pending_rearm handshake rejected when completion arrives at a newer epoch */
+    /* 4) Cross-epoch & cross-connection pending_rearm handshakes are rejected */
     uint64_t held_ep = g_sim.auth.authority_epoch;
     snprintf(cmd_buf, sizeof(cmd_buf),
              "{\"cmd\":\"rearm_begin\",\"request_id\":\"cross-ep\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
              (unsigned long long)held_ep, (unsigned long long)g_sim.auth.boot_session);
-    handle_command(cmd_buf, t_exp + 50000000LL);
+    handle_command(cmd_buf, 1u, t_exp + 50000000LL);
     aegis_authority_disarm(&g_sim.auth); /* bumps epoch to held_ep + 1 */
     snprintf(cmd_buf, sizeof(cmd_buf),
              "{\"cmd\":\"rearm\",\"request_id\":\"cross-ep\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
              (unsigned long long)g_sim.auth.authority_epoch, (unsigned long long)g_sim.auth.boot_session);
-    handle_command(cmd_buf, t_exp + 950000000LL);
+    handle_command(cmd_buf, 1u, t_exp + 950000000LL);
     if (g_sim.auth.state == AEGIS_AUTH_ARMED || g_sim.rearm_rejections_count < 2u) {
         fprintf(stderr, "[FAIL] authority_lifecycle: cross-epoch pending rearm succeeded unexpectedly\n");
         return 1;
     }
 
-    /* 5) Operator liveness timeout (> 1500 ms) revokes ARMED authority while planner remains active */
-    int64_t t_arm = t_exp + 1200000000LL;
+    /* 4b) Connection replacement while HELD clears pending_rearm and blocks cross-connection completion */
+    uint64_t hold_ep2 = g_sim.auth.authority_epoch;
+    snprintf(cmd_buf, sizeof(cmd_buf),
+             "{\"cmd\":\"rearm_begin\",\"request_id\":\"conn-split\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
+             (unsigned long long)hold_ep2, (unsigned long long)g_sim.auth.boot_session);
+    handle_command(cmd_buf, 2u, t_exp + 1000000000LL);
+    revoke_on_operator_link_lost(t_exp + 1100000000LL, "Operator TCP client replaced", 3u);
+    snprintf(cmd_buf, sizeof(cmd_buf),
+             "{\"cmd\":\"rearm\",\"request_id\":\"conn-split\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
+             (unsigned long long)g_sim.auth.authority_epoch, (unsigned long long)g_sim.auth.boot_session);
+    handle_command(cmd_buf, 3u, t_exp + 1900000000LL);
+    if (g_sim.auth.state == AEGIS_AUTH_ARMED || g_sim.rearm_rejections_count < 3u) {
+        fprintf(stderr, "[FAIL] authority_lifecycle: cross-connection rearm succeeded after link replacement\n");
+        return 1;
+    }
+
+    /* 5) Operator liveness checked BEFORE command renewal + confirmation-aware OP_LINK_LOST wording */
+    int64_t t_arm = t_exp + 2200000000LL;
     uint64_t ep_op = aegis_authority_rearm(&g_sim.auth, t_arm, AEGIS_MAX_LEASE_NS);
+    g_sim.active_op_conn_gen = 3u;
     g_sim.applied_laser_mw = 850u;
     g_sim.laser_latched_off = false;
+    g_sim.actuator_output_confirmed = false;
     g_sim.last_operator_liveness_ns = t_arm;
     int64_t t_mid = t_arm + 1600000000LL;
     int64_t t_pre = t_arm + 150000000LL;
@@ -822,16 +862,18 @@ static int run_authority_lifecycle_selftest(void) {
         return 1;
     }
     g_sim.auth.lease_deadline_ns = t_mid + 200000000LL; /* planner lease healthy! */
-    check_and_handle_lease_expiry(t_mid);
+    handle_command("{\"cmd\":\"operator_heartbeat\"}", 3u, t_mid);
     if (g_sim.auth.state != AEGIS_AUTH_HOLD_OPERATOR ||
         g_sim.revoked_epoch != ep_op ||
         g_sim.applied_laser_mw != 0u ||
-        strcmp(g_sim.ring[0].event, "OP_LINK_LOST") != 0) {
-        fprintf(stderr, "[FAIL] authority_lifecycle: operator lease expiry did not revoke armed authority\n");
+        strcmp(g_sim.ring[0].event, "OP_LINK_LOST") != 0 ||
+        strstr(g_sim.ring[0].detail, "output unconfirmed") == NULL) {
+        fprintf(stderr, "[FAIL] authority_lifecycle: overdue heartbeat rescued expired lease or overclaimed confirmation: %s\n",
+                g_sim.ring[0].detail);
         return 1;
     }
 
-    printf("[PASS] host_authority_lifecycle_selftest: armed_begin=rejected planner_ipc_expiry=clean cross_epoch_rearm=rejected op_lease_expiry=OP_LINK_LOST\n");
+    printf("[PASS] host_authority_lifecycle_selftest: armed_begin=rejected planner_ipc_expiry=clean cross_epoch_rearm=rejected conn_replace_rearm=rejected op_lease_expiry=OP_LINK_LOST\n");
     return 0;
 }
 
@@ -868,52 +910,70 @@ int main(int argc, char **argv) {
     printf("aegis_target_host listening on 127.0.0.1:%d (30 Hz C11 NDJSON, disarmed boot)\n", port);
     fflush(stdout);
 
-    int clients[8];
-    for (int i = 0; i < 8; i++) clients[i] = -1;
+    int client_fd = -1;
     char rxbuf[4096];
+    size_t rx_len = 0u;
+    uint64_t conn_gen = 0u;
     int64_t last_tick = monotonic_ns();
 
     while (g_running) {
-        int prev_active = 0;
-        for (int i = 0; i < 8; i++) {
-            if (clients[i] >= 0) prev_active += 1;
+        int64_t now = monotonic_ns();
+        bool disconnected = false;
+        if (client_fd >= 0) {
+            ssize_t r = recv(client_fd, rxbuf + rx_len, sizeof(rxbuf) - 1u - rx_len, 0);
+            if (r > 0) {
+                rx_len += (size_t)r;
+                rxbuf[rx_len] = '\0';
+                char *nl = NULL;
+                while ((nl = strchr(rxbuf, '\n')) != NULL) {
+                    *nl = '\0';
+                    handle_command(rxbuf, conn_gen, now);
+                    size_t rem = rx_len - (size_t)(nl - rxbuf + 1);
+                    memmove(rxbuf, nl + 1, rem);
+                    rx_len = rem;
+                    rxbuf[rx_len] = '\0';
+                }
+                if (rx_len >= sizeof(rxbuf) - 1u) {
+                    close(client_fd);
+                    client_fd = -1;
+                    rx_len = 0u;
+                    disconnected = true;
+                }
+            } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                close(client_fd);
+                client_fd = -1;
+                rx_len = 0u;
+                disconnected = true;
+            }
         }
+
         int c = accept(srv, NULL, NULL);
         if (c >= 0) {
             int c_flags = fcntl(c, F_GETFL, 0);
             if (c_flags < 0 || fcntl(c, F_SETFL, c_flags | O_NONBLOCK) != 0) {
                 close(c);
             } else {
-                bool placed = false;
-                for (int i = 0; i < 8; i++) {
-                    if (clients[i] < 0) {
-                        clients[i] = c;
-                        placed = true;
-                        break;
-                    }
+                bool replaced = (client_fd >= 0);
+                if (replaced) close(client_fd);
+                client_fd = c;
+                rx_len = 0u;
+                conn_gen += 1u;
+                if (replaced || disconnected) {
+                    revoke_on_operator_link_lost(
+                        now,
+                        replaced ? "Operator TCP client replaced" : "Operator TCP link disconnected",
+                        conn_gen
+                    );
+                    disconnected = false;
                 }
-                if (!placed) close(c);
             }
         }
-
-        int64_t now = monotonic_ns();
-        for (int i = 0; i < 8; i++) {
-            if (clients[i] < 0) continue;
-            ssize_t r = recv(clients[i], rxbuf, sizeof(rxbuf) - 1, 0);
-            if (r > 0) {
-                rxbuf[r] = '\0';
-                char *save = NULL;
-                char *tok = strtok_r(rxbuf, "\n", &save);
-                while (tok) {
-                    handle_command(tok, now);
-                    tok = strtok_r(NULL, "\n", &save);
-                }
-            } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-                close(clients[i]);
-                clients[i] = -1;
-            }
+        if (disconnected) {
+            conn_gen += 1u;
+            revoke_on_operator_link_lost(now, "Operator TCP link disconnected", conn_gen);
         }
 
+        now = monotonic_ns();
         if (now - last_tick >= 33333333LL) {
             double dt = (double)(now - last_tick) / 1e9;
             if (dt > 0.1) {
@@ -936,33 +996,20 @@ int main(int argc, char **argv) {
             }
             last_tick = now;
             sim_step(now, dt);
-            for (int i = 0; i < 8; i++) {
-                if (clients[i] >= 0) {
-                    if (send_snapshot(clients[i], now) != 0) {
-                        close(clients[i]);
-                        clients[i] = -1;
-                    } else {
-                        g_sim.last_operator_liveness_ns = now;
-                    }
-                }
+            if (client_fd >= 0 && send_snapshot(client_fd, now) != 0) {
+                close(client_fd);
+                client_fd = -1;
+                rx_len = 0u;
+                conn_gen += 1u;
+                revoke_on_operator_link_lost(now, "Operator TCP link disconnected", conn_gen);
             }
-        }
-
-        int cur_active = 0;
-        for (int i = 0; i < 8; i++) {
-            if (clients[i] >= 0) cur_active += 1;
-        }
-        if (prev_active > 0 && cur_active == 0) {
-            revoke_on_operator_link_lost(now, "Operator TCP link disconnected");
         }
 
         struct timespec sl = { 0, 5000000L };
         nanosleep(&sl, NULL);
     }
 
-    for (int i = 0; i < 8; i++) {
-        if (clients[i] >= 0) close(clients[i]);
-    }
+    if (client_fd >= 0) close(client_fd);
     close(srv);
     return 0;
 }

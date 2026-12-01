@@ -101,10 +101,14 @@ static void gw_handle_poll_events(
     size_t *rx_len,
     gw_tx_state_t *tx,
     gw_cmd_cb_t on_cmd,
-    void *ctx
+    void *ctx,
+    uint64_t *conn_gen,
+    uint32_t *out_link_reason
 ) {
     const int polled_client_fd = (nfds == 2) ? pfds[1].fd : -1;
     const short polled_client_revents = (nfds == 2) ? pfds[1].revents : 0;
+    bool disconnected = false;
+    if (out_link_reason) *out_link_reason = 0u;
 
     if (*client_fd >= 0 && *client_fd == polled_client_fd &&
         (polled_client_revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
@@ -113,6 +117,7 @@ static void gw_handle_poll_events(
             *client_fd = -1;
             *rx_len = 0u;
             gw_tx_reset(tx);
+            disconnected = true;
         } else {
             ssize_t r = recv(*client_fd, rx_buf + *rx_len, rx_cap - 1u - *rx_len, 0);
             if (r <= 0) {
@@ -121,6 +126,7 @@ static void gw_handle_poll_events(
                     *client_fd = -1;
                     *rx_len = 0u;
                     gw_tx_reset(tx);
+                    disconnected = true;
                 }
             } else {
                 *rx_len += (size_t)r;
@@ -142,6 +148,7 @@ static void gw_handle_poll_events(
                     *client_fd = -1;
                     *rx_len = 0u;
                     gw_tx_reset(tx);
+                    disconnected = true;
                 }
             }
         }
@@ -150,6 +157,9 @@ static void gw_handle_poll_events(
     if (*client_fd >= 0 && *client_fd == polled_client_fd &&
         (polled_client_revents & POLLOUT) && tx->len > tx->sent) {
         gw_tx_flush(client_fd, tx, rx_len);
+        if (*client_fd < 0) {
+            disconnected = true;
+        }
     }
 
     if (pfds[0].revents & POLLIN) {
@@ -158,18 +168,50 @@ static void gw_handle_poll_events(
             if (!gw_set_nonblocking(c)) {
                 close(c);
             } else {
-                if (*client_fd >= 0) close(*client_fd);
+                bool replaced = (*client_fd >= 0);
+                if (replaced) close(*client_fd);
                 *client_fd = c;
                 *rx_len = 0u;
                 gw_tx_reset(tx);
+                if (conn_gen) *conn_gen += 1u;
+                if (out_link_reason && (replaced || disconnected)) {
+                    *out_link_reason = AEGIS_OP_LINK_REASON_REPLACED;
+                }
+                return;
             }
         }
+    }
+
+    if (disconnected) {
+        if (conn_gen) *conn_gen += 1u;
+        if (out_link_reason) *out_link_reason = AEGIS_OP_LINK_REASON_DISCONNECT;
     }
 }
 
 #ifdef __QNX__
 #include <secpol/secpol.h>
+#include <sys/neutrino.h>
 #include <sys/slog2.h>
+
+static int gw_arb_devctl_bounded(int fd, int dcmd, void *buf, size_t len) {
+    uint64_t tmo_ns = 50000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    return devctl(fd, dcmd, buf, len, NULL);
+}
+
+static void gw_close_bounded(int fd) {
+    if (fd < 0) return;
+    uint64_t tmo_ns = 50000000ULL;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+    if (close(fd) != 0) {
+        ConnectDetach(fd);
+    }
+}
+
+typedef struct {
+    int      *op_fd;
+    uint64_t *conn_gen;
+} qnx_gw_ctx_t;
 
 static volatile sig_atomic_t g_running = 1;
 static void on_sigterm(int sig) {
@@ -187,7 +229,8 @@ static int64_t g_drop_until_ns = 0;
 static bool g_read_only = false;
 
 static void qnx_on_cmd(const char *line, void *ctx) {
-    int *op_fd = (int *)ctx;
+    qnx_gw_ctx_t *qctx = (qnx_gw_ctx_t *)ctx;
+    int *op_fd = qctx->op_fd;
     aegis_parsed_cmd_t parsed;
     gw_cmd_action_t action = gw_classify_cmd(line, g_read_only, &parsed);
     if (action == GW_CMD_DROP_TELEMETRY) {
@@ -197,11 +240,13 @@ static void qnx_on_cmd(const char *line, void *ctx) {
         memset(&cmd, 0, sizeof(cmd));
         cmd.magic = AEGIS_PROTO_MAGIC;
         cmd.version = AEGIS_PROTO_VERSION;
+        cmd.op_conn_gen = *(qctx->conn_gen);
         cmd.parsed = parsed;
         snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
                  (int)(sizeof(cmd.json_line) - 1), line);
-        if (devctl(*op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
-            close(*op_fd);
+        int rc = gw_arb_devctl_bounded(*op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd));
+        if (rc != EOK && rc != ETIMEDOUT) {
+            gw_close_bounded(*op_fd);
             *op_fd = -1;
         }
     }
@@ -420,13 +465,17 @@ int main(int argc, char **argv) {
     size_t rx_len = 0;
     gw_tx_state_t tx;
     gw_tx_reset(&tx);
+    uint64_t conn_gen = 0u;
+    qnx_gw_ctx_t qnx_ctx = { &op_fd, &conn_gen };
 
     while (g_running) {
         if (op_fd < 0) {
-            op_fd = open(AEGIS_DEV_OPERATOR, g_read_only ? O_RDONLY : O_RDWR);
+            op_fd = open(AEGIS_DEV_OPERATOR, (g_read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
         }
 
         int had_client = (client_fd >= 0);
+        uint32_t link_reason = 0u;
+        uint64_t prev_gen = conn_gen;
         struct pollfd pfds[2];
         int nfds = 1;
         pfds[0].fd = srv;
@@ -440,35 +489,47 @@ int main(int argc, char **argv) {
         int pr = poll(pfds, (nfds_t)nfds, 33);
         if (pr > 0) {
             gw_handle_poll_events(
-                srv, pfds, nfds, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, qnx_on_cmd, &op_fd
+                srv, pfds, nfds, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx,
+                qnx_on_cmd, &qnx_ctx, &conn_gen, &link_reason
             );
         }
 
         if (client_fd >= 0 && op_fd >= 0) {
             if (tx.len > tx.sent) {
                 gw_tx_flush(&client_fd, &tx, &rx_len);
+                if (client_fd < 0 && link_reason == 0u) {
+                    conn_gen += 1u;
+                    link_reason = AEGIS_OP_LINK_REASON_DISCONNECT;
+                }
             } else {
                 aegis_full_snapshot_t snap;
                 memset(&snap, 0, sizeof(snap));
-                if (devctl(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
+                int rc = gw_arb_devctl_bounded(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap));
+                if (rc == EOK) {
                     queue_snapshot_json(&client_fd, &tx, &rx_len, &snap);
-                } else {
-                    close(op_fd);
+                } else if (rc != ETIMEDOUT) {
+                    gw_close_bounded(op_fd);
                     op_fd = -1;
                 }
             }
         }
 
-        if (had_client && client_fd < 0 && !g_read_only && op_fd >= 0) {
-            if (devctl(op_fd, DCMD_AEGIS_OP_LINK_LOST, NULL, 0, NULL) != EOK) {
-                close(op_fd);
+        if ((link_reason != 0u || (had_client && client_fd < 0)) && !g_read_only && op_fd >= 0) {
+            aegis_op_link_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.prev_conn_gen = prev_gen;
+            ev.new_conn_gen = conn_gen;
+            ev.reason_code = (link_reason != 0u) ? link_reason : AEGIS_OP_LINK_REASON_DISCONNECT;
+            int lrc = gw_arb_devctl_bounded(op_fd, DCMD_AEGIS_OP_LINK_LOST, &ev, sizeof(ev));
+            if (lrc != EOK && lrc != ETIMEDOUT) {
+                gw_close_bounded(op_fd);
                 op_fd = -1;
             }
         }
     }
 
     if (client_fd >= 0) close(client_fd);
-    if (op_fd >= 0) close(op_fd);
+    if (op_fd >= 0) gw_close_bounded(op_fd);
     close(srv);
     return 0;
 }
@@ -567,6 +628,8 @@ static int run_poll_lifecycle_selftest(void) {
     gw_tx_reset(&tx);
     host_cmd_cap_t cap;
     memset(&cap, 0, sizeof(cap));
+    uint64_t conn_gen = 0u;
+    uint32_t link_reason = 0u;
 
     int peer1 = -1;
     if (!connect_loopback_peer(port, &peer1)) { close(srv); return 1; }
@@ -576,9 +639,10 @@ static int run_poll_lifecycle_selftest(void) {
     pfds[0].fd = srv;
     pfds[0].events = POLLIN;
     if (poll(pfds, 1, 200) <= 0) { close(peer1); close(srv); return 1; }
-    gw_handle_poll_events(srv, pfds, 1, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
-    if (client_fd < 0) {
-        fprintf(stderr, "[FAIL] accept of peer1 failed\n");
+    gw_handle_poll_events(srv, pfds, 1, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap, &conn_gen, &link_reason);
+    if (client_fd < 0 || conn_gen != 1u || link_reason != 0u) {
+        fprintf(stderr, "[FAIL] accept of peer1 failed (fd=%d gen=%llu reason=%u)\n",
+                client_fd, (unsigned long long)conn_gen, link_reason);
         close(peer1); close(srv); return 1;
     }
 
@@ -636,10 +700,10 @@ static int run_poll_lifecycle_selftest(void) {
         fprintf(stderr, "[FAIL] expected POLLOUT after draining peer1\n");
         close(peer1); close(client_fd); close(srv); return 1;
     }
-    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
-    if (client_fd < 0 || tx.len != 0u || tx.sent != 0u) {
-        fprintf(stderr, "[FAIL] POLLOUT flush did not clear TX buffer cleanly (fd=%d len=%zu)\n",
-                client_fd, tx.len);
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap, &conn_gen, &link_reason);
+    if (client_fd < 0 || tx.len != 0u || tx.sent != 0u || link_reason != 0u) {
+        fprintf(stderr, "[FAIL] POLLOUT flush did not clear TX buffer cleanly (fd=%d len=%zu reason=%u)\n",
+                client_fd, tx.len, link_reason);
         close(peer1); if (client_fd >= 0) close(client_fd); close(srv); return 1;
     }
     if (!recv_exact_timeout(peer1, tail_buf, marker_len - tail_got) ||
@@ -673,10 +737,11 @@ static int run_poll_lifecycle_selftest(void) {
         close(peer2); close(client_fd); close(srv); return 1;
     }
 
-    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
-    if (client_fd < 0 || tx.len != 0u || tx.sent != 0u || tx.stalled_ticks != 0) {
-        fprintf(stderr, "[FAIL] replacement lifecycle failed (fd=%d len=%zu sent=%zu stalled=%d)\n",
-                client_fd, tx.len, tx.sent, tx.stalled_ticks);
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap, &conn_gen, &link_reason);
+    if (client_fd < 0 || tx.len != 0u || tx.sent != 0u || tx.stalled_ticks != 0 ||
+        conn_gen != 2u || link_reason != AEGIS_OP_LINK_REASON_REPLACED) {
+        fprintf(stderr, "[FAIL] replacement lifecycle failed (fd=%d len=%zu sent=%zu stalled=%d gen=%llu reason=%u)\n",
+                client_fd, tx.len, tx.sent, tx.stalled_ticks, (unsigned long long)conn_gen, link_reason);
         close(peer2); if (client_fd >= 0) close(client_fd); close(srv); return 1;
     }
 
@@ -692,7 +757,7 @@ static int run_poll_lifecycle_selftest(void) {
         fprintf(stderr, "[FAIL] replacement client failed to become readable\n");
         close(peer2); close(client_fd); close(srv); return 1;
     }
-    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap, &conn_gen, &link_reason);
     if (client_fd < 0 || cap.count != 1 || strcmp(cap.last_cmd, "{\"cmd\":\"disarm\"}") != 0) {
         fprintf(stderr, "[FAIL] replacement client command handling failed (fd=%d count=%d cmd=%s)\n",
                 client_fd, cap.count, cap.last_cmd);
@@ -729,10 +794,11 @@ static int run_poll_lifecycle_selftest(void) {
         fprintf(stderr, "[FAIL] expected POLLIN on srv for peer3 replacement\n");
         close(peer3); close(peer2); close(client_fd); close(srv); return 1;
     }
-    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap);
-    if (client_fd < 0 || client_fd == fd_before_peer3 || tx.len != 0u || tx.sent != 0u || tx.stalled_ticks != 0) {
-        fprintf(stderr, "[FAIL] live replacement did not isolate TX/fd (old=%d new=%d len=%zu)\n",
-                fd_before_peer3, client_fd, tx.len);
+    gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap, &conn_gen, &link_reason);
+    if (client_fd < 0 || client_fd == fd_before_peer3 || tx.len != 0u || tx.sent != 0u || tx.stalled_ticks != 0 ||
+        conn_gen != 3u || link_reason != AEGIS_OP_LINK_REASON_REPLACED) {
+        fprintf(stderr, "[FAIL] live replacement did not isolate TX/fd/gen (old=%d new=%d len=%zu gen=%llu reason=%u)\n",
+                fd_before_peer3, client_fd, tx.len, (unsigned long long)conn_gen, link_reason);
         close(peer3); close(peer2); if (client_fd >= 0) close(client_fd); close(srv); return 1;
     }
     memcpy(tx.buf, fresh_frame, fresh_len);

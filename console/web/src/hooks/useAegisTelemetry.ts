@@ -66,6 +66,8 @@ export function useAegisTelemetry() {
   const bootFreshnessMapRef = useRef<Map<string, SourceFreshnessState>>(new Map());
   const pendingChallengeRef = useRef<PendingSyncChallenge | null>(null);
   const syncSeqRef = useRef<number>(0);
+  const lastOpHeartbeatSentAtRef = useRef<number>(0);
+  const readOnlyGatewayRef = useRef<boolean>(false);
   const initialSyncPendingRef = useRef<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -119,6 +121,7 @@ export function useAegisTelemetry() {
         if (alive) {
           const openMs = performance.now();
           wsConnectedRef.current = true;
+          readOnlyGatewayRef.current = false;
           setWsConnected(true);
           if (sourceFreshnessRef.current) {
             sourceFreshnessRef.current = {
@@ -143,6 +146,13 @@ export function useAegisTelemetry() {
             const errCmd = typeof errObj.cmd === "string" ? errObj.cmd : null;
             if (errCmd === "sync_clock") {
               pendingChallengeRef.current = null;
+              return;
+            }
+            if (
+              errCmd === "operator_heartbeat" &&
+              (errObj.gateway_error === "gateway_readonly" || errObj.gateway_error === "readonly_mode")
+            ) {
+              readOnlyGatewayRef.current = true;
               return;
             }
             if (rearmTimerRef.current !== null) {
@@ -591,6 +601,19 @@ export function useAegisTelemetry() {
           (!pending || nowMs - pending.sentAtRxMs >= SYNC_CHALLENGE_RETRY_MS)
         ) {
           issueSyncChallenge(ws, nowMs);
+        }
+        const phaseNow = authorityPhaseRef.current;
+        const armedLive =
+          phaseNow === "ACTIVE_CONFIRMED" ||
+          phaseNow === "REARM_PENDING" ||
+          Boolean(lastSnapshotRef.current && lastSnapshotRef.current.motion_mode !== "MOTION_INHIBITED");
+        if (!readOnlyGatewayRef.current && armedLive && nowMs - lastOpHeartbeatSentAtRef.current >= 400) {
+          lastOpHeartbeatSentAtRef.current = nowMs;
+          try {
+            ws.send(JSON.stringify({ cmd: "operator_heartbeat" }));
+          } catch {
+            /* ignore transient send error */
+          }
         }
       }
 

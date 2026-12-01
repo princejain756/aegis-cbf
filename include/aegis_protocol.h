@@ -253,8 +253,10 @@ typedef struct {
     uint64_t edu_irq_handled;
     int32_t  edu_irq_vector;
     int32_t  edu_irq_attached;
+    int32_t  prev_arbiter_pid;
     uint64_t ckpt_generation;
     uint8_t  ckpt_crc_valid;
+    uint64_t last_ack_epoch;
     uint64_t last_ack_sequence;
     uint64_t encoder_steps;
     uint64_t lost_encoder_steps;
@@ -311,7 +313,8 @@ typedef enum {
     AEGIS_CMD_REARM = 9,
     AEGIS_CMD_RESET_DEMO = 10,
     AEGIS_CMD_SYNC_CLOCK = 11,
-    AEGIS_CMD_DROP_TELEMETRY = 12
+    AEGIS_CMD_DROP_TELEMETRY = 12,
+    AEGIS_CMD_OPERATOR_HEARTBEAT = 13
 } aegis_cmd_kind_t;
 
 typedef struct {
@@ -336,9 +339,20 @@ typedef struct {
 typedef struct {
     uint32_t           magic;
     uint32_t           version;
+    uint64_t           op_conn_gen;
     aegis_parsed_cmd_t parsed;
     char               json_line[AEGIS_CMD_LINE_MAX];
 } aegis_cmd_req_t;
+
+#define AEGIS_OP_LINK_REASON_DISCONNECT 1u
+#define AEGIS_OP_LINK_REASON_REPLACED   2u
+
+typedef struct {
+    uint64_t prev_conn_gen;
+    uint64_t new_conn_gen;
+    uint32_t reason_code;
+    uint32_t reserved;
+} aegis_op_link_event_t;
 
 static inline bool aegis_double_is_finite(double v) {
     return (v == v) && ((v - v) == 0.0);
@@ -538,7 +552,7 @@ static inline bool aegis_cmd_requires_authority_fence(uint32_t kind) {
 
 static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool read_only) {
     if (!cmd) return false;
-    if (cmd->kind < AEGIS_CMD_SET_TARGET || cmd->kind > AEGIS_CMD_DROP_TELEMETRY) {
+    if (cmd->kind < AEGIS_CMD_SET_TARGET || cmd->kind > AEGIS_CMD_OPERATOR_HEARTBEAT) {
         return false;
     }
     if (read_only && cmd->kind != AEGIS_CMD_SYNC_CLOCK) {
@@ -640,6 +654,7 @@ static inline bool aegis_parse_operator_cmd_json(
             else if (strcmp(cmd_str, "reset_demo") == 0) out->kind = AEGIS_CMD_RESET_DEMO;
             else if (strcmp(cmd_str, "sync_clock") == 0) out->kind = AEGIS_CMD_SYNC_CLOCK;
             else if (strcmp(cmd_str, "drop_telemetry") == 0) out->kind = AEGIS_CMD_DROP_TELEMETRY;
+            else if (strcmp(cmd_str, "operator_heartbeat") == 0) out->kind = AEGIS_CMD_OPERATOR_HEARTBEAT;
             else return false;
         } else if (strcmp(key, "nonce") == 0) {
             if (has_nonce) return false;
@@ -803,7 +818,7 @@ typedef struct {
 #define DCMD_AEGIS_SNAPSHOT        __DIOF(_DCMD_MISC, 0x22, aegis_full_snapshot_t)
 #define DCMD_AEGIS_EXPLOIT_PROBE   __DIOT(_DCMD_MISC, 0x23, aegis_sup_probe_report_t)
 #define DCMD_AEGIS_HW_INHIBIT      __DIOTF(_DCMD_MISC, 0x24, aegis_hw_devctl_t)
-#define DCMD_AEGIS_OP_LINK_LOST    __DION(_DCMD_MISC, 0x25)
+#define DCMD_AEGIS_OP_LINK_LOST    __DIOT(_DCMD_MISC, 0x25, aegis_op_link_event_t)
 #endif
 
 #ifdef __cplusplus

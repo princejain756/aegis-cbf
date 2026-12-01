@@ -881,7 +881,7 @@ def verify_all(
     validate_gate7b_probe(probes[1], "reserved_nonce", "drop_telemetry", all_g[10:20])
 
     m_op_lease = re.search(
-        r"^\[PASS\] live_qnx_operator_lease: gw_pid=(\d+) stop_rc=0 cont_rc=0 "
+        r"^\[PASS\] live_qnx_operator_lease: gw_pid=(\d+) polling_continued=true polled_snaps=(\d+) "
         r"epoch=(\d+)->(\d+) revoked_epoch=(\d+) event=OP_LINK_LOST$",
         gate_section,
         re.M,
@@ -889,18 +889,89 @@ def verify_all(
     check(m_op_lease is not None, "Missing strict [PASS] live_qnx_operator_lease line in native-qnx-gates.txt")
     op_probe = gate_res.get("operator_lease_probe")
     check(isinstance(op_probe, dict), f"Missing operator_lease_probe in result JSON: {op_probe!r}")
+    check(gates_meta.get("operator_lease_probe") == op_probe, "manifest operator_lease_probe diverges from result JSON")
     check(
         op_probe.get("gw_pid") == int(m_op_lease.group(1))
-        and op_probe.get("pre_epoch") == int(m_op_lease.group(2))
-        and op_probe.get("post_epoch") == int(m_op_lease.group(3))
-        and op_probe.get("revoked_epoch") == int(m_op_lease.group(4)) == op_probe.get("pre_epoch")
+        and op_probe.get("polling_continued") is True
+        and isinstance(op_probe.get("polled_snaps_before_expiry"), int)
+        and op_probe.get("polled_snaps_before_expiry") == int(m_op_lease.group(2))
+        and op_probe.get("polled_snaps_before_expiry") >= 10
+        and op_probe.get("pre_epoch") == int(m_op_lease.group(3))
+        and op_probe.get("post_epoch") == int(m_op_lease.group(4))
+        and op_probe.get("revoked_epoch") == int(m_op_lease.group(5)) == op_probe.get("pre_epoch")
         and op_probe.get("post_epoch") > op_probe.get("pre_epoch")
-        and op_probe.get("stop_rc") == 0
-        and op_probe.get("cont_rc") == 0
         and op_probe.get("event") == "OP_LINK_LOST"
         and op_probe.get("motion_mode") == "MOTION_INHIBITED"
         and op_probe.get("applied_laser_mw") == 0,
         f"operator_lease_probe invariant/transcript mismatch: {op_probe!r}",
+    )
+
+    m_sup = re.search(
+        r"^\[PASS\] live_qnx_supervisor_unblocked: arb_pid=(\d+) state=STOPPED drv_pid=(\d+)->(\d+) kill_rc=0$",
+        gate_section,
+        re.M,
+    )
+    check(m_sup is not None, "Missing strict [PASS] live_qnx_supervisor_unblocked line in native-qnx-gates.txt")
+    sup_probe = gate_res.get("supervisor_unblocked_probe")
+    check(isinstance(sup_probe, dict), f"Missing supervisor_unblocked_probe in result JSON: {sup_probe!r}")
+    check(gates_meta.get("supervisor_unblocked_probe") == sup_probe, "manifest supervisor_unblocked_probe diverges from result JSON")
+    check(
+        sup_probe.get("arbiter_pid") == int(m_sup.group(1)) == gate_res["gate5b_arbiter_pid"]
+        and sup_probe.get("arbiter_state") == "STOPPED"
+        and sup_probe.get("kill_rc") == 0
+        and sup_probe.get("driver_pid_before") == int(m_sup.group(2)) == gate_res["gate5b_driver_pid"]
+        and sup_probe.get("driver_pid_after") == int(m_sup.group(3))
+        and sup_probe.get("driver_pid_after") != sup_probe.get("driver_pid_before"),
+        f"supervisor_unblocked_probe invariant/transcript mismatch: {sup_probe!r}",
+    )
+
+    m_conn_rep = re.search(
+        r"^\[PASS\] live_qnx_conn_replace_rearm: request_id=([A-Za-z0-9_-]+) "
+        r"epoch=(\d+)->(\d+) rearm_rejections=(\d+)->(\d+) accepted=false$",
+        gate_section,
+        re.M,
+    )
+    check(m_conn_rep is not None, "Missing strict [PASS] live_qnx_conn_replace_rearm line in native-qnx-gates.txt")
+    conn_probe = gate_res.get("conn_replace_probe")
+    check(isinstance(conn_probe, dict), f"Missing conn_replace_probe in result JSON: {conn_probe!r}")
+    check(gates_meta.get("conn_replace_probe") == conn_probe, "manifest conn_replace_probe diverges from result JSON")
+    check(
+        conn_probe.get("request_id") == m_conn_rep.group(1)
+        and conn_probe.get("accepted") is False
+        and conn_probe.get("epoch_before") == int(m_conn_rep.group(2))
+        and conn_probe.get("epoch_after") == int(m_conn_rep.group(3)) == conn_probe.get("epoch_before")
+        and conn_probe.get("rearm_rejections_before") == int(m_conn_rep.group(4))
+        and conn_probe.get("rearm_rejections_after") == int(m_conn_rep.group(5))
+        and conn_probe.get("rearm_rejections_after") > conn_probe.get("rearm_rejections_before")
+        and conn_probe.get("motion_mode") == "MOTION_INHIBITED"
+        and conn_probe.get("applied_laser_mw") == 0,
+        f"conn_replace_probe invariant/transcript mismatch: {conn_probe!r}",
+    )
+
+    m_arb_rst = re.search(
+        r"^\[PASS\] live_qnx_arbiter_restart: arb_pid=(\d+)->(\d+) drv_pid=(\d+) "
+        r"epoch=(\d+)->(\d+)->(\d+) stale_fence_rejected=true breaches=0$",
+        gate_section,
+        re.M,
+    )
+    check(m_arb_rst is not None, "Missing strict [PASS] live_qnx_arbiter_restart line in native-qnx-gates.txt")
+    arb_probe = gate_res.get("arbiter_restart_probe")
+    check(isinstance(arb_probe, dict), f"Missing arbiter_restart_probe in result JSON: {arb_probe!r}")
+    check(gates_meta.get("arbiter_restart_probe") == arb_probe, "manifest arbiter_restart_probe diverges from result JSON")
+    check(
+        arb_probe.get("arbiter_pid_before") == int(m_arb_rst.group(1))
+        and arb_probe.get("arbiter_pid_after") == int(m_arb_rst.group(2))
+        and arb_probe.get("arbiter_pid_after") != arb_probe.get("arbiter_pid_before")
+        and arb_probe.get("driver_pid_preserved") == int(m_arb_rst.group(3)) == sup_probe["driver_pid_after"]
+        and arb_probe.get("pre_epoch") == int(m_arb_rst.group(4))
+        and arb_probe.get("restored_epoch") == int(m_arb_rst.group(5))
+        and arb_probe.get("resumed_epoch") == int(m_arb_rst.group(6))
+        and arb_probe.get("revoked_epoch") == arb_probe.get("pre_epoch")
+        and arb_probe.get("restored_epoch") >= arb_probe.get("pre_epoch") + 1
+        and arb_probe.get("resumed_epoch") == arb_probe.get("restored_epoch") + 1
+        and arb_probe.get("stale_fence_rejected") is True
+        and arb_probe.get("breaches") == 0,
+        f"arbiter_restart_probe invariant/transcript mismatch: {arb_probe!r}",
     )
 
     m_fence = re.search(
@@ -1609,6 +1680,37 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_arbiter_restart_epoch_rollback(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            pre_ep = int(jdata["arbiter_restart_probe"]["pre_epoch"])
+            old_rst = int(jdata["arbiter_restart_probe"]["restored_epoch"])
+            resumed_ep = int(jdata["arbiter_restart_probe"]["resumed_epoch"])
+            jdata["arbiter_restart_probe"]["restored_epoch"] = pre_ep
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(rf"epoch={pre_ep}->{old_rst}->{resumed_ep}", f"epoch={pre_ep}->{pre_ep}->{resumed_ep}", txt, count=1)
+            check(n == 1, "Expected arbiter restart epoch progression in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["arbiter_restart_probe"] = jdata["arbiter_restart_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_conn_replace_rearm_accepted(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["conn_replace_probe"]["accepted"] = True
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["conn_replace_probe"] = jdata["conn_replace_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1645,6 +1747,8 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_34_fence_transcript_rejection_flat", m_fence_transcript_rejection_flat, False),
             ("case_35_fence_followup_not_rejected", m_fence_followup_not_rejected, False),
             ("case_36_operator_lease_not_inhibited", m_operator_lease_not_inhibited, False),
+            ("case_37_arbiter_restart_epoch_rollback", m_arbiter_restart_epoch_rollback, False),
+            ("case_38_conn_replace_rearm_accepted", m_conn_replace_rearm_accepted, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1685,13 +1789,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 36-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 38-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 36/36 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 38/38 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

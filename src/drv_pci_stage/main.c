@@ -46,6 +46,7 @@ typedef struct {
     int               irq_pulse_code;
     int               lease_pulse_code;
     int64_t           active_lease_deadline_ns;
+    int32_t           last_arbiter_pid;
     unsigned          arb_type_derived;
     unsigned          arb_type_plain;
     secpol_file_t    *sec_hdl;
@@ -99,7 +100,7 @@ static void drv_commit_shadow(void) {
 }
 
 static void drv_init_shm_checkpoint(void) {
-    int fd = shm_open(AEGIS_SHM_STAGE_STATE, O_RDWR | O_CREAT, 0600);
+    int fd = shm_open(AEGIS_SHM_STAGE_STATE, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) {
         perror("shm_open /aegis_stage_shm");
         exit(EXIT_FAILURE);
@@ -424,6 +425,8 @@ static void fill_hw_reply(aegis_hw_reply_t *rep, int32_t ok, int32_t err_code) {
     rep->edu_irq_attached = g_drv.shadow.edu_irq_attached;
     rep->ckpt_generation = g_drv.shadow.generation;
     rep->ckpt_crc_valid = g_drv.ckpt_crc_valid;
+    rep->prev_arbiter_pid = g_drv.last_arbiter_pid;
+    rep->last_ack_epoch = g_drv.shadow.last_epoch;
     rep->last_ack_sequence = g_drv.shadow.last_sequence;
     rep->encoder_steps = g_drv.shadow.encoder_steps;
     rep->lost_encoder_steps = g_drv.shadow.lost_encoder_steps;
@@ -516,12 +519,23 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
 
     if (dcmd == (int)DCMD_AEGIS_HW_STATUS) {
         fill_hw_reply(&payload->reply, 1, 0);
+        g_drv.last_arbiter_pid = (int32_t)ctp->info.pid;
         msg->o.ret_val = EOK;
         msg->o.nbytes = (int32_t)sizeof(aegis_hw_devctl_t);
         return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(aegis_hw_devctl_t));
     }
 
     if (dcmd == (int)DCMD_AEGIS_HW_INHIBIT) {
+        if ((size_t)msg->i.nbytes >= sizeof(aegis_hw_actuate_req_t)) {
+            aegis_hw_actuate_req_t req = payload->req;
+            if (req.frame.magic == AEGIS_PROTO_MAGIC &&
+                req.frame.version == AEGIS_PROTO_VERSION &&
+                req.frame.boot_session == g_drv.boot_session &&
+                req.frame.authority_epoch > g_drv.shadow.last_epoch) {
+                g_drv.shadow.last_epoch = req.frame.authority_epoch;
+            }
+        }
+        g_drv.last_arbiter_pid = (int32_t)ctp->info.pid;
         g_drv.shadow.applied_laser_mw = 0u;
         g_drv.shadow.actuator_inhibited = 1u;
         g_drv.active_lease_deadline_ns = 0;
@@ -533,12 +547,21 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
     }
 
     if (dcmd == (int)DCMD_AEGIS_HW_RESET) {
+        if ((size_t)msg->i.nbytes >= sizeof(aegis_hw_actuate_req_t)) {
+            aegis_hw_actuate_req_t req = payload->req;
+            if (req.frame.magic == AEGIS_PROTO_MAGIC &&
+                req.frame.version == AEGIS_PROTO_VERSION &&
+                req.frame.boot_session == g_drv.boot_session &&
+                req.frame.authority_epoch > g_drv.shadow.last_epoch) {
+                g_drv.shadow.last_epoch = req.frame.authority_epoch;
+            }
+        }
+        g_drv.last_arbiter_pid = (int32_t)ctp->info.pid;
         g_drv.shadow.tip_pos_mm[0] = AEGIS_INIT_TIP_X_MM;
         g_drv.shadow.tip_pos_mm[1] = AEGIS_INIT_TIP_Y_MM;
         g_drv.shadow.tip_pos_mm[2] = AEGIS_INIT_TIP_Z_MM;
         g_drv.shadow.encoder_steps = 0u;
         g_drv.shadow.lost_encoder_steps = 0u;
-        g_drv.shadow.last_epoch = 0u;
         g_drv.shadow.last_sequence = 0u;
         g_drv.shadow.applied_laser_mw = 0u;
         g_drv.shadow.actuator_inhibited = 1u;
@@ -591,7 +614,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY);
+    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY | _NTO_CHF_UNBLOCK);
     if (chid == -1) {
         perror("ChannelCreate");
         return EXIT_FAILURE;
