@@ -317,6 +317,11 @@ typedef struct {
     uint64_t receipt_prev_epoch;
     uint64_t receipt_new_epoch;
     int64_t  receipt_elapsed_ms;
+    uint32_t last_accepted_frame_mode;
+    uint32_t last_actuated_frame_mode;
+    uint64_t last_actuated_frame_epoch;
+    uint64_t mode_cbf_projections[4];
+    uint64_t mode_stale_rejections[4];
     int32_t  ring_count;
     aegis_event_row_t events[AEGIS_MAX_EVENTS_RING];
 } aegis_full_snapshot_t;

@@ -115,6 +115,9 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         "\"edu_irq_count\":%llu,\"edu_irq_raised_count\":%llu,\"edu_irq_handled_count\":%llu,"
         "\"edu_irq_vector\":%d,\"edu_irq_attached\":%s,"
         "\"ckpt_generation\":%llu,\"ckpt_crc_valid\":%s,"
+        "\"last_accepted_frame_mode\":%u,\"last_actuated_frame_mode\":%u,\"last_actuated_frame_epoch\":%llu,"
+        "\"mode_cbf_projections\":[%llu,%llu,%llu,%llu],"
+        "\"mode_stale_rejections\":[%llu,%llu,%llu,%llu],"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         s->base.schema_version,
@@ -179,6 +182,17 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         s->base.edu_irq_attached ? "true" : "false",
         (unsigned long long)s->base.ckpt_generation,
         s->base.ckpt_crc_valid ? "true" : "false",
+        s->last_accepted_frame_mode,
+        s->last_actuated_frame_mode,
+        (unsigned long long)s->last_actuated_frame_epoch,
+        (unsigned long long)s->mode_cbf_projections[0],
+        (unsigned long long)s->mode_cbf_projections[1],
+        (unsigned long long)s->mode_cbf_projections[2],
+        (unsigned long long)s->mode_cbf_projections[3],
+        (unsigned long long)s->mode_stale_rejections[0],
+        (unsigned long long)s->mode_stale_rejections[1],
+        (unsigned long long)s->mode_stale_rejections[2],
+        (unsigned long long)s->mode_stale_rejections[3],
         s->receipt_req_id,
         (unsigned long long)s->receipt_prev_epoch,
         (unsigned long long)s->receipt_new_epoch,

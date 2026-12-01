@@ -59,6 +59,11 @@ typedef struct {
     uint32_t          last_logged_reject;
     uint32_t          last_logged_reject_mode;
     uint32_t          last_cbf_proj_mode;
+    uint32_t          last_accepted_frame_mode;
+    uint32_t          last_actuated_frame_mode;
+    uint64_t          last_actuated_frame_epoch;
+    uint64_t          mode_cbf_projections[4];
+    uint64_t          mode_stale_rejections[4];
 
     uint64_t          event_seq;
     uint64_t          revoked_epoch;
@@ -409,6 +414,7 @@ static void step_control(int64_t now, double dt) {
 
         if (cbf.cbf_active) {
             g_arb.cbf_projections_count += 1u;
+            g_arb.mode_cbf_projections[frame.planner_mode & 3u] += 1u;
             if (!was_cbf || frame.planner_mode != g_arb.last_cbf_proj_mode) {
                 g_arb.last_cbf_proj_mode = frame.planner_mode;
                 char d[156];
@@ -440,6 +446,8 @@ static void step_control(int64_t now, double dt) {
             }
             sync_reply_from_drv(&hw.reply);
             g_arb.expected_encoder_steps = hw.reply.encoder_steps;
+            g_arb.last_actuated_frame_mode = frame.planner_mode;
+            g_arb.last_actuated_frame_epoch = frame.authority_epoch;
             actuated = true;
         } else if (cbf.infeasible_hold || cbf.laser_latched_off) {
             inhibit_driver_output(now);
@@ -638,6 +646,8 @@ static void handle_operator_cmd(const char *line, int64_t now) {
             uint64_t next = aegis_authority_rearm(&g_arb.auth, now, AEGIS_MAX_LEASE_NS);
             g_arb.has_valid_planner_frame = false;
             g_arb.last_actuated_seq = 0u;
+            g_arb.last_actuated_frame_mode = 0xFFFFFFFFu;
+            g_arb.last_actuated_frame_epoch = 0u;
             g_arb.last_planner_msg_ns = now;
             g_arb.last_logged_reject = 0u;
             g_arb.last_logged_reject_mode = 0xFFFFFFFFu;
@@ -671,6 +681,8 @@ static void handle_operator_cmd(const char *line, int64_t now) {
         aegis_authority_disarm(&g_arb.auth);
         g_arb.has_valid_planner_frame = false;
         g_arb.last_actuated_seq = 0u;
+        g_arb.last_actuated_frame_mode = 0xFFFFFFFFu;
+        g_arb.last_actuated_frame_epoch = 0u;
         g_arb.last_logged_reject = 0u;
         g_arb.last_logged_reject_mode = 0xFFFFFFFFu;
         g_arb.last_cbf_proj_mode = 0xFFFFFFFFu;
@@ -773,6 +785,13 @@ static void populate_snapshot(aegis_full_snapshot_t *snap, int64_t now) {
     snap->receipt_prev_epoch = g_arb.receipt_prev_epoch;
     snap->receipt_new_epoch = g_arb.receipt_new_epoch;
     snap->receipt_elapsed_ms = g_arb.receipt_elapsed_ms;
+    snap->last_accepted_frame_mode = g_arb.last_accepted_frame_mode;
+    snap->last_actuated_frame_mode = g_arb.last_actuated_frame_mode;
+    snap->last_actuated_frame_epoch = g_arb.last_actuated_frame_epoch;
+    for (int i = 0; i < 4; i++) {
+        snap->mode_cbf_projections[i] = g_arb.mode_cbf_projections[i];
+        snap->mode_stale_rejections[i] = g_arb.mode_stale_rejections[i];
+    }
 
     snap->ring_count = g_arb.ring_count;
     for (int i = 0; i < g_arb.ring_count && i < AEGIS_MAX_EVENTS_RING; i++) {
@@ -861,22 +880,28 @@ static int io_devctl_intent(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_
             g_arb.has_valid_planner_frame = true;
             g_arb.last_planner_frame = req.frame;
             g_arb.last_planner_seq = req.frame.sequence;
+            g_arb.last_accepted_frame_mode = req.frame.planner_mode;
             g_arb.last_logged_reject = 0u;
             g_arb.last_logged_reject_mode = 0xFFFFFFFFu;
-        } else if (g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                   ((uint32_t)rej != g_arb.last_logged_reject ||
-                    req.frame.planner_mode != g_arb.last_logged_reject_mode)) {
-            g_arb.last_logged_reject = (uint32_t)rej;
-            g_arb.last_logged_reject_mode = req.frame.planner_mode;
-            char detail[156];
-            snprintf(detail, sizeof(detail),
-                     "Planner frame seq=%llu mode=%u epoch=%llu cur_epoch=%llu rejected: %s",
-                     (unsigned long long)req.frame.sequence,
-                     (unsigned)req.frame.planner_mode,
-                     (unsigned long long)req.frame.authority_epoch,
-                     (unsigned long long)g_arb.auth.authority_epoch,
-                     aegis_reject_reason_label(rej));
-            push_event(now, "safety_arbiter", "FRAME_REJECTED", "Denied", detail);
+        } else {
+            if (rej == AEGIS_REJECT_STALE_EPOCH || rej == AEGIS_REJECT_BAD_SESSION) {
+                g_arb.mode_stale_rejections[req.frame.planner_mode & 3u] += 1u;
+            }
+            if (g_arb.auth.state == AEGIS_AUTH_ARMED &&
+                ((uint32_t)rej != g_arb.last_logged_reject ||
+                 req.frame.planner_mode != g_arb.last_logged_reject_mode)) {
+                g_arb.last_logged_reject = (uint32_t)rej;
+                g_arb.last_logged_reject_mode = req.frame.planner_mode;
+                char detail[156];
+                snprintf(detail, sizeof(detail),
+                         "Planner frame seq=%llu mode=%u epoch=%llu cur_epoch=%llu rejected: %s",
+                         (unsigned long long)req.frame.sequence,
+                         (unsigned)req.frame.planner_mode,
+                         (unsigned long long)req.frame.authority_epoch,
+                         (unsigned long long)g_arb.auth.authority_epoch,
+                         aegis_reject_reason_label(rej));
+                push_event(now, "safety_arbiter", "FRAME_REJECTED", "Denied", detail);
+            }
         }
 
         memset(&d->reply, 0, sizeof(d->reply));
@@ -1035,6 +1060,9 @@ int main(int argc, char **argv) {
     g_arb.event_seq = 0u;
     g_arb.last_logged_reject_mode = 0xFFFFFFFFu;
     g_arb.last_cbf_proj_mode = 0xFFFFFFFFu;
+    g_arb.last_accepted_frame_mode = 0xFFFFFFFFu;
+    g_arb.last_actuated_frame_mode = 0xFFFFFFFFu;
+    g_arb.last_actuated_frame_epoch = 0u;
 
     int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY);
     if (chid == -1) {
