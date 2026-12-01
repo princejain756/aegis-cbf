@@ -250,31 +250,33 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 
 ## Module 7: Reproducing All 7 Live QNX 8.0 Verification Gates (Gates 1, 2, 3, 4, 4b, 5, and 5b)
 
-From the repository root, verify all host invariants (12/12 C11 suites + 4-baseline OOD eval + WebSocket E2E + truthContract tests + `scripts/verify-evidence.sh` provenance audit):
+From the repository root, verify all host invariants (12/12 C11 suites + 4-baseline OOD eval + WebSocket E2E + truthContract tests + `scripts/verify-evidence.sh` provenance audit & negative tamper `--self-test`):
 ```bash
 ./scripts/verify-gates.sh --mode host
 ```
 
-Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the `/tmp/aegis-qemu` image, boot QEMU against `/tmp/aegis-qemu/output`, and execute all 7 named live QNX gates (Gates 1, 2, 3, 4, 4b, 5, and 5b; `scripts/verify-gates.sh --mode qnx` performs bounded serial readiness polling until `uname -a` confirms QNX 8.0):
+Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the `/tmp/aegis-qemu` image, verify built QNX ELF/IFS/disk artifacts, boot QEMU against `/tmp/aegis-qemu/output`, and execute all 7 named live QNX gates (Gates 1, 2, 3, 4, 4b, 5, and 5b; `scripts/verify-gates.sh --mode qnx` performs bounded serial readiness polling until `uname -a` confirms QNX 8.0):
 ```bash
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
 ./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
 (cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
+./scripts/verify-evidence.sh --qnx-artifacts --image-dir /tmp/aegis-qemu --policy /tmp/aegis-qemu/merged.secpol --strict-preboot-disk
 QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
-./scripts/verify-evidence.sh
+./scripts/verify-evidence.sh && ./scripts/verify-evidence.sh --self-test
 ```
 
-### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x11B09A76D1694`)
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1B222FECBE565`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x11B09A76D1694), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1B222FECBE565), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=1994 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=1997 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=1996 < 1997, +1 post-ack mode_stale_rejections[3]) verified
-[PASS] Gate 4b: Frame receipt (seq=2001 mode=0 epoch=5, lease=182ms) -> OS SIGSTOP (pid=352271, rc=0) -> LEASE_EXPIRED hold (+209ms, epoch 5 revoked, 0 mW confirmed) -> SIGCONT (rc=0, +25 resumed mode=0 proposals rejected while held)
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=2063 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=2067 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=2066 < 2067, +2 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (pre_seq=2071 final_seq=2072 mode=0 epoch=5, lease=185ms) -> OS SIGSTOP (pid=393237, rc=0) -> LEASE_EXPIRED hold (+205ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +24 resumed mode=0 proposals rejected while held)
 [PASS] Gate 5: SIGSEGV pid 757762 -> 831490, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=348179 was SIGSTOPped
-[PASS] verify-evidence: 22/22 public SHA-256 + 27/27 receipt digests + 3 telemetry snapshots matched unified boot_session=0x11B09A76D1694
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=376852 was SIGSTOPped
+[PASS] verify-evidence: 22/22 public SHA-256 + 30/30 receipt path->digest bindings + 3 exact-frame telemetry snapshots matched unified boot_session=0x1B222FECBE565
+[PASS] verify-evidence --self-test: 4/4 negative tamper tests rejected fail-closed
 ```
 
 **Final Self-Check Rubric:**
