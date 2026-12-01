@@ -499,7 +499,12 @@ test("Unresolved authority phases persist across re-arm timeout, withheld disarm
             ws.send(JSON.stringify({ gateway_error: "target_unavailable", cmd: "disarm" }));
             return;
           }
-          // 3rd disarm: issue genuine held ack on epoch 1
+          if (disarmAttempt === 3) {
+            // 3rd disarm: simulate gateway target_write_failed error
+            ws.send(JSON.stringify({ gateway_error: "target_write_failed", cmd: "disarm" }));
+            return;
+          }
+          // 4th disarm: issue genuine held ack on epoch 1
           state.prevEpoch = state.epoch;
           state.revokedEpoch = state.epoch;
           state.epoch = 1;
@@ -556,13 +561,31 @@ test("Unresolved authority phases persist across re-arm timeout, withheld disarm
     assert.equal(await disarmBtn.isDisabled(), false, "Disarm retry must remain enabled in DISARM_PENDING");
     assert.match((await disarmBtn.textContent()) || "", /Disarm pending \(retry\)/);
 
-    // 4) 2nd Disarm hits gateway target_unavailable -> AUTHORITY_UNCONFIRMED with error notice
+    // 4) 2nd Disarm hits gateway target_unavailable -> AUTHORITY_UNCONFIRMED with unified indicators/locks
+    await disarmBtn.click();
+    await page.waitForFunction(() => {
+      const cardEl = document.querySelector('[data-testid="authority-card"]');
+      const badge = document.querySelector('[data-testid="header-epoch-badge"]');
+      const readiness = document.querySelector('[data-testid="readiness-label"]');
+      const parkBtn = document.querySelector('[data-testid="park-safe-btn"]');
+      return (
+        cardEl?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        (cardEl?.textContent || "").includes("target_unavailable") &&
+        (cardEl?.textContent || "").includes("Authority unconfirmed") &&
+        (badge?.textContent || "") === "E0 UNCONFIRMED" &&
+        (readiness?.textContent || "") === "Awaiting confirmation" &&
+        Boolean(parkBtn?.hasAttribute("disabled"))
+      );
+    }, undefined, { timeout: 2000 });
+    assert.equal(await disarmBtn.isDisabled(), false);
+
+    // 4b) 3rd Disarm hits gateway target_write_failed -> stays AUTHORITY_UNCONFIRMED with error notice
     await disarmBtn.click();
     await page.waitForFunction(() => {
       const cardEl = document.querySelector('[data-testid="authority-card"]');
       return (
         cardEl?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
-        (cardEl?.textContent || "").includes("target_unavailable")
+        (cardEl?.textContent || "").includes("target_write_failed")
       );
     }, undefined, { timeout: 2000 });
     assert.equal(await disarmBtn.isDisabled(), false);
@@ -595,6 +618,144 @@ test("Unresolved authority phases persist across re-arm timeout, withheld disarm
       return badge.includes("E1 HELD") && phase === "HELD_CONFIRMED";
     }, undefined, { timeout: 3000 });
     await rearmBtn.waitFor({ state: "visible", timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Uncorrelated rearm_rejections_count increment retains disarm in AUTHORITY_UNCONFIRMED until correlated grant or hold", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: true,
+    epoch: 0,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 1,
+    elapsedMs: 1000,
+    ticks: 10,
+    seq: 500,
+    heldSeq: 500,
+    reqId: "",
+    rearmRejections: 0,
+  };
+  let timer = null;
+  let pushFn = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      pushFn = () => {
+        try {
+          const pkt = makePacket(state);
+          pkt.rearm_rejections_count = state.rearmRejections;
+          ws.send(JSON.stringify(pkt));
+        } catch {}
+      };
+      pushFn();
+      timer = setInterval(pushFn, 40);
+
+      ws.onMessage((msg) => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(String(msg));
+        } catch {
+          return;
+        }
+        if (parsed.cmd === "rearm") {
+          // Do not correlate this request_id; next step simulates an unrelated cumulative rejection bump
+          return;
+        }
+      });
+
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    const card = page.locator('[data-testid="authority-card"]');
+    const rearmBtn = page.locator('[data-testid="rearm-button"]');
+    const disarmBtn = page.locator('[data-testid="disarm-button"]');
+    const parkBtn = page.locator('[data-testid="park-safe-btn"]');
+    await rearmBtn.waitFor({ state: "visible", timeout: 10000 });
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="rearm-button"]');
+      return b && !b.hasAttribute("disabled");
+    });
+
+    // 1) Hold rearm into REARM_PENDING and check unified presentation
+    const box = await rearmBtn.boundingBox();
+    assert.ok(box, "Missing rearm-button bounding box");
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await disarmBtn.waitFor({ state: "visible", timeout: 5000 });
+    await page.mouse.up();
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const h = document.querySelector('[data-testid="header-epoch-badge"]');
+      const r = document.querySelector('[data-testid="readiness-label"]');
+      return (
+        c?.getAttribute("data-authority-phase") === "REARM_PENDING" &&
+        (h?.textContent || "") === "E0 RE-ARM PENDING" &&
+        (c?.textContent || "").includes("Re-arm pending") &&
+        (r?.textContent || "") === "Re-arm pending"
+      );
+    }, undefined, { timeout: 3000 });
+    assert.equal(await parkBtn.isDisabled(), true);
+    assert.equal(await disarmBtn.isDisabled(), false);
+
+    // 2) Inject uncorrelated rearm_rejections_count increment at epoch=0 -> MUST stay unresolved in AUTHORITY_UNCONFIRMED
+    state.rearmRejections = 1;
+    state.eventSeq += 1;
+    pushFn();
+
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const h = document.querySelector('[data-testid="header-epoch-badge"]');
+      const r = document.querySelector('[data-testid="readiness-label"]');
+      return (
+        c?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        (h?.textContent || "") === "E0 UNCONFIRMED" &&
+        (r?.textContent || "") === "Awaiting confirmation" &&
+        (c?.textContent || "").includes("Uncorrelated re-arm rejection observed")
+      );
+    }, undefined, { timeout: 3000 });
+    await page.waitForTimeout(160);
+    assert.equal(await card.getAttribute("data-authority-phase"), "AUTHORITY_UNCONFIRMED");
+    assert.equal(await rearmBtn.count(), 0, "Uncorrelated rejection must NOT unmount Disarm or mount Re-arm");
+    assert.equal(await parkBtn.isDisabled(), true);
+    assert.equal(await disarmBtn.isDisabled(), false);
+
+    // 3) Delayed active grant on epoch=1 -> transitions cleanly to ACTIVE_CONFIRMED
+    state.prevEpoch = 0;
+    state.epoch = 1;
+    state.inhibited = false;
+    state.eventSeq += 1;
+    pushFn();
+
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const h = document.querySelector('[data-testid="header-epoch-badge"]');
+      const d = document.querySelector('[data-testid="disarm-button"]');
+      const p = document.querySelector('[data-testid="park-safe-btn"]');
+      return (
+        c?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED" &&
+        (h?.textContent || "") === "EPOCH 1 ACTIVE" &&
+        (d?.textContent || "").includes("Disarm stage & laser") &&
+        p &&
+        !p.hasAttribute("disabled")
+      );
+    }, undefined, { timeout: 3000 });
   } finally {
     if (timer) clearInterval(timer);
     await browser.close();

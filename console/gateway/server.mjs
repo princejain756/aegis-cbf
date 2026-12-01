@@ -132,6 +132,7 @@ export function startGateway(opts = {}) {
   const readOnly = opts.readOnly ?? READONLY_MODE;
   const allowEmptyOrigin = opts.allowEmptyOrigin ?? ALLOW_NONBROWSER_WS;
   const operatorToken = opts.operatorToken ?? OPERATOR_TOKEN;
+  const createConnection = opts.createConnection ?? net.createConnection;
 
   const wss = new WebSocketServer({
     host: "127.0.0.1",
@@ -150,7 +151,6 @@ export function startGateway(opts = {}) {
   });
 
   let tcpSock = null;
-  let tcpBuf = "";
   let reconnectTimer = null;
   let closed = false;
 
@@ -164,7 +164,8 @@ export function startGateway(opts = {}) {
 
   function connectTarget() {
     if (closed || tcpSock) return;
-    const sock = net.createConnection({ host: targetHost, port: targetPort });
+    const sock = createConnection({ host: targetHost, port: targetPort });
+    let tcpBuf = "";
     tcpSock = sock;
 
     sock.on("connect", () => {
@@ -172,6 +173,7 @@ export function startGateway(opts = {}) {
     });
 
     sock.on("data", (chunk) => {
+      if (tcpSock !== sock) return;
       tcpBuf += chunk.toString("utf8");
       let nl = tcpBuf.indexOf("\n");
       while (nl !== -1) {
@@ -183,6 +185,7 @@ export function startGateway(opts = {}) {
     });
 
     const cleanup = () => {
+      tcpBuf = "";
       if (tcpSock === sock) tcpSock = null;
       if (!closed && !reconnectTimer) {
         reconnectTimer = setTimeout(() => {

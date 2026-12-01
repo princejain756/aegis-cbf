@@ -7,7 +7,7 @@ import { AuthorityCard } from "./components/AuthorityCard";
 import { ChaosDock } from "./components/ChaosDock";
 import { TraceDrawer, type VerificationMilestones } from "./components/TraceDrawer";
 import { applyThemeWithoutFreeze } from "./lib/displayLabels";
-import { classifySource, formatHeaderEpoch } from "./lib/truthContract";
+import { classifySource, resolveAuthorityPresentation } from "./lib/truthContract";
 
 const EMPTY_MILESTONES: VerificationMilestones = {
   armed: false,
@@ -82,6 +82,11 @@ export function App() {
   };
 
   const sourceInfo = classifySource(snapshot);
+  const headerPresentation = resolveAuthorityPresentation({
+    snapshot,
+    freshness,
+    authorityPhase,
+  });
 
   return (
     <div className="w-screen h-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-ink)] flex flex-col">
@@ -136,14 +141,16 @@ export function App() {
           <span
             data-testid="header-epoch-badge"
             className={`hidden lg:inline-flex items-center rounded border px-2 py-0.5 numeral text-[12px] font-medium whitespace-nowrap ${
-              freshness !== "fresh" || !snapshot
+              headerPresentation.headerBadgeTone === "muted"
                 ? "border-[var(--border-line)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
-                : snapshot.motion_mode === "MOTION_INHIBITED"
-                  ? "border-[#DC2626]/65 bg-[#DC2626]/12 text-[#991B1B] dark:border-[#F87171]/65 dark:bg-[#DC2626]/20 dark:text-[#FCA5A5] font-semibold"
-                  : "border-[#0F5E54]/40 bg-[#0F5E54]/10 text-[#0F5E54] dark:border-[#67C4B4]/45 dark:bg-[#67C4B4]/12 dark:text-[#67C4B4]"
+                : headerPresentation.headerBadgeTone === "amber"
+                  ? "border-[#D97706]/55 bg-[#F59E0B]/14 text-[#92400E] dark:border-[#F5B942]/60 dark:bg-[#F59E0B]/20 dark:text-[#FCD34D] font-semibold"
+                  : headerPresentation.headerBadgeTone === "fault"
+                    ? "border-[#DC2626]/65 bg-[#DC2626]/12 text-[#991B1B] dark:border-[#F87171]/65 dark:bg-[#DC2626]/20 dark:text-[#FCA5A5] font-semibold"
+                    : "border-[#0F5E54]/40 bg-[#0F5E54]/10 text-[#0F5E54] dark:border-[#67C4B4]/45 dark:bg-[#67C4B4]/12 dark:text-[#67C4B4]"
             }`}
           >
-            {formatHeaderEpoch(snapshot, freshness)}
+            {headerPresentation.headerEpochText}
           </span>
           <button
             type="button"

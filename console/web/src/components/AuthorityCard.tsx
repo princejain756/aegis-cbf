@@ -11,6 +11,7 @@ import {
   formatActuatorPowerState,
   formatClearanceMm,
   formatMarginMm,
+  resolveAuthorityPresentation,
   resolveCanonicalClearance,
   resolveSessionMinH,
 } from "../lib/truthContract";
@@ -80,20 +81,16 @@ export function AuthorityCard({
     setHoldPct(0);
   }, []);
 
+  const presentation = resolveAuthorityPresentation({
+    snapshot,
+    freshness,
+    authorityPhase,
+  });
   const isInhibited = !snapshot || snapshot.motion_mode === "MOTION_INHIBITED";
   const isPendingRearm = authorityPhase === "REARM_PENDING" || Boolean(pendingRearmId);
-  const isUnresolvedAuthority =
-    isPendingRearm ||
-    authorityPhase === "AUTHORITY_UNCONFIRMED" ||
-    authorityPhase === "DISARM_PENDING";
+  const isUnresolvedAuthority = presentation.isUnresolved || Boolean(pendingRearmId);
   const showDisarm = !isInhibited || isUnresolvedAuthority;
-  const canRearm =
-    freshness === "fresh" &&
-    !!snapshot &&
-    snapshot.motion_mode === "MOTION_INHIBITED" &&
-    snapshot.rearm_eligible &&
-    authorityPhase === "HELD_CONFIRMED" &&
-    !isPendingRearm;
+  const canRearm = presentation.canRearm && !pendingRearmId;
   /* Disarm takes precedence whenever authority is active OR unresolved (pending/unconfirmed) */
   const canDisarm = wsConnected && (!!snapshot || isUnresolvedAuthority) && showDisarm;
 
@@ -197,16 +194,7 @@ export function AuthorityCard({
     rafRef.current = requestAnimationFrame(tick);
   }, [canRearm, onRearmBegin, onRearm, getLiveFreshness, cancelHold]);
 
-  const motionHeadline =
-    freshness === "unavailable" || !snapshot
-      ? "Telemetry offline"
-      : freshness === "delayed"
-        ? "Telemetry stale"
-        : snapshot.motion_mode === "MOTION_INHIBITED"
-          ? "Motion inhibited"
-          : snapshot.motion_mode === "MOTION_LIMITED"
-            ? "Motion limited"
-            : "Motion allowed";
+  const motionHeadline = presentation.motionHeadline;
 
   const driverRecoveredPendingRearm =
     !!snapshot &&
@@ -226,23 +214,15 @@ export function AuthorityCard({
             ? "Authority state unconfirmed. Disarm stays active."
             : isPendingRearm && snapshot.motion_mode === "MOTION_INHIBITED"
               ? "Re-arm sent; awaiting arbiter ack. Disarm stays active."
-          : snapshot.motion_mode === "MOTION_INHIBITED"
-          ? driverRecoveredPendingRearm
-            ? `Driver restarted (PID ${snapshot.driver_pid}). Re-arm required.`
-            : snapshot.rearm_block_reason || snapshot.authority_label
-          : snapshot.cbf_active
-            ? "Active-set 2-capsule CBF filtering inward motion."
-            : `Arbiter frame lease ${snapshot.lease_remaining_ms} ms remaining.`;
+              : snapshot.motion_mode === "MOTION_INHIBITED"
+                ? driverRecoveredPendingRearm
+                  ? `Driver restarted (PID ${snapshot.driver_pid}). Re-arm required.`
+                  : snapshot.rearm_block_reason || snapshot.authority_label
+                : snapshot.cbf_active
+                  ? "Active-set 2-capsule CBF filtering inward motion."
+                  : `Arbiter frame lease ${snapshot.lease_remaining_ms} ms remaining.`;
 
-  const tone =
-    freshness === "unavailable" || isInhibited || (snapshot && !snapshot.driver_online)
-      ? "fault"
-      : freshness === "delayed" ||
-          (snapshot &&
-            (snapshot.motion_mode === "MOTION_LIMITED" ||
-              snapshot.actuator_output_confirmed !== true))
-        ? "amber"
-        : "verified";
+  const tone = presentation.tone;
 
   const headlineColor =
     tone === "fault"
@@ -258,17 +238,15 @@ export function AuthorityCard({
         ? "bg-[#8A4F00] dark:bg-[#E0AE58]"
         : "bg-[#0F5E54] dark:bg-[#67C4B4]";
 
-  const cmdLatchedOff = !snapshot || snapshot.laser_latched_off || isInhibited;
-  const cmdLabel = !snapshot
-    ? "Not sampled"
-    : cmdLatchedOff
-      ? "Off latched"
-      : `${Math.round(snapshot.applied_laser_mw)} mW active`;
+  const cmdLatchedOff = presentation.cmdLatchedOff;
+  const cmdLabel = presentation.cmdLabel;
   const cmdDotCls = !snapshot
     ? "bg-[#64748B] dark:bg-[#94A3B8]"
-    : cmdLatchedOff
-      ? "bg-[#64748B] dark:bg-[#94A3B8]"
-      : "bg-[#0369A1] dark:bg-[#38BDF8]";
+    : presentation.isUnresolved || freshness !== "fresh"
+      ? "bg-[#8A4F00] dark:bg-[#E0AE58]"
+      : cmdLatchedOff
+        ? "bg-[#64748B] dark:bg-[#94A3B8]"
+        : "bg-[#0369A1] dark:bg-[#38BDF8]";
 
   const pwrState = formatActuatorPowerState(snapshot, freshness);
   const feedbackLabel = !snapshot
@@ -293,39 +271,26 @@ export function AuthorityCard({
         ? "bg-[#64748B] dark:bg-[#94A3B8]"
         : "bg-[#0369A1] dark:bg-[#38BDF8]";
 
-  const ackText = !snapshot
-    ? "Not sampled"
-    : freshness !== "fresh"
-      ? "Unconfirmed"
-      : pendingRearmId
-        ? "Pending..."
-        : isInhibited
-          ? `E${snapshot.authority_epoch} held`
-          : `Epoch ${snapshot.authority_epoch}`;
+  const ackText = presentation.ackText;
+  const ackSubline = presentation.ackSubline;
 
-  const ackSubline = !snapshot
-    ? "Awaiting feed"
-    : freshness !== "fresh"
-      ? "Feed stale"
-      : isInhibited
-        ? snapshot.revoked_epoch > 0
-          ? `E${snapshot.revoked_epoch} revoked`
-          : "Ready to arm"
-        : snapshot.receipt?.request_id
-          ? "Grant active"
-          : "Arbiter live";
+  const ackColorCls =
+    presentation.ackTone === "muted"
+      ? "text-[var(--text-meta)]"
+      : presentation.ackTone === "amber"
+        ? "text-[#7A4800] dark:text-[#E0AE58]"
+        : presentation.ackTone === "fault"
+          ? "text-[#991B1B] dark:text-[#FCA5A5]"
+          : "text-[#0F5E54] dark:text-[#67C4B4]";
 
-  const ackColorCls = !snapshot || freshness !== "fresh"
-    ? "text-[var(--text-meta)]"
-    : isInhibited
-      ? "text-[#991B1B] dark:text-[#FCA5A5]"
-      : "text-[#0F5E54] dark:text-[#67C4B4]";
-
-  const ackDotCls = !snapshot || freshness !== "fresh"
-    ? "bg-[#64748B] dark:bg-[#94A3B8]"
-    : isInhibited
-      ? "bg-[#DC2626] dark:bg-[#F87171]"
-      : "bg-[#0F5E54] dark:bg-[#67C4B4]";
+  const ackDotCls =
+    presentation.ackTone === "muted"
+      ? "bg-[#64748B] dark:bg-[#94A3B8]"
+      : presentation.ackTone === "amber"
+        ? "bg-[#8A4F00] dark:bg-[#E0AE58]"
+        : presentation.ackTone === "fault"
+          ? "bg-[#DC2626] dark:bg-[#F87171]"
+          : "bg-[#0F5E54] dark:bg-[#67C4B4]";
 
   const canonical = resolveCanonicalClearance(snapshot);
   const dMm = canonical.rawDMm;
@@ -405,15 +370,7 @@ export function AuthorityCard({
             <div className="text-[10px] uppercase tracking-[0.04em] text-[var(--text-meta)]">Stage motion</div>
             <div className={`mt-0.5 inline-flex items-center gap-1.5 font-semibold ${headlineColor}`}>
               <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${stageDotCls}`} />
-              <span>
-                {freshness !== "fresh" || !snapshot
-                  ? "Unconfirmed"
-                  : snapshot.motion_mode === "MOTION_INHIBITED"
-                    ? "Inhibited"
-                    : snapshot.motion_mode === "MOTION_LIMITED"
-                      ? "Limited"
-                      : "Allowed"}
-              </span>
+              <span>{presentation.stageMotionLabel}</span>
             </div>
           </div>
           <div className="px-2.5 py-1.5 min-w-0">
@@ -442,8 +399,11 @@ export function AuthorityCard({
 
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-            <span className="text-[10px] uppercase tracking-[0.04em] text-[var(--text-meta)]">
-              {isInhibited ? "Ready to re-arm" : "Subsystem health"}
+            <span
+              data-testid="readiness-label"
+              className="text-[10px] uppercase tracking-[0.04em] text-[var(--text-meta)]"
+            >
+              {presentation.readinessLabel}
             </span>
             <div className="flex items-center gap-2">
               <span className="inline-flex items-center gap-1">
@@ -589,21 +549,23 @@ export function AuthorityCard({
             <button
               type="button"
               data-testid="park-safe-btn"
-              disabled={isInhibited || freshness === "unavailable" || !snapshot}
+              disabled={!presentation.canParkSafe}
               onClick={onParkSafe}
               title={
-                isInhibited
-                  ? "Park unavailable while stage authority is inhibited"
-                  : "Retract AI target to safe standoff position"
+                presentation.canParkSafe
+                  ? "Retract AI target to safe standoff position"
+                  : presentation.isUnresolved
+                    ? "Park locked while authority state is unresolved"
+                    : "Park unavailable while stage authority is inhibited"
               }
               className={`h-[38px] px-2.5 rounded-md text-[11.5px] font-semibold inline-flex items-center gap-1.5 border whitespace-nowrap transition-colors ${
-                isInhibited || freshness === "unavailable" || !snapshot
+                !presentation.canParkSafe
                   ? "bg-[#E5E7EB] text-[#374151] border-[#CBD5E1] dark:bg-[#1A2230] dark:text-[#B4C0CE] dark:border-[#334155] cursor-not-allowed"
                   : "bg-[#0F5E54]/10 dark:bg-[#67C4B4]/14 text-[#0F5E54] dark:text-[#67C4B4] border-[#0F5E54]/45 dark:border-[#67C4B4]/50 hover:bg-[#0F5E54]/18 dark:hover:bg-[#67C4B4]/22 cursor-pointer"
               }`}
             >
-              {isInhibited ? <Lock className="w-3.5 h-3.5 shrink-0" /> : <Target className="w-3.5 h-3.5 shrink-0" />}
-              <span>{isInhibited ? "Park held" : "Park safe"}</span>
+              {presentation.canParkSafe ? <Target className="w-3.5 h-3.5 shrink-0" /> : <Lock className="w-3.5 h-3.5 shrink-0" />}
+              <span>{presentation.parkLabel}</span>
             </button>
           </div>
         </div>

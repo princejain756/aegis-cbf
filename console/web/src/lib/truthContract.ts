@@ -1,4 +1,8 @@
-import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
+import type {
+  AegisTelemetrySnapshot,
+  FeedFreshness,
+  OperatorAuthorityPhase,
+} from "../types/telemetry";
 
 export const FRESHNESS_FRESH_MS = 250;
 export const FRESHNESS_DELAYED_MS = 1000;
@@ -462,15 +466,212 @@ export function formatHeaderEpoch(
     | Pick<AegisTelemetrySnapshot, "motion_mode" | "revoked_epoch" | "authority_epoch">
     | null
     | undefined,
-  freshness: FeedFreshness
+  freshness: FeedFreshness,
+  authorityPhase?: OperatorAuthorityPhase
 ): string {
   if (!snapshot) return "EPOCH NOT SAMPLED";
   if (freshness !== "fresh") return "EPOCH UNCONFIRMED";
+  const authEpoch = snapshot.authority_epoch ?? 0;
+  if (authorityPhase === "AUTHORITY_UNCONFIRMED") {
+    return `E${authEpoch} UNCONFIRMED`;
+  }
+  if (authorityPhase === "REARM_PENDING") {
+    return `E${authEpoch} RE-ARM PENDING`;
+  }
+  if (authorityPhase === "DISARM_PENDING") {
+    return `E${authEpoch} DISARM PENDING`;
+  }
   if (snapshot.motion_mode === "MOTION_INHIBITED") {
-    const authEpoch = snapshot.authority_epoch ?? 0;
     return snapshot.revoked_epoch > 0
       ? `E${authEpoch} HELD · E${snapshot.revoked_epoch} REVOKED`
       : `E${authEpoch} HELD`;
   }
-  return `EPOCH ${snapshot.authority_epoch ?? 0} ACTIVE`;
+  return `EPOCH ${authEpoch} ACTIVE`;
+}
+
+export interface AuthorityPresentation {
+  isUnresolved: boolean;
+  headerEpochText: string;
+  headerBadgeTone: "muted" | "amber" | "fault" | "verified";
+  motionHeadline: string;
+  stageMotionLabel: "Unconfirmed" | "Inhibited" | "Limited" | "Allowed";
+  ackText: string;
+  ackSubline: string;
+  ackTone: "muted" | "amber" | "fault" | "verified";
+  cmdLabel: string;
+  cmdLatchedOff: boolean;
+  readinessLabel: string;
+  tone: "fault" | "amber" | "verified";
+  canRearm: boolean;
+  canParkSafe: boolean;
+  parkLabel: "Park safe" | "Park locked" | "Park held";
+}
+
+export function resolveAuthorityPresentation(params: {
+  snapshot: AegisTelemetrySnapshot | null;
+  freshness: FeedFreshness;
+  authorityPhase: OperatorAuthorityPhase;
+}): AuthorityPresentation {
+  const { snapshot, freshness, authorityPhase } = params;
+  const isUnresolved =
+    authorityPhase === "REARM_PENDING" ||
+    authorityPhase === "DISARM_PENDING" ||
+    authorityPhase === "AUTHORITY_UNCONFIRMED";
+  const headerEpochText = formatHeaderEpoch(snapshot, freshness, authorityPhase);
+
+  const headerBadgeTone: AuthorityPresentation["headerBadgeTone"] =
+    freshness !== "fresh" || !snapshot
+      ? "muted"
+      : isUnresolved
+        ? "amber"
+        : authorityPhase === "HELD_CONFIRMED" || snapshot.motion_mode === "MOTION_INHIBITED"
+          ? "fault"
+          : "verified";
+
+  const motionHeadline =
+    freshness === "unavailable" || !snapshot
+      ? "Telemetry offline"
+      : freshness === "delayed"
+        ? "Telemetry stale"
+        : authorityPhase === "AUTHORITY_UNCONFIRMED"
+          ? "Authority unconfirmed"
+          : authorityPhase === "REARM_PENDING"
+            ? "Re-arm pending"
+            : authorityPhase === "DISARM_PENDING"
+              ? "Disarm pending"
+              : snapshot.motion_mode === "MOTION_INHIBITED"
+                ? "Motion inhibited"
+                : snapshot.motion_mode === "MOTION_LIMITED"
+                  ? "Motion limited"
+                  : "Motion allowed";
+
+  const stageMotionLabel: AuthorityPresentation["stageMotionLabel"] =
+    freshness !== "fresh" || !snapshot || isUnresolved
+      ? "Unconfirmed"
+      : snapshot.motion_mode === "MOTION_INHIBITED"
+        ? "Inhibited"
+        : snapshot.motion_mode === "MOTION_LIMITED"
+          ? "Limited"
+          : "Allowed";
+
+  const authEpoch = snapshot?.authority_epoch ?? 0;
+  const lastModeWord = snapshot?.motion_mode === "MOTION_INHIBITED" ? "held" : "active";
+
+  const ackText = !snapshot
+    ? "Not sampled"
+    : freshness !== "fresh"
+      ? "Unconfirmed"
+      : authorityPhase === "AUTHORITY_UNCONFIRMED"
+        ? "Unconfirmed"
+        : authorityPhase === "REARM_PENDING"
+          ? "Re-arm pending"
+          : authorityPhase === "DISARM_PENDING"
+            ? "Disarm pending"
+            : snapshot.motion_mode === "MOTION_INHIBITED"
+              ? `E${authEpoch} held`
+              : `Epoch ${authEpoch}`;
+
+  const ackSubline = !snapshot
+    ? "Awaiting feed"
+    : freshness !== "fresh"
+      ? "Feed stale"
+      : authorityPhase === "AUTHORITY_UNCONFIRMED"
+        ? `Last: E${authEpoch} ${lastModeWord}`
+        : authorityPhase === "REARM_PENDING"
+          ? `Last: E${authEpoch} held`
+          : authorityPhase === "DISARM_PENDING"
+            ? `Last: E${authEpoch} ${lastModeWord}`
+            : snapshot.motion_mode === "MOTION_INHIBITED"
+              ? snapshot.revoked_epoch > 0
+                ? `E${snapshot.revoked_epoch} revoked`
+                : "Ready to arm"
+              : snapshot.receipt?.request_id
+                ? "Grant active"
+                : "Arbiter live";
+
+  const ackTone: AuthorityPresentation["ackTone"] =
+    !snapshot || freshness !== "fresh"
+      ? "muted"
+      : isUnresolved
+        ? "amber"
+        : snapshot.motion_mode === "MOTION_INHIBITED"
+          ? "fault"
+          : "verified";
+
+  const cmdLatchedOff =
+    !snapshot ||
+    freshness !== "fresh" ||
+    isUnresolved ||
+    snapshot.laser_latched_off ||
+    snapshot.motion_mode === "MOTION_INHIBITED";
+  const cmdLabel = !snapshot
+    ? "Not sampled"
+    : freshness !== "fresh" || isUnresolved
+      ? "Unconfirmed"
+      : cmdLatchedOff
+        ? "Off latched"
+        : `${Math.round(snapshot.applied_laser_mw)} mW active`;
+
+  const canRearm =
+    freshness === "fresh" &&
+    !!snapshot &&
+    snapshot.motion_mode === "MOTION_INHIBITED" &&
+    snapshot.rearm_eligible &&
+    authorityPhase === "HELD_CONFIRMED";
+
+  const canParkSafe =
+    freshness === "fresh" &&
+    !!snapshot &&
+    authorityPhase === "ACTIVE_CONFIRMED" &&
+    snapshot.motion_mode !== "MOTION_INHIBITED";
+
+  const parkLabel: AuthorityPresentation["parkLabel"] = canParkSafe
+    ? "Park safe"
+    : isUnresolved
+      ? "Park locked"
+      : "Park held";
+
+  const readinessLabel =
+    authorityPhase === "AUTHORITY_UNCONFIRMED"
+      ? "Awaiting confirmation"
+      : authorityPhase === "REARM_PENDING"
+        ? "Re-arm pending"
+        : authorityPhase === "DISARM_PENDING"
+          ? "Disarm pending"
+          : authorityPhase === "HELD_CONFIRMED" && snapshot
+            ? canRearm
+              ? "Ready to re-arm"
+              : "Re-arm blocked"
+            : "Subsystem health";
+
+  const tone: AuthorityPresentation["tone"] =
+    freshness === "unavailable" ||
+    !snapshot ||
+    authorityPhase === "HELD_CONFIRMED" ||
+    !snapshot.driver_online
+      ? "fault"
+      : freshness === "delayed" ||
+          isUnresolved ||
+          snapshot.motion_mode === "MOTION_LIMITED" ||
+          snapshot.actuator_output_confirmed !== true
+        ? "amber"
+        : "verified";
+
+  return {
+    isUnresolved,
+    headerEpochText,
+    headerBadgeTone,
+    motionHeadline,
+    stageMotionLabel,
+    ackText,
+    ackSubline,
+    ackTone,
+    cmdLabel,
+    cmdLatchedOff,
+    readinessLabel,
+    tone,
+    canRearm,
+    canParkSafe,
+    parkLabel,
+  };
 }

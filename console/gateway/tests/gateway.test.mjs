@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import net from "node:net";
 import test from "node:test";
 import { WebSocket } from "ws";
@@ -93,6 +94,120 @@ test("startGateway reports target_unavailable when upstream TCP target is discon
     });
 
     assert.equal(msg.gateway_error, "target_unavailable");
+    assert.equal(msg.cmd, "disarm");
+    ws.close();
+  } finally {
+    await wss.shutdown();
+  }
+});
+
+test("startGateway discards partial TCP frame fragments across upstream reconnects", async () => {
+  let connNum = 0;
+  const tcpServer = net.createServer((socket) => {
+    connNum += 1;
+    if (connNum === 1) {
+      socket.write('{"schema":2,"truncated":', () => {
+        socket.destroy();
+      });
+    } else {
+      socket.write('{"schema":2,"ok":true}\n');
+    }
+  });
+  await new Promise((resolve) => tcpServer.listen(0, "127.0.0.1", resolve));
+  const targetPort = tcpServer.address().port;
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const ws = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+
+    const msg = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for clean post-reconnect frame")), 4000);
+      ws.on("message", (buf) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(buf.toString("utf8")));
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.deepEqual(msg, { schema: 2, ok: true });
+    ws.close();
+  } finally {
+    await wss.shutdown();
+    await new Promise((resolve) => tcpServer.close(resolve));
+  }
+});
+
+test("startGateway reports target_write_failed on async upstream socket write error", async () => {
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+  };
+  stubSock.write = (_data, cb) => {
+    queueMicrotask(() => cb(new Error("EPIPE simulated")));
+    return false;
+  };
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const ws = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+
+    const msg = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for target_write_failed")), 4000);
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ cmd: "disarm" }));
+      });
+      ws.on("message", (buf) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(buf.toString("utf8")));
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.equal(msg.gateway_error, "target_write_failed");
     assert.equal(msg.cmd, "disarm");
     ws.close();
   } finally {

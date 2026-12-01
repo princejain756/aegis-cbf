@@ -16,6 +16,7 @@ import {
   isTelemetryGap,
   isValidEventRow,
   isValidTelemetryPacket,
+  resolveAuthorityPresentation,
   resolveCanonicalClearance,
   resolveSessionMinH,
   shouldAcceptBootSession,
@@ -297,6 +298,85 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 1, authority_epoch: 2 }, "fresh"), "E2 HELD · E1 REVOKED");
   assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 0, authority_epoch: 0 }, "fresh"), "E0 HELD");
   assert.equal(formatHeaderEpoch({ motion_mode: "MOTION_ALLOWED", revoked_epoch: 1, authority_epoch: 3 }, "fresh"), "EPOCH 3 ACTIVE");
+  assert.equal(
+    formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 0, authority_epoch: 0 }, "fresh", "AUTHORITY_UNCONFIRMED"),
+    "E0 UNCONFIRMED"
+  );
+  assert.equal(
+    formatHeaderEpoch({ motion_mode: "MOTION_INHIBITED", revoked_epoch: 0, authority_epoch: 0 }, "fresh", "REARM_PENDING"),
+    "E0 RE-ARM PENDING"
+  );
+  assert.equal(
+    formatHeaderEpoch({ motion_mode: "MOTION_ALLOWED", revoked_epoch: 0, authority_epoch: 1 }, "fresh", "DISARM_PENDING"),
+    "E1 DISARM PENDING"
+  );
+
+  const unconfirmedPres = resolveAuthorityPresentation({
+    snapshot: {
+      motion_mode: "MOTION_INHIBITED",
+      authority_epoch: 0,
+      revoked_epoch: 0,
+      rearm_eligible: true,
+      driver_online: true,
+      actuator_output_confirmed: true,
+      laser_latched_off: true,
+      applied_laser_mw: 0,
+      receipt: { request_id: "" },
+    },
+    freshness: "fresh",
+    authorityPhase: "AUTHORITY_UNCONFIRMED",
+  });
+  assert.equal(unconfirmedPres.motionHeadline, "Authority unconfirmed");
+  assert.equal(unconfirmedPres.stageMotionLabel, "Unconfirmed");
+  assert.equal(unconfirmedPres.ackText, "Unconfirmed");
+  assert.equal(unconfirmedPres.ackSubline, "Last: E0 held");
+  assert.equal(unconfirmedPres.cmdLabel, "Unconfirmed");
+  assert.equal(unconfirmedPres.readinessLabel, "Awaiting confirmation");
+  assert.equal(unconfirmedPres.canRearm, false);
+  assert.equal(unconfirmedPres.canParkSafe, false);
+  assert.equal(unconfirmedPres.parkLabel, "Park locked");
+
+  const rearmPendingPres = resolveAuthorityPresentation({
+    snapshot: {
+      motion_mode: "MOTION_INHIBITED",
+      authority_epoch: 0,
+      revoked_epoch: 0,
+      rearm_eligible: true,
+      driver_online: true,
+      actuator_output_confirmed: true,
+      laser_latched_off: true,
+      applied_laser_mw: 0,
+      receipt: { request_id: "" },
+    },
+    freshness: "fresh",
+    authorityPhase: "REARM_PENDING",
+  });
+  assert.equal(rearmPendingPres.motionHeadline, "Re-arm pending");
+  assert.equal(rearmPendingPres.readinessLabel, "Re-arm pending");
+  assert.equal(rearmPendingPres.canParkSafe, false);
+
+  const activePres = resolveAuthorityPresentation({
+    snapshot: {
+      motion_mode: "MOTION_ALLOWED",
+      authority_epoch: 1,
+      revoked_epoch: 0,
+      rearm_eligible: false,
+      driver_online: true,
+      actuator_output_confirmed: true,
+      laser_latched_off: false,
+      applied_laser_mw: 850,
+      receipt: { request_id: "req-1" },
+    },
+    freshness: "fresh",
+    authorityPhase: "ACTIVE_CONFIRMED",
+  });
+  assert.equal(activePres.motionHeadline, "Motion allowed");
+  assert.equal(activePres.stageMotionLabel, "Allowed");
+  assert.equal(activePres.ackText, "Epoch 1");
+  assert.equal(activePres.ackSubline, "Grant active");
+  assert.equal(activePres.cmdLabel, "850 mW active");
+  assert.equal(activePres.canParkSafe, true);
+  assert.equal(activePres.parkLabel, "Park safe");
 });
 
 test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {
@@ -312,6 +392,7 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
   assert.equal(authority.includes('key="rearm-cta"'), true);
   assert.equal(authority.includes("rearmGuard"), false);
   assert.equal(authority.includes("showDisarm"), true);
+  assert.equal(authority.includes("resolveAuthorityPresentation"), true);
   assert.equal(authority.includes("data-authority-phase={authorityPhase}"), true);
   assert.equal(authority.includes("Disarm / Cancel re-arm"), true);
   assert.equal(authority.includes("Disarm pending (retry)"), true);

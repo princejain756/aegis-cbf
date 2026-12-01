@@ -268,17 +268,15 @@ export function useAegisTelemetry() {
                 pendingRearmIdRef.current = null;
                 rearmBaselineRef.current = null;
                 setPendingRearmId(null);
-                setRearmNotice(data.rearm_block_reason || "Re-arm rejected by arbiter");
-                if (isHeldConfirmed) {
-                  setAuthorityPhaseSync("HELD_CONFIRMED");
-                } else {
-                  disarmBaselineRef.current = {
-                    bootSession: data.boot_session,
-                    minEpoch: data.authority_epoch,
-                    allowSameEpochHeldConfirm: true,
-                  };
-                  setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
-                }
+                disarmBaselineRef.current = {
+                  bootSession: data.boot_session,
+                  minEpoch: data.authority_epoch,
+                  allowSameEpochHeldConfirm: false,
+                };
+                setRearmNotice(
+                  "Uncorrelated re-arm rejection observed; authority state unconfirmed. Disarm stays active."
+                );
+                setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
               }
             } else if (phase === "DISARM_PENDING") {
               const base = disarmBaselineRef.current;
