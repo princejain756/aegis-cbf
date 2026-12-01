@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
+import type {
+  AegisTelemetrySnapshot,
+  FeedFreshness,
+  OperatorAuthorityPhase,
+} from "../types/telemetry";
 import { STAGE_CALIBRATION, sampleVesselBoundsAtXNorm } from "../lib/stageCalibration";
 import {
-  formatViewportStatus,
   formatViewportWitnessLabel,
+  resolveAuthorityPresentation,
   resolveCanonicalClearance,
 } from "../lib/truthContract";
 
@@ -11,6 +15,7 @@ interface SurgicalViewportProps {
   snapshot: AegisTelemetrySnapshot | null;
   trail: [number, number, number][];
   freshness: FeedFreshness;
+  authorityPhase: OperatorAuthorityPhase;
   theme: "light" | "dark";
   drawerOpen: boolean;
   onSetTarget: (x: number, y: number, z: number) => void;
@@ -124,6 +129,7 @@ export function SurgicalViewport({
   snapshot,
   trail,
   freshness,
+  authorityPhase,
   theme,
   drawerOpen,
   onSetTarget,
@@ -180,18 +186,20 @@ export function SurgicalViewport({
     };
   }, [size, drawerOpen]);
 
+  const presentation = resolveAuthorityPresentation({ snapshot, freshness, authorityPhase });
   const vesselR = snapshot?.carotid_radius_mm ?? 3.2;
   const tipMm = snapshot?.tip_pos_mm ?? [-9.5, 8.2, 1.2];
   const targetMm = snapshot?.intent_target_mm ?? [9.5, 6.2, 0.6];
   const canonicalClearance = useMemo(() => resolveCanonicalClearance(snapshot), [snapshot]);
   const signedDist = canonicalClearance.dMm;
-  const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
-  const cbfActive = !!snapshot?.cbf_active && !isInhibited;
+  const isInhibited = presentation.viewportMotionHeld;
+  const isConfirmedInhibited = !presentation.isUnresolved && freshness === "fresh" && snapshot?.motion_mode === "MOTION_INHIBITED";
+  const cbfActive = !!snapshot?.cbf_active && presentation.canDragTarget;
   const tipGhost =
     !snapshot ||
     !snapshot.driver_online ||
     freshness !== "fresh" ||
-    isInhibited ||
+    presentation.viewportMotionHeld ||
     snapshot.actuator_output_confirmed !== true;
 
   /* Pause physiological vessel pulse loop whenever motion/driver is held or offline */
@@ -610,8 +618,7 @@ export function SurgicalViewport({
       drawReticle(isDark ? "rgba(11, 14, 20, 0.72)" : "rgba(255, 255, 255, 0.85)", 3.0 * compact);
       drawReticle(intentColor, 1.6 * compact);
 
-      const tLabel =
-        isInhibited || snapshot?.planner_frozen ? "Planner target (held)" : "AI target (drag)";
+      const tLabel = presentation.viewportTargetLabel;
       ctx.font = `500 ${rect.vw < 820 ? 10 : 11}px "Geist Mono", ui-monospace, monospace`;
       const tw = ctx.measureText(tLabel).width;
       const targetPillW = tw + 14;
@@ -680,6 +687,7 @@ export function SurgicalViewport({
     rect,
     snapshot,
     freshness,
+    presentation.viewportTargetLabel,
     trail,
     vesselR,
     signedDist,
@@ -693,17 +701,21 @@ export function SurgicalViewport({
 
   const handlePointer = useCallback(
     (clientX: number, clientY: number) => {
+      if (!presentation.canDragTarget) return;
       const el = containerRef.current;
       if (!el) return;
       const box = el.getBoundingClientRect();
       const { xMm, yMm } = screenToMm(clientX, clientY, box, vesselR, rect);
       onSetTarget(xMm, yMm, targetMm[2]);
     },
-    [vesselR, rect, onSetTarget, targetMm]
+    [presentation.canDragTarget, vesselR, rect, onSetTarget, targetMm]
   );
 
   useEffect(() => {
-    if (!dragging) return;
+    if (!dragging || !presentation.canDragTarget) {
+      if (dragging) setDragging(false);
+      return;
+    }
     const onMove = (e: PointerEvent) => handlePointer(e.clientX, e.clientY);
     const onUp = () => setDragging(false);
     window.addEventListener("pointermove", onMove);
@@ -712,7 +724,7 @@ export function SurgicalViewport({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [dragging, handlePointer]);
+  }, [dragging, presentation.canDragTarget, handlePointer]);
 
   /* Tool physical positioning anchored strictly at calibrated micro-tip pixel (7, 410) */
   const toolRenderScale = clamp(rect.scale * 0.80, 0.38, 0.88);
@@ -734,17 +746,21 @@ export function SurgicalViewport({
       tabIndex={0}
       aria-label="Interactive surgical carotid workstation"
       onPointerDown={(e) => {
+        if (!presentation.canDragTarget) return;
         setDragging(true);
         handlePointer(e.clientX, e.clientY);
       }}
       onKeyDown={(e) => {
+        if (!presentation.canDragTarget) return;
         const step = 1.2;
         if (e.key === "ArrowLeft") onSetTarget(targetMm[0] - step, targetMm[1], targetMm[2]);
         if (e.key === "ArrowRight") onSetTarget(targetMm[0] + step, targetMm[1], targetMm[2]);
         if (e.key === "ArrowUp") onSetTarget(targetMm[0], targetMm[1] + step, targetMm[2]);
         if (e.key === "ArrowDown") onSetTarget(targetMm[0], targetMm[1] - step, targetMm[2]);
       }}
-      className={`relative w-full h-full min-w-0 overflow-hidden select-none cursor-crosshair focus:outline-none ${
+      className={`relative w-full h-full min-w-0 overflow-hidden select-none ${
+        presentation.canDragTarget ? "cursor-crosshair" : "cursor-default"
+      } focus:outline-none ${
         isDark ? "bg-[#090C11]" : "bg-[#ECECE7]"
       }`}
     >
@@ -835,6 +851,7 @@ export function SurgicalViewport({
       <canvas
         ref={canvasRef}
         data-testid="viewport-canvas"
+        data-target-label={presentation.viewportTargetLabel}
         className="pointer-events-none absolute inset-0 w-full h-full"
       />
 
@@ -845,10 +862,10 @@ export function SurgicalViewport({
       >
         <span>Telemetry schematic · 2-capsule + 28 mm shaft (illustrative media)</span>
         <span className="h-3 w-px bg-[var(--border-line)]" />
-        <span className="font-semibold text-[var(--text-ink)]">
-          {formatViewportStatus(snapshot, freshness) === "Live 30 Hz"
+        <span data-testid="viewport-status-text" className="font-semibold text-[var(--text-ink)]">
+          {presentation.viewportStatusText === "Live 30 Hz"
             ? "Live · 30 Hz loop"
-            : formatViewportStatus(snapshot, freshness)}
+            : presentation.viewportStatusText}
         </span>
       </div>
 
@@ -920,7 +937,7 @@ export function SurgicalViewport({
           />
           Contact
         </span>
-        {isInhibited && (
+        {isConfirmedInhibited && (
           <span className="inline-flex items-center gap-1 whitespace-nowrap">
             <span className="w-2.5 h-2.5 rounded-full border-2 border-[#A72D26] dark:border-[#F87171]" />
             Held

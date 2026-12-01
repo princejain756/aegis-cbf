@@ -209,8 +209,8 @@ function isFiniteNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
-function isNonNegNum(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+function isNonNegInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0;
 }
 
 function isVec3(v: unknown): v is [number, number, number] {
@@ -221,8 +221,8 @@ export function isValidEventRow(raw: unknown): boolean {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const ev = raw as Record<string, unknown>;
   return (
-    isNonNegNum(ev.seq) &&
-    isNonNegNum(ev.elapsed_ms) &&
+    isNonNegInt(ev.seq) &&
+    isNonNegInt(ev.elapsed_ms) &&
     typeof ev.source === "string" &&
     typeof ev.event === "string" &&
     typeof ev.outcome === "string" &&
@@ -347,7 +347,7 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
     return false;
   }
   if (
-    !isNonNegNum(obj.elapsed_ms) ||
+    !isNonNegInt(obj.elapsed_ms) ||
     !isFiniteNum(obj.signed_dist_mm) ||
     !isFiniteNum(obj.tip_clearance_mm) ||
     !isFiniteNum(obj.shaft_clearance_mm) ||
@@ -356,19 +356,25 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
     !isFiniteNum(obj.cbf_psi) ||
     !isFiniteNum(obj.carotid_radius_mm) ||
     obj.carotid_radius_mm <= 0 ||
-    !isNonNegNum(obj.applied_laser_mw) ||
-    !isNonNegNum(obj.authority_epoch) ||
-    !isNonNegNum(obj.revoked_epoch) ||
-    !isNonNegNum(obj.event_seq) ||
-    !isNonNegNum(obj.total_control_ticks) ||
-    !isNonNegNum(obj.lease_remaining_ms) ||
-    !isNonNegNum(obj.boundary_breaches_count) ||
-    !isNonNegNum(obj.cbf_projections_count) ||
-    !isNonNegNum(obj.driver_recoveries_count) ||
-    !isNonNegNum(obj.secpol_denials_count) ||
-    !isNonNegNum(obj.lost_encoder_steps) ||
-    !isNonNegNum(obj.ckpt_generation)
+    !isNonNegInt(obj.applied_laser_mw) ||
+    !isNonNegInt(obj.authority_epoch) ||
+    !isNonNegInt(obj.revoked_epoch) ||
+    !isNonNegInt(obj.event_seq) ||
+    !isNonNegInt(obj.total_control_ticks) ||
+    !isNonNegInt(obj.lease_remaining_ms) ||
+    !isNonNegInt(obj.boundary_breaches_count) ||
+    !isNonNegInt(obj.cbf_projections_count) ||
+    !isNonNegInt(obj.driver_recoveries_count) ||
+    !isNonNegInt(obj.secpol_denials_count) ||
+    !isNonNegInt(obj.rearm_rejections_count) ||
+    !isNonNegInt(obj.lost_encoder_steps) ||
+    !isNonNegInt(obj.last_planner_seq) ||
+    !isNonNegInt(obj.last_actuated_seq) ||
+    !isNonNegInt(obj.ckpt_generation)
   ) {
+    return false;
+  }
+  if ((obj.revoked_epoch as number) > (obj.authority_epoch as number)) {
     return false;
   }
   if (
@@ -406,15 +412,23 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
   }
   if (
     obj.planner_mode !== undefined &&
-    (!isNonNegNum(obj.planner_mode) || obj.planner_mode > 3)
+    (!isNonNegInt(obj.planner_mode) || obj.planner_mode > 3)
   ) {
     return false;
   }
   if (
-    (obj.planner_pid !== undefined && !isNonNegNum(obj.planner_pid)) ||
-    (obj.arbiter_pid !== undefined && !isNonNegNum(obj.arbiter_pid)) ||
-    (obj.driver_pid !== undefined && !isNonNegNum(obj.driver_pid)) ||
-    (obj.prev_driver_pid !== undefined && !isNonNegNum(obj.prev_driver_pid))
+    (obj.arbiter_role_denials_count !== undefined && !isNonNegInt(obj.arbiter_role_denials_count)) ||
+    (obj.stale_epochs_rejected !== undefined && !isNonNegInt(obj.stale_epochs_rejected)) ||
+    (obj.lease_expiries_count !== undefined && !isNonNegInt(obj.lease_expiries_count)) ||
+    (obj.planner_pid !== undefined && !isNonNegInt(obj.planner_pid)) ||
+    (obj.arbiter_pid !== undefined && !isNonNegInt(obj.arbiter_pid)) ||
+    (obj.driver_pid !== undefined && !isNonNegInt(obj.driver_pid)) ||
+    (obj.prev_driver_pid !== undefined && !isNonNegInt(obj.prev_driver_pid)) ||
+    (obj.edu_irq_count !== undefined && !isNonNegInt(obj.edu_irq_count)) ||
+    (obj.edu_irq_raised_count !== undefined && !isNonNegInt(obj.edu_irq_raised_count)) ||
+    (obj.edu_irq_handled_count !== undefined && !isNonNegInt(obj.edu_irq_handled_count)) ||
+    (obj.last_actuated_frame_epoch !== undefined && !isNonNegInt(obj.last_actuated_frame_epoch)) ||
+    (obj.invalid_mode_rejections !== undefined && !isNonNegInt(obj.invalid_mode_rejections))
   ) {
     return false;
   }
@@ -426,10 +440,22 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
   const r = obj.receipt as Record<string, unknown>;
   if (
     typeof r.request_id !== "string" ||
-    !isNonNegNum(r.prev_epoch) ||
-    !isNonNegNum(r.new_epoch) ||
-    !isNonNegNum(r.elapsed_ms)
+    !isNonNegInt(r.prev_epoch) ||
+    !isNonNegInt(r.new_epoch) ||
+    !isNonNegInt(r.elapsed_ms)
   ) {
+    return false;
+  }
+  if ((r.elapsed_ms as number) > (obj.elapsed_ms as number)) {
+    return false;
+  }
+  if ((r.new_epoch as number) > (obj.authority_epoch as number)) {
+    return false;
+  }
+  if ((r.new_epoch as number) > 0 && (r.prev_epoch as number) >= (r.new_epoch as number)) {
+    return false;
+  }
+  if ((r.new_epoch as number) === 0 && ((r.prev_epoch as number) !== 0 || r.request_id.length > 0)) {
     return false;
   }
   return true;
@@ -450,11 +476,15 @@ export function formatViewportStatus(
     | Pick<AegisTelemetrySnapshot, "driver_online" | "motion_mode" | "actuator_output_confirmed">
     | null
     | undefined,
-  freshness: FeedFreshness
+  freshness: FeedFreshness,
+  authorityPhase?: OperatorAuthorityPhase
 ): string {
   if (!snapshot) return "Not sampled";
   if (freshness === "unavailable") return "State unconfirmed";
   if (freshness === "delayed") return "Telemetry delayed";
+  if (authorityPhase === "AUTHORITY_UNCONFIRMED") return "Authority unconfirmed";
+  if (authorityPhase === "REARM_PENDING") return "Re-arm pending";
+  if (authorityPhase === "DISARM_PENDING") return "Disarm pending";
   if (!snapshot.driver_online) return "Driver offline";
   if (snapshot.motion_mode === "MOTION_INHIBITED") return "Hold active";
   if (snapshot.actuator_output_confirmed !== true) return "Output unconfirmed";
@@ -491,6 +521,9 @@ export function formatHeaderEpoch(
 
 export interface AuthorityPresentation {
   isUnresolved: boolean;
+  isStaleAuthority: boolean;
+  showDisarm: boolean;
+  disarmLabel: string;
   headerEpochText: string;
   headerBadgeTone: "muted" | "amber" | "fault" | "verified";
   motionHeadline: string;
@@ -505,6 +538,13 @@ export interface AuthorityPresentation {
   canRearm: boolean;
   canParkSafe: boolean;
   parkLabel: "Park safe" | "Park locked" | "Park held";
+  viewportStatusText: string;
+  canDragTarget: boolean;
+  viewportTargetLabel: string;
+  viewportMotionHeld: boolean;
+  drawerActiveEpochText: string;
+  drawerEpochChainHeading: string;
+  drawerCauseHeading: string;
 }
 
 export function resolveAuthorityPresentation(params: {
@@ -517,6 +557,7 @@ export function resolveAuthorityPresentation(params: {
     authorityPhase === "REARM_PENDING" ||
     authorityPhase === "DISARM_PENDING" ||
     authorityPhase === "AUTHORITY_UNCONFIRMED";
+  const isStaleAuthority = Boolean(snapshot) && freshness !== "fresh";
   const headerEpochText = formatHeaderEpoch(snapshot, freshness, authorityPhase);
 
   const headerBadgeTone: AuthorityPresentation["headerBadgeTone"] =
@@ -619,6 +660,21 @@ export function resolveAuthorityPresentation(params: {
     snapshot.rearm_eligible &&
     authorityPhase === "HELD_CONFIRMED";
 
+  const showDisarm = !snapshot
+    ? isUnresolved
+    : snapshot.motion_mode !== "MOTION_INHIBITED" || isUnresolved || freshness !== "fresh";
+
+  const disarmLabel =
+    authorityPhase === "DISARM_PENDING"
+      ? "Disarm pending (retry)"
+      : authorityPhase === "AUTHORITY_UNCONFIRMED"
+        ? "Disarm (state unconfirmed)"
+        : authorityPhase === "REARM_PENDING"
+          ? "Disarm / Cancel re-arm"
+          : freshness !== "fresh" && snapshot
+            ? "Disarm (telemetry stale)"
+            : "Disarm stage & laser";
+
   const canParkSafe =
     freshness === "fresh" &&
     !!snapshot &&
@@ -627,7 +683,7 @@ export function resolveAuthorityPresentation(params: {
 
   const parkLabel: AuthorityPresentation["parkLabel"] = canParkSafe
     ? "Park safe"
-    : isUnresolved
+    : isUnresolved || isStaleAuthority
       ? "Park locked"
       : "Park held";
 
@@ -638,11 +694,15 @@ export function resolveAuthorityPresentation(params: {
         ? "Re-arm pending"
         : authorityPhase === "DISARM_PENDING"
           ? "Disarm pending"
-          : authorityPhase === "HELD_CONFIRMED" && snapshot
-            ? canRearm
-              ? "Ready to re-arm"
-              : "Re-arm blocked"
-            : "Subsystem health";
+          : freshness !== "fresh" && snapshot
+            ? snapshot.motion_mode === "MOTION_INHIBITED"
+              ? "Last hold stale"
+              : "Telemetry stale"
+            : authorityPhase === "HELD_CONFIRMED" && snapshot
+              ? canRearm
+                ? "Ready to re-arm"
+                : "Re-arm blocked"
+              : "Subsystem health";
 
   const tone: AuthorityPresentation["tone"] =
     freshness === "unavailable" ||
@@ -657,8 +717,55 @@ export function resolveAuthorityPresentation(params: {
         ? "amber"
         : "verified";
 
+  const viewportStatusText = formatViewportStatus(snapshot, freshness, authorityPhase);
+  const canDragTarget =
+    freshness === "fresh" &&
+    !!snapshot &&
+    authorityPhase === "ACTIVE_CONFIRMED" &&
+    snapshot.motion_mode !== "MOTION_INHIBITED" &&
+    !snapshot.planner_frozen;
+  const viewportTargetLabel = !snapshot
+    ? "Target (not sampled)"
+    : freshness !== "fresh"
+      ? "Target (telemetry stale)"
+      : authorityPhase === "AUTHORITY_UNCONFIRMED"
+        ? "Target (unconfirmed)"
+        : authorityPhase === "REARM_PENDING" || authorityPhase === "DISARM_PENDING"
+          ? "Target (pending)"
+          : snapshot.motion_mode === "MOTION_INHIBITED" || snapshot.planner_frozen
+            ? "Planner target (held)"
+            : "AI target (drag)";
+  const viewportMotionHeld =
+    !snapshot ||
+    freshness !== "fresh" ||
+    isUnresolved ||
+    snapshot.motion_mode === "MOTION_INHIBITED";
+
+  const drawerActiveEpochText = !snapshot
+    ? "Not sampled"
+    : freshness !== "fresh"
+      ? `Unconfirmed (last: E${authEpoch} ${lastModeWord})`
+      : authorityPhase === "AUTHORITY_UNCONFIRMED"
+        ? `Unconfirmed (last: E${authEpoch} ${lastModeWord})`
+        : authorityPhase === "REARM_PENDING"
+          ? `Re-arm pending (last: E${authEpoch} held)`
+          : authorityPhase === "DISARM_PENDING"
+            ? `Disarm pending (last: E${authEpoch} ${lastModeWord})`
+            : snapshot.motion_mode === "MOTION_INHIBITED"
+              ? "None (Held)"
+              : `Epoch ${authEpoch}`;
+  const drawerEpochChainHeading =
+    freshness !== "fresh" || isUnresolved ? "Last observed epoch chain" : "Epoch chain";
+  const drawerCauseHeading =
+    freshness === "fresh" && !isUnresolved && snapshot?.motion_mode === "MOTION_INHIBITED"
+      ? "CAUSE OF INHIBIT"
+      : "LAST OBSERVED CAUSE";
+
   return {
     isUnresolved,
+    isStaleAuthority,
+    showDisarm,
+    disarmLabel,
     headerEpochText,
     headerBadgeTone,
     motionHeadline,
@@ -673,5 +780,12 @@ export function resolveAuthorityPresentation(params: {
     canRearm,
     canParkSafe,
     parkLabel,
+    viewportStatusText,
+    canDragTarget,
+    viewportTargetLabel,
+    viewportMotionHeld,
+    drawerActiveEpochText,
+    drawerEpochChainHeading,
+    drawerCauseHeading,
   };
 }

@@ -182,7 +182,13 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
     cbf_projections_count: 0,
     driver_recoveries_count: 0,
     secpol_denials_count: 0,
+    rearm_rejections_count: 0,
+    arbiter_role_denials_count: 0,
+    stale_epochs_rejected: 0,
+    lease_expiries_count: 0,
     lost_encoder_steps: 0,
+    last_planner_seq: 0,
+    last_actuated_seq: 0,
     ckpt_generation: 1,
     driver_online: true,
     actuator_output_confirmed: true,
@@ -238,6 +244,52 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   );
   assert.equal(isValidTelemetryPacket({ ...validPacket, active_branch: 2 }), false);
   assert.equal(isValidTelemetryPacket({ ...validPacket, planner_mode: 9 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, authority_epoch: 1.5 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, event_seq: 2.5 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, planner_mode: 1.5 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, rearm_rejections_count: "1" }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, rearm_rejections_count: 1.2 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, rearm_rejections_count: -1 }), false);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, revoked_epoch: 1, authority_epoch: 0 }), false);
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      authority_epoch: 1,
+      receipt: { request_id: "r1", prev_epoch: 0, new_epoch: 2, elapsed_ms: 100 },
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      authority_epoch: 2,
+      receipt: { request_id: "r1", prev_epoch: 2, new_epoch: 2, elapsed_ms: 100 },
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      receipt: { request_id: "unexpected", prev_epoch: 0, new_epoch: 0, elapsed_ms: 0 },
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      authority_epoch: 1,
+      elapsed_ms: 100,
+      receipt: { request_id: "r1", prev_epoch: 0, new_epoch: 1, elapsed_ms: 200 },
+    }),
+    false
+  );
+  assert.equal(
+    isValidTelemetryPacket({
+      ...validPacket,
+      events: [{ seq: 1.5, elapsed_ms: 10, source: "s", event: "E", outcome: "Ok", detail: "d" }],
+    }),
+    false
+  );
   assert.equal(isValidEventRow({ seq: 1, elapsed_ms: 10, source: "s", event: "E", outcome: "Ok", detail: "d" }), true);
   assert.equal(isValidTelemetryPacket({ ...validPacket, signed_dist_mm: 2.5, cbf_h_mm: 0.1 }), false);
 
@@ -335,6 +387,38 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(unconfirmedPres.canRearm, false);
   assert.equal(unconfirmedPres.canParkSafe, false);
   assert.equal(unconfirmedPres.parkLabel, "Park locked");
+  assert.equal(unconfirmedPres.showDisarm, true);
+  assert.equal(unconfirmedPres.disarmLabel, "Disarm (state unconfirmed)");
+  assert.equal(unconfirmedPres.viewportStatusText, "Authority unconfirmed");
+  assert.equal(unconfirmedPres.viewportTargetLabel, "Target (unconfirmed)");
+  assert.equal(unconfirmedPres.canDragTarget, false);
+  assert.equal(unconfirmedPres.drawerActiveEpochText, "Unconfirmed (last: E0 held)");
+  assert.equal(unconfirmedPres.drawerEpochChainHeading, "Last observed epoch chain");
+
+  const heldStalePres = resolveAuthorityPresentation({
+    snapshot: {
+      motion_mode: "MOTION_INHIBITED",
+      authority_epoch: 2,
+      revoked_epoch: 1,
+      rearm_eligible: true,
+      driver_online: true,
+      actuator_output_confirmed: true,
+      laser_latched_off: true,
+      applied_laser_mw: 0,
+      receipt: { request_id: "" },
+    },
+    freshness: "unavailable",
+    authorityPhase: "HELD_CONFIRMED",
+  });
+  assert.equal(heldStalePres.showDisarm, true);
+  assert.equal(heldStalePres.disarmLabel, "Disarm (telemetry stale)");
+  assert.equal(heldStalePres.readinessLabel, "Last hold stale");
+  assert.equal(heldStalePres.canRearm, false);
+  assert.equal(heldStalePres.viewportStatusText, "State unconfirmed");
+  assert.equal(heldStalePres.viewportTargetLabel, "Target (telemetry stale)");
+  assert.equal(heldStalePres.canDragTarget, false);
+  assert.equal(heldStalePres.drawerActiveEpochText, "Unconfirmed (last: E2 held)");
+  assert.equal(heldStalePres.drawerEpochChainHeading, "Last observed epoch chain");
 
   const rearmPendingPres = resolveAuthorityPresentation({
     snapshot: {
@@ -354,6 +438,31 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(rearmPendingPres.motionHeadline, "Re-arm pending");
   assert.equal(rearmPendingPres.readinessLabel, "Re-arm pending");
   assert.equal(rearmPendingPres.canParkSafe, false);
+  assert.equal(rearmPendingPres.viewportStatusText, "Re-arm pending");
+  assert.equal(rearmPendingPres.viewportTargetLabel, "Target (pending)");
+  assert.equal(rearmPendingPres.drawerActiveEpochText, "Re-arm pending (last: E0 held)");
+
+  const disarmPendingPres = resolveAuthorityPresentation({
+    snapshot: {
+      motion_mode: "MOTION_ALLOWED",
+      authority_epoch: 1,
+      revoked_epoch: 0,
+      rearm_eligible: false,
+      driver_online: true,
+      actuator_output_confirmed: true,
+      laser_latched_off: false,
+      applied_laser_mw: 850,
+      receipt: { request_id: "req-1" },
+    },
+    freshness: "fresh",
+    authorityPhase: "DISARM_PENDING",
+  });
+  assert.equal(disarmPendingPres.motionHeadline, "Disarm pending");
+  assert.equal(disarmPendingPres.disarmLabel, "Disarm pending (retry)");
+  assert.equal(disarmPendingPres.viewportStatusText, "Disarm pending");
+  assert.equal(disarmPendingPres.viewportTargetLabel, "Target (pending)");
+  assert.equal(disarmPendingPres.canDragTarget, false);
+  assert.equal(disarmPendingPres.drawerActiveEpochText, "Disarm pending (last: E1 active)");
 
   const activePres = resolveAuthorityPresentation({
     snapshot: {
@@ -377,6 +486,11 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(activePres.cmdLabel, "850 mW active");
   assert.equal(activePres.canParkSafe, true);
   assert.equal(activePres.parkLabel, "Park safe");
+  assert.equal(activePres.viewportStatusText, "Live 30 Hz");
+  assert.equal(activePres.viewportTargetLabel, "AI target (drag)");
+  assert.equal(activePres.canDragTarget, true);
+  assert.equal(activePres.drawerActiveEpochText, "Epoch 1");
+  assert.equal(activePres.drawerEpochChainHeading, "Epoch chain");
 });
 
 test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {
@@ -387,16 +501,21 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
   const viewport = fs.readFileSync(path.join(srcRoot, "components/SurgicalViewport.tsx"), "utf8");
   const hook = fs.readFileSync(path.join(srcRoot, "hooks/useAegisTelemetry.ts"), "utf8");
   const app = fs.readFileSync(path.join(srcRoot, "App.tsx"), "utf8");
+  const truth = fs.readFileSync(path.join(srcRoot, "lib/truthContract.ts"), "utf8");
 
   assert.equal(authority.includes('key="disarm-cta"'), true);
   assert.equal(authority.includes('key="rearm-cta"'), true);
   assert.equal(authority.includes("rearmGuard"), false);
   assert.equal(authority.includes("showDisarm"), true);
   assert.equal(authority.includes("resolveAuthorityPresentation"), true);
+  assert.equal(authority.includes("presentation.disarmLabel"), true);
+  assert.equal(viewport.includes("resolveAuthorityPresentation"), true);
+  assert.equal(drawer.includes("resolveAuthorityPresentation"), true);
   assert.equal(authority.includes("data-authority-phase={authorityPhase}"), true);
-  assert.equal(authority.includes("Disarm / Cancel re-arm"), true);
-  assert.equal(authority.includes("Disarm pending (retry)"), true);
-  assert.equal(authority.includes("Disarm (state unconfirmed)"), true);
+  assert.equal(truth.includes("Disarm / Cancel re-arm"), true);
+  assert.equal(truth.includes("Disarm pending (retry)"), true);
+  assert.equal(truth.includes("Disarm (state unconfirmed)"), true);
+  assert.equal(truth.includes("Disarm (telemetry stale)"), true);
   assert.equal(hook.includes("AUTHORITY_UNCONFIRMED"), true);
   assert.equal(hook.includes("DISARM_PENDING"), true);
   assert.equal(hook.includes("gateway_error"), true);

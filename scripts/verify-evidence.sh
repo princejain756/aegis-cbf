@@ -706,16 +706,33 @@ def verify_all(
     )
     slog_lines = []
     saw_prompt_end = False
+    slog_rec_re = re.compile(
+        rf"^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{{1,2}}\s+\d{{2}}:\d{{2}}:\d{{2}}\.\d{{3}}\s+"
+        rf"aegis_drv_pci\.{drv5b_pid}\s+stage_hw\*?\s+\d+\s+\S.*$"
+    )
     for raw_ln in after_cmd.splitlines()[1:]:
         stripped = raw_ln.strip()
         if stripped == "#":
             saw_prompt_end = True
             break
-        if stripped:
-            slog_lines.append(stripped)
+        if not stripped:
+            continue
+        check(
+            not stripped.startswith("$") and not stripped.startswith("#") and not stripped.startswith("==="),
+            f"Unexpected intervening command or section delimiter inside post-gate slog2info block: {stripped!r}",
+        )
+        check(
+            slog_rec_re.match(stripped) is not None,
+            f"Unexpected non-slog2info record inside post-gate slog2info block: {stripped!r}",
+        )
+        slog_lines.append(stripped)
     check(
         saw_prompt_end,
         "Post-gate slog2info command block is missing terminating '#' prompt line",
+    )
+    check(
+        1 <= len(slog_lines) <= 10,
+        f"Post-gate slog2info block must contain 1..10 records (tail -n 10), got {len(slog_lines)}",
     )
     check(
         wdog_event_line in slog_lines,
@@ -1259,6 +1276,64 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_gate5b_nested_cmd_in_slog_block(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            rp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            rdata = json.load(open(rp, "r", encoding="utf-8"))
+            drv_pid = rdata["gate5b_driver_pid"]
+            txt = open(tp, "r", encoding="utf-8").read()
+            target_line = f"$ slog2info | grep 'aegis_drv_pci.{drv_pid}' | tail -n 10"
+            idx = txt.find(target_line)
+            check(idx >= 0, "Expected post-gate slog2info command line in transcript")
+            end_line = txt.find("\n", idx)
+            check(end_line >= 0, "Expected newline after slog2info command line")
+            txt2 = txt[: end_line + 1] + "$ echo forged\n" + txt[end_line + 1 :]
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_gate5b_slog_missing_prompt(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            rp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            rdata = json.load(open(rp, "r", encoding="utf-8"))
+            drv_pid = rdata["gate5b_driver_pid"]
+            txt = open(tp, "r", encoding="utf-8").read()
+            target_line = f"$ slog2info | grep 'aegis_drv_pci.{drv_pid}' | tail -n 10"
+            idx = txt.find(target_line)
+            check(idx >= 0, "Expected post-gate slog2info command line in transcript")
+            head, tail = txt[:idx], txt[idx:]
+            lines = tail.splitlines()
+            while lines and lines[-1].strip() in ("", "#"):
+                lines.pop()
+            txt2 = head + "\n".join(lines) + "\n"
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_gate5b_slog_exceeds_tail10(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            rp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            rdata = json.load(open(rp, "r", encoding="utf-8"))
+            drv_pid = rdata["gate5b_driver_pid"]
+            wdog_line = rdata["gate5b_watchdog_event_line"]
+            txt = open(tp, "r", encoding="utf-8").read()
+            target_line = f"$ slog2info | grep 'aegis_drv_pci.{drv_pid}' | tail -n 10"
+            idx = txt.find(target_line)
+            check(idx >= 0, "Expected post-gate slog2info command line in transcript")
+            end_line = txt.find("\n", idx)
+            check(end_line >= 0, "Expected newline after slog2info command line")
+            extra_records = "\n".join([wdog_line] * 11) + "\n"
+            txt2 = txt[: end_line + 1] + extra_records + txt[end_line + 1 :]
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1281,6 +1356,9 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_20_receipt_commit_header_mismatch", m_receipt_commit_header_mismatch, False),
             ("case_21_gate5b_duplicate_raw_substitution", m_gate5b_duplicate_raw_substitution, False),
             ("case_22_gate5b_malformed_slog_cmd_boundary", m_gate5b_malformed_slog_cmd_boundary, False),
+            ("case_23_gate5b_nested_cmd_in_slog_block", m_gate5b_nested_cmd_in_slog_block, False),
+            ("case_24_gate5b_slog_missing_prompt", m_gate5b_slog_missing_prompt, False),
+            ("case_25_gate5b_slog_exceeds_tail10", m_gate5b_slog_exceeds_tail10, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1321,13 +1399,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 22-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 25-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 22/22 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 25/25 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

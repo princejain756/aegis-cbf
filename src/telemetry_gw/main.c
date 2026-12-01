@@ -61,8 +61,51 @@ static bool gw_cmd_allowed(const char *line) {
             strcmp(cmd, "drop_telemetry") == 0);
 }
 
-static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
-    if (client_fd < 0) return;
+typedef struct {
+    char   buf[6144];
+    size_t len;
+    size_t sent;
+    int    stalled_ticks;
+} gw_tx_state_t;
+
+static void gw_tx_reset(gw_tx_state_t *tx) {
+    tx->len = 0u;
+    tx->sent = 0u;
+    tx->stalled_ticks = 0;
+}
+
+static void gw_tx_flush(int *client_fd, gw_tx_state_t *tx, size_t *rx_len) {
+    while (*client_fd >= 0 && tx->sent < tx->len) {
+        ssize_t w = send(*client_fd, tx->buf + tx->sent, tx->len - tx->sent, 0);
+        if (w > 0) {
+            tx->sent += (size_t)w;
+            tx->stalled_ticks = 0;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            tx->stalled_ticks += 1;
+            if (tx->stalled_ticks >= 30) {
+                close(*client_fd);
+                *client_fd = -1;
+                *rx_len = 0u;
+                gw_tx_reset(tx);
+            }
+            return;
+        } else {
+            close(*client_fd);
+            *client_fd = -1;
+            *rx_len = 0u;
+            gw_tx_reset(tx);
+            return;
+        }
+    }
+    if (tx->sent >= tx->len) {
+        gw_tx_reset(tx);
+    }
+}
+
+static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_len, const aegis_full_snapshot_t *s) {
+    if (*client_fd < 0 || tx->len > 0u) return;
     if (monotonic_ns() < g_drop_until_ns) return;
 
     char events_json[3200];
@@ -86,9 +129,8 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
     }
     snprintf(events_json + off, sizeof(events_json) - off, "]");
 
-    char buf[6144];
     int n = snprintf(
-        buf, sizeof(buf),
+        tx->buf, sizeof(tx->buf),
         "{\"schema\":%u,\"source\":\"qnx_8_0_qemu_target\",\"boot_session\":\"0x%012llX\","
         "\"elapsed_ms\":%lld,\"authority_epoch\":%llu,\"revoked_epoch\":%llu,\"event_seq\":%llu,"
         "\"planner_pid\":%d,\"prev_planner_pid\":%d,\"arbiter_pid\":%d,"
@@ -201,9 +243,11 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         (long long)s->receipt_elapsed_ms,
         events_json
     );
-    if (n > 0) {
-        ssize_t w = send(client_fd, buf, (size_t)n, 0);
-        (void)w;
+    if (n > 0 && (size_t)n < sizeof(tx->buf)) {
+        tx->len = (size_t)n;
+        tx->sent = 0u;
+        tx->stalled_ticks = 0;
+        gw_tx_flush(client_fd, tx, rx_len);
     }
 }
 
@@ -264,6 +308,8 @@ int main(int argc, char **argv) {
     int client_fd = -1;
     char rx_buf[1024];
     size_t rx_len = 0;
+    gw_tx_state_t tx;
+    gw_tx_reset(&tx);
 
     while (g_running) {
         if (op_fd < 0) {
@@ -276,7 +322,7 @@ int main(int argc, char **argv) {
         pfds[0].events = POLLIN;
         if (client_fd >= 0) {
             pfds[1].fd = client_fd;
-            pfds[1].events = POLLIN;
+            pfds[1].events = POLLIN | ((tx.len > tx.sent) ? POLLOUT : 0);
             nfds = 2;
         }
 
@@ -289,6 +335,7 @@ int main(int argc, char **argv) {
                     client_fd = c;
                     fcntl(client_fd, F_SETFL, O_NONBLOCK);
                     rx_len = 0;
+                    gw_tx_reset(&tx);
                 }
             }
             if (client_fd >= 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -298,6 +345,7 @@ int main(int argc, char **argv) {
                         close(client_fd);
                         client_fd = -1;
                         rx_len = 0;
+                        gw_tx_reset(&tx);
                     }
                 } else {
                     rx_len += (size_t)r;
@@ -329,16 +377,23 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+            if (client_fd >= 0 && nfds == 2 && (pfds[1].revents & POLLOUT) && tx.len > tx.sent) {
+                gw_tx_flush(&client_fd, &tx, &rx_len);
+            }
         }
 
         if (client_fd >= 0 && op_fd >= 0) {
-            aegis_full_snapshot_t snap;
-            memset(&snap, 0, sizeof(snap));
-            if (devctl(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
-                send_snapshot_json(client_fd, &snap);
+            if (tx.len > tx.sent) {
+                gw_tx_flush(&client_fd, &tx, &rx_len);
             } else {
-                close(op_fd);
-                op_fd = -1;
+                aegis_full_snapshot_t snap;
+                memset(&snap, 0, sizeof(snap));
+                if (devctl(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
+                    queue_snapshot_json(&client_fd, &tx, &rx_len, &snap);
+                } else {
+                    close(op_fd);
+                    op_fd = -1;
+                }
             }
         }
     }

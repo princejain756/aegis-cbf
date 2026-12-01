@@ -1,9 +1,14 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Circle, Download, X } from "lucide-react";
-import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
+import type {
+  AegisTelemetrySnapshot,
+  FeedFreshness,
+  OperatorAuthorityPhase,
+} from "../types/telemetry";
 import {
   classifySource,
   formatCheckpointStatus,
+  resolveAuthorityPresentation,
   verifyBar0Id,
   verifyBar0Liveness,
 } from "../lib/truthContract";
@@ -20,6 +25,7 @@ interface TraceDrawerProps {
   open: boolean;
   snapshot: AegisTelemetrySnapshot | null;
   freshness?: FeedFreshness;
+  authorityPhase?: OperatorAuthorityPhase;
   milestones?: VerificationMilestones;
   onClose: () => void;
   onExportTrace: () => void;
@@ -44,6 +50,7 @@ export function TraceDrawer({
   open,
   snapshot,
   freshness = "fresh",
+  authorityPhase,
   milestones,
   onClose,
   onExportTrace,
@@ -61,10 +68,18 @@ export function TraceDrawer({
 
   if (!open) return null;
 
+  const effectivePhase: OperatorAuthorityPhase =
+    authorityPhase ?? (snapshot?.motion_mode === "MOTION_INHIBITED" ? "HELD_CONFIRMED" : "ACTIVE_CONFIRMED");
+  const presentation = resolveAuthorityPresentation({
+    snapshot,
+    freshness,
+    authorityPhase: effectivePhase,
+  });
   const sourceInfo = classifySource(snapshot);
   const bar0Id = verifyBar0Id(snapshot?.edu_bar0_id);
   const bar0Live = verifyBar0Liveness(snapshot?.edu_bar0_liveness);
   const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
+  const isConfirmedInhibited = !presentation.isUnresolved && freshness === "fresh" && isInhibited;
   const events = snapshot?.events ?? [];
   const rootFault =
     events.find(
@@ -126,10 +141,10 @@ export function TraceDrawer({
         <div className="drawer-scroll flex-1 overflow-y-scroll p-3.5 pb-4 text-[12px]">
           {tab === "event_log" && (
             <div className="flex flex-col gap-2.5">
-              {isInhibited && rootFault && (
+              {(isInhibited || presentation.isUnresolved) && rootFault && (
                 <div className="rounded-md border border-[#991B1B]/35 bg-[#991B1B]/8 dark:border-[#EE8A82]/35 dark:bg-[#EE8A82]/10 p-2.5 flex flex-col gap-1">
                   <div className="flex items-center justify-between text-[11px] font-semibold text-[#991B1B] dark:text-[#EE8A82]">
-                    <span>{freshness === "fresh" ? "CAUSE OF INHIBIT" : "LAST OBSERVED CAUSE (STALE)"}</span>
+                    <span data-testid="drawer-cause-heading">{presentation.drawerCauseHeading}</span>
                     <span className="numeral">{formatElapsed(rootFault.elapsed_ms)} (#{rootFault.seq})</span>
                   </div>
                   <div className="text-[12.5px] font-medium text-[var(--text-ink)]">
@@ -143,9 +158,11 @@ export function TraceDrawer({
 
               {snapshot && snapshot.revoked_epoch > 0 && (
                 <div className="rounded border border-[var(--border-line)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] numeral flex flex-col gap-0.5">
-                  <span className="text-[var(--text-meta)] uppercase text-[10px]">Epoch chain</span>
+                  <span data-testid="drawer-epoch-chain-heading" className="text-[var(--text-meta)] uppercase text-[10px]">
+                    {presentation.drawerEpochChainHeading}
+                  </span>
                   <span data-testid="drawer-epoch-chain" className="font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
-                    {isInhibited
+                    {isConfirmedInhibited
                       ? `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} held`
                       : snapshot.receipt?.prev_epoch && snapshot.receipt.prev_epoch > snapshot.revoked_epoch
                         ? `E${snapshot.revoked_epoch} revoked → E${snapshot.receipt.prev_epoch} held/revoked → E${snapshot.authority_epoch} granted`
@@ -154,17 +171,11 @@ export function TraceDrawer({
                 </div>
               )}
 
-            <div className="grid grid-cols-[0.8fr_0.8fr_1.4fr] gap-2 border-b border-[var(--border-line)] pb-2">
-              <div>
+            <div className="grid grid-cols-[1fr_0.75fr_1.25fr] gap-2 border-b border-[var(--border-line)] pb-2">
+              <div className="min-w-0">
                 <div className="text-[10.5px] text-[var(--text-meta)]">Active epoch</div>
-                <div className="numeral text-[11.5px] font-semibold whitespace-nowrap">
-                  {!snapshot
-                    ? "Not sampled"
-                    : freshness !== "fresh"
-                      ? "Unconfirmed (stale)"
-                      : isInhibited
-                        ? "None (Held)"
-                        : `Epoch ${snapshot.authority_epoch}`}
+                <div data-testid="drawer-active-epoch" className="numeral text-[11.5px] font-semibold whitespace-nowrap truncate">
+                  {presentation.drawerActiveEpochText}
                 </div>
               </div>
               <div>
@@ -214,9 +225,16 @@ export function TraceDrawer({
 
             <div className="divide-y divide-[var(--border-line)]">
               {events.map((ev) => (
-                <div key={ev.seq} className="py-1.5 flex flex-col gap-0.5">
+                <div
+                  key={ev.seq}
+                  className={`py-2 flex flex-col gap-0.5 ${
+                    ev.outcome === "Denied" || ev.outcome === "Inhibited"
+                      ? "border-l-2 border-[#991B1B]/60 dark:border-[#EE8A82]/60 pl-2"
+                      : ""
+                  }`}
+                >
                   <div className="grid grid-cols-[78px_1fr_auto] items-center gap-2">
-                    <span className="numeral text-[10.5px] text-[var(--text-meta)]">
+                    <span className="numeral text-[11px] text-[var(--text-meta)]">
                       {formatElapsed(ev.elapsed_ms)}
                     </span>
                     <span className="numeral text-[11px] font-medium text-[var(--text-muted)] truncate">

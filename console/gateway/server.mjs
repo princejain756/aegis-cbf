@@ -105,10 +105,17 @@ export function validateCommandMessage(raw, options = {}) {
   }
 
   if (cmd === "set_target") {
-    const x = Number(parsed.x);
-    const y = Number(parsed.y);
-    const z = Number(parsed.z);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+    const x = parsed.x;
+    const y = parsed.y;
+    const z = parsed.z;
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      typeof z !== "number" ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(z)
+    ) {
       return { ok: false, reason: "nonfinite_target" };
     }
     return {

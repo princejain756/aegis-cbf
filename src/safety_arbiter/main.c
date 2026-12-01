@@ -691,8 +691,7 @@ static void handle_operator_cmd(const char *line, int64_t now) {
         g_arb.last_cbf_proj_mode = 0xFFFFFFFFu;
         g_arb.expected_encoder_steps = 0u;
         g_arb.lost_encoder_steps = 0u;
-        g_arb.min_clearance_mm = 100.0;
-        g_arb.min_cbf_h_mm = 100.0;
+        /* Preserve boot-session minimums across reset_demo because boot_session does not change. */
         compute_wall_witness();
         push_event(now, "operatord", "DEMO_RESET", "Held", "Stage reset; system held DISARMED until explicit arm");
     }

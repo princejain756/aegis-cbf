@@ -49,6 +49,19 @@ test("validateCommandMessage enforces strict allowlist, bounds, and readOnly gua
   assert.equal(validateCommandMessage('{"cmd":"rearm","request_id":"bad id;rm"}').ok, false);
   assert.equal(validateCommandMessage('{"cmd":"shell_exec"}').ok, false);
   assert.equal(validateCommandMessage('{"cmd":"set_planner_mode","mode":"bogus"}').ok, false);
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"set_target","x":null,"y":true,"z":""}'),
+    { ok: false, reason: "nonfinite_target" }
+  );
+  assert.deepEqual(
+    validateCommandMessage('{"cmd":"set_target","x":"1","y":"2","z":"3"}'),
+    { ok: false, reason: "nonfinite_target" }
+  );
+  assert.deepEqual(
+    validateCommandMessage(JSON.stringify({ cmd: "set_target", x: Number.NaN, y: 0, z: 0 })),
+    { ok: false, reason: "nonfinite_target" }
+  );
+  assert.equal(validateCommandMessage('{"cmd":"set_target","x":1.5,"y":4,"z":-2}').ok, true);
   assert.equal(validateCommandMessage("x".repeat(600)).ok, false);
   assert.equal(validateCommandMessage('{"cmd":"disarm"}', { readOnly: true }).ok, false);
 });

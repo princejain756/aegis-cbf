@@ -456,8 +456,8 @@ static const char *rearm_block_reason(void) {
     return "";
 }
 
-static void send_snapshot(int client_fd, int64_t now) {
-    if (client_fd < 0 || now < g_sim.telemetry_drop_until_ns) return;
+static int send_snapshot(int client_fd, int64_t now) {
+    if (client_fd < 0 || now < g_sim.telemetry_drop_until_ns) return 0;
     int64_t elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
     int64_t lease_rem_ms = (g_sim.auth.state == AEGIS_AUTH_ARMED && g_sim.auth.lease_deadline_ns > now)
         ? (g_sim.auth.lease_deadline_ns - now) / 1000000LL : 0LL;
@@ -574,10 +574,13 @@ static void send_snapshot(int client_fd, int64_t now) {
         (long long)g_sim.last_receipt_elapsed_ms,
         events_json
     );
-    if (n > 0) {
+    if (n > 0 && (size_t)n < sizeof(buf)) {
         ssize_t w = send(client_fd, buf, (size_t)n, 0);
-        (void)w;
+        if (w < (ssize_t)n) {
+            return -1;
+        }
     }
+    return 0;
 }
 
 static const char *motion_mode_string(void);
@@ -710,7 +713,10 @@ int main(int argc, char **argv) {
             last_tick = now;
             sim_step(now, dt);
             for (int i = 0; i < 8; i++) {
-                if (clients[i] >= 0) send_snapshot(clients[i], now);
+                if (clients[i] >= 0 && send_snapshot(clients[i], now) != 0) {
+                    close(clients[i]);
+                    clients[i] = -1;
+                }
             }
         }
 

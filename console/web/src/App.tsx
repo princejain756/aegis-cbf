@@ -194,6 +194,7 @@ export function App() {
               snapshot={snapshot}
               trail={trail}
               freshness={freshness}
+              authorityPhase={authorityPhase}
               theme={theme}
               drawerOpen={drawerOpen}
               onSetTarget={(x, y, z) => handleCommand({ cmd: "set_target", x, y, z })}
@@ -210,6 +211,7 @@ export function App() {
           open={drawerOpen}
           snapshot={snapshot}
           freshness={freshness}
+          authorityPhase={authorityPhase}
           milestones={milestones}
           onClose={() => setDrawerOpen(false)}
           onExportTrace={exportTraceJson}

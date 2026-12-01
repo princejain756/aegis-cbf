@@ -96,7 +96,7 @@ function makePacket(st) {
     boundary_breaches_count: 0,
     secpol_denials_count: 0,
     arbiter_role_denials_count: 0,
-    rearm_rejections_count: 0,
+    rearm_rejections_count: st.rearmRejections ?? 0,
     last_secpol_errno: 0,
     stale_epochs_rejected: 0,
     lease_expiries_count: 0,
@@ -879,6 +879,298 @@ test("Driver SIGSEGV unconfirmed hold resolves to HELD_CONFIRMED on same-epoch r
         !(c?.textContent || "").includes("Arbiter inhibited without confirmed actuator hold")
       );
     }, undefined, { timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Viewport, Diagnostics drawer, header badge, and AuthorityCard stay coherent across all 5 authority phases", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: true,
+    epoch: 0,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 1,
+    elapsedMs: 1000,
+    ticks: 10,
+    seq: 100,
+    heldSeq: 100,
+    reqId: "",
+    rearmRejections: 0,
+    withholdRearmAck: false,
+  };
+  let timer = null;
+  let pushFn = null;
+  let setTargetSent = 0;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      pushFn = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      pushFn();
+      timer = setInterval(pushFn, 40);
+
+      ws.onMessage((raw) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (parsed.cmd === "set_target") {
+          setTargetSent += 1;
+        } else if (parsed.cmd === "rearm" && !state.withholdRearmAck) {
+          setTimeout(() => {
+            if (!state.inhibited) return;
+            state.prevEpoch = state.epoch;
+            state.epoch += 1;
+            state.inhibited = false;
+            state.reqId = parsed.request_id || "rearm-coherence";
+            state.eventSeq += 1;
+            pushFn();
+          }, 420);
+        } else if (parsed.cmd === "disarm") {
+          setTimeout(() => {
+            state.prevEpoch = state.epoch;
+            state.epoch += 1;
+            state.inhibited = true;
+            state.heldSeq = state.seq;
+            state.reqId = state.reqId || "prior-grant";
+            state.eventSeq += 1;
+            pushFn();
+          }, 420);
+        }
+      });
+
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    const rearmBtn = page.locator('[data-testid="rearm-button"]');
+    await rearmBtn.waitFor({ state: "visible", timeout: 10000 });
+    await page.click('[data-testid="inspect-trace-btn"]');
+    await page.waitForSelector('[data-testid="drawer-active-epoch"]', { timeout: 5000 });
+
+    const snapUi = async () =>
+      page.evaluate(() => ({
+        phase: document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase"),
+        header: document.querySelector('[data-testid="header-epoch-badge"]')?.textContent?.trim(),
+        vpStatus: document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim(),
+        vpTarget: document.querySelector('[data-testid="viewport-canvas"]')?.getAttribute("data-target-label"),
+        vpFrozen: document.querySelector('[data-testid="stage-viewport"]')?.getAttribute("data-frozen"),
+        drawerEpoch: document.querySelector('[data-testid="drawer-active-epoch"]')?.textContent?.trim(),
+      }));
+
+    // Phase 1: HELD_CONFIRMED
+    const p1 = await snapUi();
+    assert.equal(p1.phase, "HELD_CONFIRMED");
+    assert.equal(p1.vpStatus, "Hold active");
+    assert.equal(p1.vpTarget, "Planner target (held)");
+    assert.equal(p1.vpFrozen, "true");
+    assert.equal(p1.drawerEpoch, "None (Held)");
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 0, "Target drag must be disabled in HELD_CONFIRMED");
+
+    // Hold re-arm -> Phase 2: REARM_PENDING
+    const box = await rearmBtn.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "REARM_PENDING",
+      undefined,
+      { timeout: 3000, polling: "raf" }
+    );
+    await page.mouse.up();
+
+    const p2 = await snapUi();
+    assert.equal(p2.phase, "REARM_PENDING");
+    assert.equal(p2.header, "E0 RE-ARM PENDING");
+    assert.equal(p2.vpStatus, "Re-arm pending");
+    assert.equal(p2.vpTarget, "Target (pending)");
+    assert.equal(p2.vpFrozen, "true");
+    assert.equal(p2.drawerEpoch, "Re-arm pending (last: E0 held)");
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 0, "Target drag must remain disabled in REARM_PENDING");
+
+    // Wait for grant -> Phase 3: ACTIVE_CONFIRMED
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED",
+      undefined,
+      { timeout: 4000 }
+    );
+    const p3 = await snapUi();
+    assert.equal(p3.phase, "ACTIVE_CONFIRMED");
+    assert.equal(p3.header, "EPOCH 1 ACTIVE");
+    assert.equal(p3.vpStatus, "Live · 30 Hz loop");
+    assert.equal(p3.vpTarget, "AI target (drag)");
+    assert.equal(p3.vpFrozen, "false");
+    assert.equal(p3.drawerEpoch, "Epoch 1");
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 1, "Target drag must dispatch when ACTIVE_CONFIRMED");
+
+    // Trigger Disarm -> Phase 4: DISARM_PENDING
+    await page.click('[data-testid="disarm-button"]');
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "DISARM_PENDING",
+      undefined,
+      { timeout: 2000, polling: "raf" }
+    );
+    const p4 = await snapUi();
+    assert.equal(p4.phase, "DISARM_PENDING");
+    assert.equal(p4.header, "E1 DISARM PENDING");
+    assert.equal(p4.vpStatus, "Disarm pending");
+    assert.equal(p4.vpTarget, "Target (pending)");
+    assert.equal(p4.drawerEpoch, "Disarm pending (last: E1 active)");
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 1, "Target drag must be blocked during DISARM_PENDING");
+
+    // Wait for disarm completion -> HELD_CONFIRMED
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "HELD_CONFIRMED",
+      undefined,
+      { timeout: 4000 }
+    );
+
+    // Phase 5: AUTHORITY_UNCONFIRMED via withheld ack on re-arm + uncorrelated rejection
+    await rearmBtn.waitFor({ state: "visible", timeout: 4000 });
+    const box2 = await rearmBtn.boundingBox();
+    state.withholdRearmAck = true;
+    await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2);
+    await page.mouse.down();
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "REARM_PENDING",
+      undefined,
+      { timeout: 3000, polling: "raf" }
+    );
+    await page.mouse.up();
+    state.rearmRejections += 1;
+    state.eventSeq += 1;
+    pushFn();
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED",
+      undefined,
+      { timeout: 3000 }
+    );
+    const p5 = await snapUi();
+    assert.equal(p5.phase, "AUTHORITY_UNCONFIRMED");
+    assert.equal(p5.header, "E2 UNCONFIRMED");
+    assert.equal(p5.vpStatus, "Authority unconfirmed");
+    assert.equal(p5.vpTarget, "Target (unconfirmed)");
+    assert.equal(p5.drawerEpoch, "Unconfirmed (last: E2 held)");
+    await page.click('[data-testid="stage-viewport"]');
+    assert.equal(setTargetSent, 1, "Target drag must remain blocked during AUTHORITY_UNCONFIRMED");
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Stale held telemetry preserves best-effort Disarm over connected WebSocket", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: true,
+    epoch: 0,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 1,
+    elapsedMs: 1000,
+    ticks: 10,
+    seq: 100,
+    heldSeq: 100,
+    reqId: "",
+  };
+  let timer = null;
+  let pushFn = null;
+  let pausedTelemetry = false;
+  let disarmCount = 0;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      pushFn = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      pushFn();
+      timer = setInterval(() => {
+        if (!pausedTelemetry) pushFn();
+      }, 40);
+
+      ws.onMessage((raw) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        if (parsed.cmd === "disarm") {
+          disarmCount += 1;
+          setTimeout(() => {
+            state.prevEpoch = state.epoch;
+            state.epoch += 1;
+            state.inhibited = true;
+            state.heldSeq = state.seq;
+            state.eventSeq += 1;
+            pausedTelemetry = false;
+            pushFn();
+          }, 120);
+        }
+      });
+
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    const card = page.locator('[data-testid="authority-card"]');
+    const rearmBtn = page.locator('[data-testid="rearm-button"]');
+    const disarmBtn = page.locator('[data-testid="disarm-button"]');
+    await rearmBtn.waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(await card.getAttribute("data-authority-phase"), "HELD_CONFIRMED");
+
+    // Halt telemetry without closing WS until sample age makes feed stale/unavailable
+    pausedTelemetry = true;
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="disarm-button"]');
+      return Boolean(btn) && !btn.hasAttribute("disabled") && (btn.textContent || "").includes("Disarm (telemetry stale)");
+    }, undefined, { timeout: 4000 });
+
+    await disarmBtn.click();
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
+            Boolean(document.querySelector('[data-testid="rearm-button"]')),
+      undefined,
+      { timeout: 4000 }
+    );
+    assert.equal(disarmCount, 1, "Disarm must dispatch over open WebSocket while held telemetry is stale");
   } finally {
     if (timer) clearInterval(timer);
     await browser.close();
