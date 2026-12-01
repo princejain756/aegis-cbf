@@ -1,5 +1,5 @@
 # QNX 8.0 Security Policy for AEGIS-CBF (compile via secpolcompile -m)
-# Zero-trust microkernel confinement:
+# Least-privilege microkernel confinement:
 # - aegis_ai_t can attach ONLY to /dev/aegis/intent (never /dev/aegis/stage_hw or /dev/aegis/operator)
 # - aegis_ai_t has zero channel connect to aegis_drv_t and zero hardware/network abilities
 

@@ -114,6 +114,29 @@ aegis_reject_reason_t aegis_authority_validate_frame(
     return AEGIS_REJECT_NONE;
 }
 
+bool aegis_validate_actuation_bounds(const double vel_mm_s[3], double dt_sec) {
+    if (!vel_mm_s) return false;
+    if (!isfinite(dt_sec) || dt_sec <= 0.0 || dt_sec > AEGIS_MAX_ACTUATE_DT_S) {
+        return false;
+    }
+    if (!isfinite(vel_mm_s[0]) || !isfinite(vel_mm_s[1]) || !isfinite(vel_mm_s[2])) {
+        return false;
+    }
+    double sp = sqrt(
+        vel_mm_s[0] * vel_mm_s[0] +
+        vel_mm_s[1] * vel_mm_s[1] +
+        vel_mm_s[2] * vel_mm_s[2]
+    );
+    if (!isfinite(sp) || sp > AEGIS_MAX_TIP_SPEED_MM_S + 1e-3) {
+        return false;
+    }
+    double step_disp = sp * dt_sec;
+    if (!isfinite(step_disp) || step_disp > AEGIS_MAX_STEP_DISP_MM + 1e-6) {
+        return false;
+    }
+    return true;
+}
+
 const char *aegis_authority_state_label(authority_state_t state) {
     switch (state) {
         case AEGIS_AUTH_DISARMED:              return "Disarmed (Safe)";

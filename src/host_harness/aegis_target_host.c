@@ -317,8 +317,9 @@ static void handle_command(const char *line, int64_t now) {
 }
 
 static void sim_step(int64_t now, double dt) {
-    g_sim.cardiac_phase = fmod(g_sim.cardiac_phase + dt * g_sim.carotid_bif.cardiac_freq_hz, 1.0);
-    g_sim.t_sec += dt;
+    g_sim.t_sec = (double)(now - g_sim.boot_ns) / 1e9;
+    g_sim.cardiac_phase = fmod(g_sim.t_sec * g_sim.carotid_bif.cardiac_freq_hz, 1.0);
+    if (g_sim.cardiac_phase < 0.0) g_sim.cardiac_phase += 1.0;
     g_sim.total_control_ticks += 1u;
 
     if (!g_sim.driver_online && now >= g_sim.driver_recover_until_ns) {
@@ -458,6 +459,7 @@ static void send_snapshot(int client_fd, int64_t now) {
     snprintf(events_json + off, sizeof(events_json) - off, "]");
 
     const aegis_capsule_t *act_cap = (g_sim.active_branch == 1) ? &g_sim.carotid_bif.branch : &g_sim.carotid_bif.trunk;
+    bool driver_actuated = (g_sim.driver_online && g_sim.auth.state == AEGIS_AUTH_ARMED && !g_sim.planner_frozen && !g_sim.infeasible_hold);
     char buf[6144];
     int n = snprintf(
         buf, sizeof(buf),
@@ -477,7 +479,7 @@ static void send_snapshot(int client_fd, int64_t now) {
         "\"raw_vel_mm_s\":[%.3f,%.3f,%.3f],\"safe_vel_mm_s\":[%.3f,%.3f,%.3f],"
         "\"carotid_radius_mm\":%.3f,\"signed_dist_mm\":%.3f,\"tip_clearance_mm\":%.3f,\"shaft_clearance_mm\":%.3f,"
         "\"active_branch\":%d,\"cbf_h_mm\":%.3f,\"min_clearance_mm\":%.3f,\"min_cbf_h_mm\":%.3f,\"cbf_psi\":%.3f,"
-        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"actuator_output_confirmed\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
+        "\"cbf_active\":%s,\"laser_latched_off\":%s,\"actuator_output_confirmed\":%s,\"driver_actuated\":%s,\"infeasible_hold\":%s,\"applied_laser_mw\":%u,"
         "\"cbf_projections_count\":%llu,\"total_control_ticks\":%llu,\"boundary_breaches_count\":%llu,"
         "\"secpol_denials_count\":%llu,\"arbiter_role_denials_count\":%llu,\"rearm_rejections_count\":%llu,"
         "\"last_secpol_errno\":%d,\"stale_epochs_rejected\":%llu,"
@@ -526,6 +528,7 @@ static void send_snapshot(int client_fd, int64_t now) {
         g_sim.cbf_active ? "true" : "false",
         g_sim.laser_latched_off ? "true" : "false",
         g_sim.actuator_output_confirmed ? "true" : "false",
+        driver_actuated ? "true" : "false",
         g_sim.infeasible_hold ? "true" : "false",
         g_sim.applied_laser_mw,
         (unsigned long long)g_sim.cbf_projections_count,

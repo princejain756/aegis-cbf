@@ -430,6 +430,65 @@ static void test_cbf_exact_2constraint_qp_kkt(void) {
            nd0, nd1, ndb, u_dist);
 }
 
+/* Suite 11: Independent driver-side speed and displacement defense-in-depth invariant */
+static void test_driver_actuation_bounds_defense_in_depth(void) {
+    const double v_ok[3] = { 15.0, 20.0, 0.0 }; /* exact 25.0 mm/s */
+    const double v_fast[3] = { 26.5, 0.0, 0.0 };
+    const double v_burst[3] = { 1000.0, 0.0, 0.0 };
+    const double v_nan[3] = { NAN, 0.0, 0.0 };
+
+    assert(aegis_validate_actuation_bounds(v_ok, 0.033) == true);
+    assert(aegis_validate_actuation_bounds(v_ok, 0.100) == true);
+    assert(aegis_validate_actuation_bounds(v_fast, 0.033) == false);
+    assert(aegis_validate_actuation_bounds(v_burst, 0.001) == false);
+    assert(aegis_validate_actuation_bounds(v_ok, 0.200) == false); /* 5.0 mm > 2.65 mm */
+    assert(aegis_validate_actuation_bounds(v_ok, 0.0) == false);
+    assert(aegis_validate_actuation_bounds(v_ok, -0.01) == false);
+    assert(aegis_validate_actuation_bounds(v_nan, 0.033) == false);
+    printf("[PASS] test_driver_actuation_bounds_defense_in_depth: rejected excessive speed/disp/NaN/dt\n");
+}
+
+/* Suite 12: Continuous 64-substep inter-sample audit along high-speed bifurcation grazing */
+static void test_continuous_swept_clearance_dense_audit(void) {
+    aegis_bifurcation_t bif = aegis_default_carotid_bifurcation();
+    aegis_vec3_t tip = { 2.0, 6.2, 0.0 };
+    double phase = 0.05;
+    double dt = 0.033;
+    double min_continuous_d = 99.0;
+    int breaches = 0;
+
+    for (int step = 0; step < 1000; step++) {
+        double theta = 0.17 * (double)step;
+        double raw_v[3] = { 25.0 * cos(theta), -18.0 + 4.0 * sin(theta), 6.0 * sin(0.5 * theta) };
+        cbf_result_t r = aegis_cbf_project_bifurcation(
+            &tip, raw_v, &bif, phase, AEGIS_MIN_SAFETY_MARGIN_MM, 4.5, dt, 850u
+        );
+        if (!r.infeasible_hold) {
+            for (int sub = 1; sub <= 64; sub++) {
+                double tau = (double)sub / 64.0;
+                double phi_s = fmod(phase + bif.cardiac_freq_hz * tau * dt, 1.0);
+                aegis_vec3_t p_s = aegis_clamp_workspace_pos((aegis_vec3_t){
+                    tip.x + tau * r.safe_vel_mm_s[0] * dt,
+                    tip.y + tau * r.safe_vel_mm_s[1] * dt,
+                    tip.z + tau * r.safe_vel_mm_s[2] * dt
+                });
+                double d_s = aegis_bifurcation_probe_sdf(&p_s, &bif, phi_s, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+                if (d_s < min_continuous_d) min_continuous_d = d_s;
+                if (d_s < AEGIS_MIN_SAFETY_MARGIN_MM) breaches++;
+            }
+            tip = aegis_clamp_workspace_pos((aegis_vec3_t){
+                tip.x + r.safe_vel_mm_s[0] * dt,
+                tip.y + r.safe_vel_mm_s[1] * dt,
+                tip.z + r.safe_vel_mm_s[2] * dt
+            });
+        }
+        phase = fmod(phase + bif.cardiac_freq_hz * dt, 1.0);
+    }
+    assert(breaches == 0 && min_continuous_d >= AEGIS_MIN_SAFETY_MARGIN_MM);
+    printf("[PASS] test_continuous_swept_clearance_dense_audit: probes=64000 min_d=%.4fmm breaches=%d\n",
+           min_continuous_d, breaches);
+}
+
 int main(void) {
     test_cbf_50k_bifurcation_and_shaft_strict();
     test_held_state_full_cardiac_cycle();
@@ -441,6 +500,8 @@ int main(void) {
     test_workspace_clamp_consistency();
     test_safe_fast_inward_motion_not_infeasible();
     test_cbf_exact_2constraint_qp_kkt();
+    test_driver_actuation_bounds_defense_in_depth();
+    test_continuous_swept_clearance_dense_audit();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

@@ -67,8 +67,10 @@ function normalizeHex(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed || /^not sampled$/i.test(trimmed)) return null;
-  const parsed = Number.parseInt(trimmed, 16);
-  if (!Number.isFinite(parsed)) return trimmed.toUpperCase();
+  const match = /^(?:0x|0X)?([0-9a-fA-F]{1,8})$/.exec(trimmed);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1], 16);
+  if (!Number.isFinite(parsed)) return null;
   return `0x${(parsed >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
 }
 
@@ -225,6 +227,11 @@ export function isValidEventRow(raw: unknown): boolean {
 }
 
 export interface CanonicalClearance {
+  rawDMm: number;
+  rawHMm: number;
+  rawTipMm: number;
+  rawShaftMm: number;
+  isBreach: boolean;
   dMm: number;
   hMm: number;
   tipMm: number;
@@ -239,23 +246,72 @@ export function resolveCanonicalClearance(
 ): CanonicalClearance {
   if (!snapshot) {
     return {
+      rawDMm: Number.NaN,
+      rawHMm: Number.NaN,
+      rawTipMm: Number.NaN,
+      rawShaftMm: Number.NaN,
+      isBreach: false,
       dMm: Number.NaN,
       hMm: Number.NaN,
       tipMm: Number.NaN,
       shaftMm: Number.NaN,
     };
   }
-  const tipMm = Number.isFinite(snapshot.tip_clearance_mm)
-    ? Number(snapshot.tip_clearance_mm.toFixed(2))
+  const rawTipMm = Number.isFinite(snapshot.tip_clearance_mm)
+    ? snapshot.tip_clearance_mm
     : Number.NaN;
-  const shaftMm = Number.isFinite(snapshot.shaft_clearance_mm)
-    ? Number(snapshot.shaft_clearance_mm.toFixed(2))
+  const rawShaftMm = Number.isFinite(snapshot.shaft_clearance_mm)
+    ? snapshot.shaft_clearance_mm
     : Number.NaN;
-  const dMm = Number.isFinite(snapshot.signed_dist_mm)
-    ? Number(snapshot.signed_dist_mm.toFixed(2))
+  const rawDMm = Number.isFinite(snapshot.signed_dist_mm)
+    ? snapshot.signed_dist_mm
     : Number.NaN;
-  const hMm = Number.isFinite(dMm) ? Number((dMm - 2.0).toFixed(2)) : Number.NaN;
-  return { dMm, hMm, tipMm, shaftMm };
+  const rawHMm = Number.isFinite(rawDMm) ? rawDMm - 2.0 : Number.NaN;
+  const isBreach = Number.isFinite(rawHMm) && rawHMm < 0;
+  return {
+    rawDMm,
+    rawHMm,
+    rawTipMm,
+    rawShaftMm,
+    isBreach,
+    dMm: rawDMm,
+    hMm: rawHMm,
+    tipMm: rawTipMm,
+    shaftMm: rawShaftMm,
+  };
+}
+
+export function formatMarginMm(h: number | null | undefined): string {
+  const n = Number(h);
+  if (!Number.isFinite(n)) return "Not sampled";
+  if (n < 0) {
+    const absVal = Math.abs(n);
+    return absVal < 0.05 ? `-${absVal.toFixed(3)} mm` : `-${absVal.toFixed(2)} mm`;
+  }
+  if (n > 0 && n < 0.05) {
+    return `+${n.toFixed(3)} mm`;
+  }
+  if (n === 0) return "+0.00 mm";
+  return `+${n.toFixed(2)} mm`;
+}
+
+export function formatClearanceMm(d: number | null | undefined): string {
+  const n = Number(d);
+  if (!Number.isFinite(n)) return "Not sampled";
+  return Math.abs(n - 2.0) < 0.05 ? `${n.toFixed(3)} mm` : `${n.toFixed(2)} mm`;
+}
+
+export function isTelemetryGap(
+  prev: { rx_ms?: number; elapsed_ms: number },
+  curr: { rx_ms?: number; elapsed_ms: number },
+  gapBreakMs = 250
+): boolean {
+  const rxDelta =
+    curr.rx_ms !== undefined && prev.rx_ms !== undefined
+      ? curr.rx_ms - prev.rx_ms
+      : curr.elapsed_ms - prev.elapsed_ms;
+  const elapsedDelta = curr.elapsed_ms - prev.elapsed_ms;
+  return rxDelta > gapBreakMs || elapsedDelta > gapBreakMs || elapsedDelta < 0;
 }
 
 export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnapshot {
@@ -344,6 +400,9 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
     (obj.driver_pid !== undefined && !isNonNegNum(obj.driver_pid)) ||
     (obj.prev_driver_pid !== undefined && !isNonNegNum(obj.prev_driver_pid))
   ) {
+    return false;
+  }
+  if (Math.abs((obj.signed_dist_mm as number) - 2.0 - (obj.cbf_h_mm as number)) > 0.015) {
     return false;
   }
   if (!Array.isArray(obj.events) || !obj.events.every(isValidEventRow)) return false;

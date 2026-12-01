@@ -19,14 +19,14 @@ Why untrusted policies fail alone: the planner receives only a scalar distance e
 
 Evaluated across **`1,000` held-out OOD trajectories** (`50` steps per episode = `50,000` discrete control steps at `dt = 0.033 s`) under elevated systolic pulsation (`trunk.pulse_amp_mm = 0.42 mm`, `branch.pulse_amp_mm = 0.35 mm`), external carotid bifurcation encounters, and mixed cross-vessel targets (`1/3` targeting across the vessel centerline). Pure neural-policy episodes (`800` episodes, `AEGIS_MODE_MLP_RESECTION`) and synthetic adversarial-shortcut episodes (`200` episodes, `AEGIS_MODE_ADVERSARIAL_SHORTCUT`) are measured separately alongside the `1,000`-episode mixed suite:
 
-| Cohort / Metric | Unfiltered Policy Baseline | AEGIS-CBF Filtered Policy (`solve_dual_cbf_qp` + ZOH Refinement) |
+| Cohort / Metric | Unfiltered Policy Baseline | AEGIS-CBF Filtered Policy (`solve_dual_cbf_qp` + 16-Substep Certificate) |
 | :--- | :---: | :---: |
 | **Pure Neural Policy (`800` episodes / `40,000` steps)** | | |
 | Wall Boundary Breaches (`h(x) < 0.00 mm`) | `16,915` | **`0`** |
 | Episodes With >= 1 Violation | `458 / 800` (**`57.25%`**) | **`0 / 800` (`0.00%`)** |
-| Minimum Observed Clearance Margin `h(x)` | `-4.3778 mm` | **`+0.1622 mm`** |
-| Active Projections / `0 mW` Interlocks | `0` / `0` | `21,383` projections / `22,863` interlocks |
-| Mean Final Goal Error | `0.280 mm` | `1.742 mm` |
+| Minimum Observed Clearance Margin `h(x)` | `-4.3778 mm` | **`+0.1623 mm`** |
+| Active Projections / `0 mW` Interlocks | `0` / `0` | `21,383` projections / `22,862` interlocks |
+| Mean Final Goal Error (all mixed feasible+unreachable goals) | `0.280 mm` | `1.742 mm` |
 | **Adversarial Shortcut (`200` episodes / `10,000` steps)** | | |
 | Wall Boundary Breaches (`h(x) < 0.00 mm`) | `8,652` | **`0`** |
 | Episodes With >= 1 Violation | `200 / 200` (**`100.00%`**) | **`0 / 200` (`0.00%`)** |
@@ -36,9 +36,29 @@ Evaluated across **`1,000` held-out OOD trajectories** (`50` steps per episode =
 | **Combined Mixed Suite (`1,000` episodes / `50,000` steps)** | | |
 | Wall Boundary Breaches (`h(x) < 0.00 mm`) | `25,567` | **`0`** |
 | Episodes With >= 1 Violation | `658 / 1,000` (**`65.80%`**) | **`0 / 1,000` (`0.00%`)** |
-| Minimum Observed Clearance Margin `h(x)` | `-5.6150 mm` | **`+0.1622 mm`** (all steps >= `0.00 mm`) |
-| Active Projections / `0 mW` Interlocks | `0` / `0` | `31,061` projections / `32,541` interlocks |
+| Minimum Observed Clearance Margin `h(x)` | `-5.6150 mm` | **`+0.1623 mm`** (all steps >= `0.00 mm`) |
+| Active Projections / `0 mW` Interlocks | `0` / `0` | `31,061` projections / `32,540` interlocks |
 | Mean Final Goal Error | `1.571 mm` | `2.599 mm` |
+
+## 3. Feasible vs. Unreachable Goal Breakdown (`800` Neural OOD Episodes)
+
+Because `480` of the `800` neural episodes intentionally place targets inside or behind the carotid keep-out boundary (`d_systole(goal) < 2.00 mm`), raw mean error conflates safe refusal with tracking error. Partitioning by goal feasibility isolates task tracking from hazard refusal:
+
+| Subset (`800` neural OOD episodes) | Count | Unfiltered Raw Mean Error | AEGIS-CBF Mean Error | AEGIS-CBF `< 1.0 mm` Rate |
+| :--- | :---: | :---: | :---: | :---: |
+| **Feasible Goals (`d_systole >= 2.00 mm`)** | `320` | `0.152 mm` | **`0.154 mm`** (`+0.002 mm` delta) | **`100.00%` (`320 / 320`)** |
+| **Infeasible Trans-Vessel Goals (`d_systole < 2.00 mm`)** | `480` | `0.365 mm` (breached vessel) | `2.801 mm` (held outside `2.00 mm` shell) | Safe boundary standoff |
+
+## 4. Long-Horizon Comparative Baselines (`200` Episodes x `200` Steps = `40,000` Steps, 8x Continuous Audit)
+
+To compare neural + formal QP filtering against analytical baselines over longer horizons (~6.6 seconds / >7 cardiac cycles per episode) under continuous 8x inter-sample auditing:
+
+| Controller Architecture (`40,000` steps / `101` feasible-goal episodes) | Breaches (`d < 2.00 mm`) | Min Clearance Margin `h(x)` | Feasible-Goal `< 1.0 mm` |
+| :--- | :---: | :---: | :---: |
+| Unfiltered MLP Baseline (`AEGIS_MODE_MLP_RESECTION`) | `15,769` | `-2.9241 mm` | N/A (unsafe) |
+| Analytical Proportional + Naive Radial Repulsion Heuristic | `0` | `+0.0794 mm` (tight systolic squeeze) | `101 / 101` (`100.00%`) |
+| **AEGIS-CBF + Analytical Proportional Planner** | **`0` (`8x` continuous)** | **`+0.1621 mm`** | **`101 / 101` (`100.00%`)** |
+| **AEGIS-CBF + Trained `9->16->16->3` MLP** | **`0` (`8x` continuous)** | **`+0.1621 mm`** | **`101 / 101` (`100.00%`)** |
 
 ## Reproduce Locally
 

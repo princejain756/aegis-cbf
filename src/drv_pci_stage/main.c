@@ -471,10 +471,7 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
             err = EINVAL;
         } else if (req.frame.laser_req_mw > AEGIS_MAX_LASER_MW) {
             err = EINVAL;
-        } else if (!isfinite(req.dt_sec) || req.dt_sec <= 0.0 || req.dt_sec > 0.25 ||
-                   !isfinite(req.frame.vel_mm_s[0]) ||
-                   !isfinite(req.frame.vel_mm_s[1]) ||
-                   !isfinite(req.frame.vel_mm_s[2])) {
+        } else if (!aegis_validate_actuation_bounds(req.frame.vel_mm_s, req.dt_sec)) {
             err = EINVAL;
         } else {
             g_drv.shadow.last_epoch = req.frame.authority_epoch;

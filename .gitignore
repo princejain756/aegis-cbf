@@ -12,3 +12,5 @@ dist/
 output/
 tmp/
 .vercel/
+.vercel
+.env*

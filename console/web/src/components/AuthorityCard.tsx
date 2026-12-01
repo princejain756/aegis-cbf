@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Check, Lock, Power, ShieldCheck, Target, X } from "lucide-react";
 import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
-import { formatInt, formatMmSigned } from "../lib/displayLabels";
+import { formatInt } from "../lib/displayLabels";
 import {
   formatActiveBranch,
   formatActuatorPowerState,
+  formatClearanceMm,
+  formatMarginMm,
   resolveCanonicalClearance,
   resolveSessionMinH,
 } from "../lib/truthContract";
@@ -294,12 +296,12 @@ export function AuthorityCard({
       : "bg-[#0F5E54] dark:bg-[#67C4B4]";
 
   const canonical = resolveCanonicalClearance(snapshot);
-  const dMm = canonical.dMm;
-  const hMm = canonical.hMm;
+  const dMm = canonical.rawDMm;
+  const hMm = canonical.rawHMm;
   const marginZone =
     freshness !== "fresh" || !Number.isFinite(hMm)
       ? "none"
-      : hMm < 0
+      : canonical.isBreach
         ? "breach"
         : hMm <= 0.5
           ? "amber"
@@ -349,10 +351,10 @@ export function AuthorityCard({
               }`}
             />
             {freshness === "fresh"
-              ? `Telemetry live (${latencyText})`
+              ? `Feed live · ${latencyText} ago`
               : freshness === "delayed"
-                ? `Telemetry stale (${latencyText})`
-                : "Telemetry offline"}
+                ? `Feed stale · ${latencyText} ago`
+                : "Feed offline"}
           </span>
         </div>
 
@@ -574,7 +576,7 @@ export function AuthorityCard({
                       : "text-[var(--text-ink)]"
               }`}
             >
-              {Number.isFinite(hMm) ? formatMmSigned(hMm) : "Not sampled"}
+              {formatMarginMm(hMm)}
             </div>
           </div>
           <div className="text-right">
@@ -582,7 +584,7 @@ export function AuthorityCard({
               Clearance d(x){freshness !== "fresh" && snapshot ? " (stale)" : ""}
             </div>
             <div className="numeral-optical text-[17px] leading-[21px] font-semibold text-[var(--text-ink)]">
-              {Number.isFinite(dMm) ? `${dMm.toFixed(2)} mm` : "Not sampled"}
+              {formatClearanceMm(dMm)}
             </div>
             <div className="text-[11px] text-[var(--text-muted)] numeral-optical">
               Floor d<sub className="text-[9px] font-medium">min</sub> 2.00 mm
@@ -596,7 +598,7 @@ export function AuthorityCard({
             <span>Scale (mm) · 0.0 floor</span>
             <span className="inline-flex items-center gap-1">
               <span className="inline-block w-1.5 h-1.5 rotate-45 border border-[var(--text-ink)] bg-[var(--bg-module)]" />
-              Session min {Number.isFinite(minObsH) ? formatMmSigned(minObsH) : "N/A"}
+              Session min {Number.isFinite(minObsH) ? formatMarginMm(minObsH) : "N/A"}
             </span>
           </div>
           <svg
@@ -727,17 +729,13 @@ export function AuthorityCard({
           <div className="pr-2 min-w-0">
             <div className="text-[10px] uppercase tracking-[0.04em] text-[var(--text-meta)]">Tip dist</div>
             <div className="mt-0.5 font-semibold numeral-optical text-[var(--text-ink)] truncate">
-              {Number.isFinite(canonical.tipMm)
-                ? `${canonical.tipMm.toFixed(2)} mm`
-                : "Not sampled"}
+              {formatClearanceMm(canonical.rawTipMm)}
             </div>
           </div>
           <div className="px-2 min-w-0">
             <div className="text-[10px] uppercase tracking-[0.04em] text-[var(--text-meta)]">Shaft (28 mm)</div>
             <div className="mt-0.5 font-semibold numeral-optical text-[var(--text-ink)] truncate">
-              {Number.isFinite(canonical.shaftMm)
-                ? `${canonical.shaftMm.toFixed(2)} mm`
-                : "Not sampled"}
+              {formatClearanceMm(canonical.rawShaftMm)}
             </div>
           </div>
           <div className="pl-2 min-w-0">

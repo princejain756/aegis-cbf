@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AEGIS-CBF Codelab: Zero-Trust Surgical Safety on QNX Neutrino RTOS 8.0</title>
-  <meta name="description" content="Hands-on 7-module QNX 8.0 engineering codelab covering secpol process isolation, split resource managers, PCI MSI InterruptAttachEvent, CRC32 shared-memory checkpoints, and Lipschitz Time-Varying Control Barrier Functions." />
+  <title>AEGIS-CBF Codelab: Least-Privilege Surgical Safety on QNX Neutrino RTOS 8.0</title>
+  <meta name="description" content="Hands-on 8-module QNX 8.0 engineering codelab covering clean-room policy merge, secpol process isolation, split resource managers, PCI MSI InterruptAttachEvent, CRC32 shared-memory checkpoints, and continuous-time Lipschitz Time-Varying Control Barrier Functions." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -329,10 +329,11 @@
     <aside class="sidebar" aria-label="Codelab modules">
       <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
         <strong>Lab Progress</strong>
-        <span id="progressLabel" class="mono">0 / 7 done</span>
+        <span id="progressLabel" class="mono">0 / 8 done</span>
       </div>
       <div class="progress-bar-wrap"><div id="progressFill" class="progress-bar-fill"></div></div>
       <ul class="toc-list">
+        <li class="toc-item"><a href="#m0"><span>0. Clean-Room Image &amp; Merge</span><span class="toc-check" data-toc="m0"></span></a></li>
         <li class="toc-item"><a href="#m1"><span>1. Fail-Closed Supervisor</span><span class="toc-check" data-toc="m1"></span></a></li>
         <li class="toc-item"><a href="#m2"><span>2. secpol &amp; Derived Types</span><span class="toc-check" data-toc="m2"></span></a></li>
         <li class="toc-item"><a href="#m3"><span>3. PCI MMIO &amp; IRQ Pulses</span><span class="toc-check" data-toc="m3"></span></a></li>
@@ -348,18 +349,41 @@
 
     <main class="content">
       <section class="hero">
-        <h1>Zero-Trust Mixed-Criticality Robotics on QNX Neutrino RTOS 8.0</h1>
+        <h1>Least-Privilege Mixed-Criticality Robotics on QNX Neutrino RTOS 8.0</h1>
         <div class="meta-row">
           <span>Target: QNX SDP 8.0 (`qcc -Vgcc_ntox86_64`)</span>
-          <span>Estimated Time: 45 min</span>
+          <span>Estimated Time: 50 min</span>
           <span>Scope: Microkernel Isolation + Runtime Assurance</span>
         </div>
         <p style="margin:0;color:var(--text-muted);font-size:14.5px;">
-          Learn how to decouple an untrusted trained neural resection policy (<code>9-&gt;16-&gt;16-&gt;3</code> <code>tanh</code> MLP in <code>ai_planner</code>: <code>57.25%</code> pure neural OOD breach rate unfiltered, <code>65.80%</code> combined mixed suite) from simulated surgical actuator hardware with QNX 8.0 <code>secpol</code>, privileged-band <code>SCHED_FIFO</code> priority partitioning (<code>72f &gt; 68f &gt; 63 &gt; 10</code>), <code>_NTO_CHF_FIXED_PRIORITY</code> channels, and a sampled-data TV-CBF filter built from a closed-form 2-constraint active-set KKT QP subroutine plus ZOH refinement. Every snippet and verification log in this tutorial comes from running QNX 8.0 QEMU (<code>-device edu</code>) targets.
+          Learn how to decouple an untrusted trained neural resection policy (<code>9-&gt;16-&gt;16-&gt;3</code> <code>tanh</code> MLP in <code>ai_planner</code>: <code>57.25%</code> pure neural OOD breach rate unfiltered, <code>65.80%</code> combined mixed suite) from simulated surgical actuator hardware with QNX 8.0 <code>secpol</code>, privileged-band <code>SCHED_FIFO</code> priority partitioning (<code>72f &gt; 68f &gt; 63 &gt; 10</code>), <code>_NTO_CHF_FIXED_PRIORITY</code> channels, driver-side velocity/displacement bounds, and a 16-substep continuous-time Lipschitz swept-clearance TV-CBF filter built from a closed-form 2-constraint active-set KKT QP subroutine (linear class-K gain <code>alpha = 4.5 s^-1</code>). Within the trusted computing base (<code>supervisor_d</code>, <code>safety_arbiter</code>, <code>drv_pci_stage</code>), every snippet and verification log in this tutorial comes from running QNX 8.0 QEMU (<code>-device edu</code>) targets.
         </p>
         <div class="notice">
           <strong>Evaluation Scope:</strong> This codelab evaluates AEGIS-CBF application invariants and microkernel capability boundaries in a non-commercial QEMU hackathon setting only, with zero QNX OS or middleware latency benchmarks. Simulated surgical anatomy and simulated actuator power telemetry only; not a medical device.
         </div>
+      </section>
+
+      <section id="m0" class="module-card">
+        <div class="module-header">
+          <h2>Module 0: Clean-Room Setup, Base QEMU Image &amp; Policy Merge</h2>
+          <span class="module-time">~5 min · scripts/merge-secpol.sh</span>
+        </div>
+        <p>Bootstrap a clean QEMU VM workspace, export its base QNX 8.0 security policy once, and merge <code>qnx/policy/aegis.secpol</code> deterministically before building <code>ifs.bin</code>:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">Copy</button>
+<pre><code>source ~/qnx800/qnxsdp-env.sh
+mkdir -p /tmp/aegis-qemu &amp;&amp; cd /tmp/aegis-qemu
+mkqnximage --type=qemu --arch=x86_64 --secpol=generate --build
+
+cd /path/to/aegis-cbf
+./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
+./scripts/merge-secpol.sh --base /path/to/base.secpol --out /tmp/aegis-qemu/merged.secpol
+(cd /tmp/aegis-qemu &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)</code></pre>
+        </div>
+        <div class="callout-teal">
+          <strong>Verify &amp; Expected Failure:</strong> Running <code>merge-secpol.sh</code> invokes <code>secpolcompile -m</code> to validate the combined AST before building QEMU. Omitting <code>--base</code> on an uninitialized directory exits with <code>base QNX QEMU policy text file not found</code> rather than compiling a stripped policy lacking base system drivers.
+        </div>
+        <label class="check-row"><input type="checkbox" data-mod="m0" /> Completed Module 0 setup &amp; merge</label>
       </section>
 
       <section id="m1" class="module-card">
@@ -522,10 +546,10 @@ if (rc != EOK || hw.reply.ok == 0) {
 
       <section id="m6" class="module-card">
         <div class="module-header">
-          <h2>Module 6: Lipschitz-Continuous Nonsmooth Multi-Capsule TV-CBF</h2>
+          <h2>Module 6: Continuous-Time Swept Multi-Capsule TV-CBF</h2>
           <span class="module-time">~7 min · src/common/cbf_math.c</span>
         </div>
-        <p>Model the full <code>28.0 mm</code> fixed-orientation laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Compute the exact closed-form 2-constraint active-set KKT QP projection (<code>solve_dual_cbf_qp</code>), normal-preserving tangential clamping, 4-pass ZOH swept midpoint/endpoint refinement, a post-projection sampled-data clearance check, and an unconditional <code>2.50 mm</code> driver-owned actuator inhibit (<code>0 mW</code>):</p>
+        <p>Model the full <code>28.0 mm</code> fixed-orientation laser shaft against a two-capsule pulsing carotid bifurcation (main trunk + external branch). Compute the exact closed-form 2-constraint active-set KKT QP projection (<code>solve_dual_cbf_qp</code>, linear class-K gain <code>alpha = 4.5 s^-1</code>), normal-preserving tangential clamping, a 16-substep Lipschitz swept-clearance certificate (<code>sub_slack = (||u_safe|| + max_r_dot) * dt / 32</code>), independent driver bounds checks, and an unconditional <code>2.50 mm</code> driver-owned actuator inhibit (<code>0 mW</code>):</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
 <pre><code>double u_qp[3];
@@ -541,7 +565,7 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
 }</code></pre>
         </div>
         <div class="callout-teal">
-          <strong>Zero Hidden Fudge Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 10 strict C11 suites against <code>0.00 mm</code> (<code>h(x, t) &gt;= 0.0</code>): <code>50,000</code> bifurcation steps (<code>min_h=+0.1636 mm</code>, <code>breaches=0</code>), <code>15,000</code> crotch multi-dt steps (<code>breaches=0</code>), and exact KKT verification, while <code>1,000</code> OOD episodes drop from <code>57.25%</code> neural-only (<code>65.80%</code> mixed) breaches to <code>0.00%</code>.
+          <strong>Verify &amp; Zero Hidden Tolerances:</strong> <code>tests/unit/test_invariants.c</code> evaluates 12 strict C11 suites against <code>0.00 mm</code> (<code>h(x, t) &gt;= 0.0</code>), including <code>64,000</code> continuous 64-substep grazing probes (<code>min_d = 2.0323 mm</code>, <code>breaches = 0</code>) and driver speed/displacement rejection, while <code>1,000</code> OOD episodes match raw tracking accuracy on feasible goals (<code>0.154 mm</code> vs <code>0.152 mm</code>, <code>100.00% &lt; 1.0 mm</code>) with <code>0.00%</code> breaches.
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m6" /> Completed Module 6 verification</label>
       </section>
@@ -554,17 +578,21 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
         <p>Run the automated verification scripts locally or against QNX 8.0 QEMU (covering secpol isolation, PCI EDU interrupts, adversarial CBF filtering, SIGSEGV CRC recovery, and Gate 5b autonomous driver watchdog inhibit under SIGSTOP):</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
-<pre><code># 1. Host C11 invariants + daemon schema v2 + UI truthContract tests
+<pre><code># 1. Host C11 invariants (12 suites + 4-baseline OOD eval) + daemon + truthContract tests
 ./scripts/verify-gates.sh --mode host
 
-# 2. Cross-compile QNX 8.0 ELF binaries + rebuild secure QEMU image (stay in repo root)
+# 2. Cross-compile QNX 8.0 ELF binaries, merge policy &amp; rebuild secure QEMU image
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
-(cd /path/to/qemu-vm &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build)
+./scripts/merge-secpol.sh --base /path/to/base.secpol --out /path/to/qemu-vm/merged.secpol
+(cd /path/to/qemu-vm &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/qemu-vm/merged.secpol --build)
 
 # 3. Boot QEMU and run live QNX Gates 1 to 5b
 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080</code></pre>
+        </div>
+        <div class="callout-fault">
+          <strong>Expected Negative Exercises:</strong> Test failure injection on purpose: (1) <code>on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once --probe-operator --probe-priority</code> must fail all 4 calls with <code>errno=1 (EPERM)</code>; (2) sending <code>{"cmd":"rearm"}</code> without a 750 ms <code>rearm_begin</code> hold must increment <code>rearm_rejections_count</code> without moving <code>secpol_denials_count</code>.
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m7" /> Verified all live QNX gates (1 to 5b) cleanly</label>
       </section>

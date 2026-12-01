@@ -1,0 +1,73 @@
+{
+  "project": "AEGIS-CBF",
+  "track": "Robotics & Medical",
+  "captured_utc": "2026-12-01T00:09:25Z",
+  "target": {
+    "os": "QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64",
+    "machine": "qemu-system-x86_64 --cpu max -smp 2 -m 1G -device edu -device virtio-net-pci -device virtio-rng-pci",
+    "compiler": "qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror",
+    "secpol_mode": "secpolcompile -m / mkqnximage --secpol=secure"
+  },
+  "artifacts_sha256": {
+    "build/qnx/supervisor_d": "331659611786a62499a4cd1edde4c9d0bc8276a411fb5b12a216b4e08eb5861e",
+    "build/qnx/drv_pci_stage": "f1f1c18425a8636a4f340bc825c4f9ec230430e87f3cbbf5e30b63bbd24830dc",
+    "build/qnx/safety_arbiter": "b8b9729fd2cff73caf61c683106da0612ccc5b267eb8efd575387817cf8c667b",
+    "build/qnx/ai_planner": "c9e24df8e539cb7238abe6284402555925ef3373584d09df4764edf1055dc811",
+    "build/qnx/telemetry_gw": "c29413ed5db28666be63e6ea68982d47b13b56773f25f949ab77741c4b7e8f5c",
+    "build/qnx/aegis.secpol.bin": "d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805",
+    "qemu-vm/output/ifs.bin": "a5f6e115b26658c11eb7a3f6d5ad68de80255eaf44e6b7627a51646cf68a74d5"
+  },
+  "screenshots_1440x900": {
+    "mockups/live_flagship_01_daylight.png": {
+      "sha256": "016545d506f84fc833afbbcccc81a48f194a86613542ace6ce6b1573a220bff9",
+      "source": "qnx_8_0_qemu_target",
+      "epoch": "EPOCH 1 ACTIVE",
+      "margin_hx": "+0.22 mm",
+      "clearance_dx": "2.22 mm",
+      "horiz_gap_px": 308
+    },
+    "mockups/live_flagship_02_dark_fault.png": {
+      "sha256": "098cb30990d062c2256149b1a64925bcf1fa2860f617b07446b4e3a8f1bbff6e",
+      "source": "qnx_8_0_qemu_target",
+      "epoch": "E2 HELD · E1 REVOKED",
+      "driver_pid_restored": 757776,
+      "margin_hx": "+0.37 mm",
+      "clearance_dx": "2.37 mm",
+      "horiz_gap_px": 265
+    },
+    "mockups/live_flagship_03_rearm.png": {
+      "sha256": "c1a79b517bd31ac45b96540efb2b82f461c2673a48df32ac841946a6e6a8ded6",
+      "source": "qnx_8_0_qemu_target",
+      "epoch": "EPOCH 3 ACTIVE",
+      "margin_hx": "+0.10 mm",
+      "clearance_dx": "2.10 mm",
+      "horiz_gap_px": 81
+    }
+  },
+  "qnx_live_gates": {
+    "transcript_file": "docs/evidence/native-qnx-gates.txt",
+    "gates_passed": ["Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 5", "Gate 5b"],
+    "pci_edu_bar0_id": "0x010000ED",
+    "pci_edu_liveness": "0x5AA50FF0",
+    "msi_irq_vector": 259,
+    "sigsegv_respawn_pids": [790544, 856080],
+    "lost_encoder_steps": 0
+  },
+  "host_verification": {
+    "c11_invariant_suites_passed": 12,
+    "c11_continuous_dense_probes": 64000,
+    "c11_continuous_min_d_mm": 2.0323,
+    "ood_mixed_episodes": 1000,
+    "ood_mixed_steps": 50000,
+    "unfiltered_mixed_breaches": 25567,
+    "unfiltered_mixed_violated_pct": 65.80,
+    "aegis_cbf_mixed_breaches": 0,
+    "aegis_cbf_mixed_min_h_mm": 0.1623,
+    "feasible_neural_episodes": 320,
+    "feasible_raw_mean_err_mm": 0.152,
+    "feasible_cbf_mean_err_mm": 0.154,
+    "feasible_cbf_lt1mm_pct": 100.00,
+    "long_horizon_steps": 40000,
+    "long_horizon_cbf_8x_continuous_breaches": 0
+  }
+}

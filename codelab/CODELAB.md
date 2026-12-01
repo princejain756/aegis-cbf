@@ -1,10 +1,33 @@
-# Building a Zero-Trust Robotics Safety Filter on QNX Neutrino RTOS 8.0
+# Building a Least-Privilege Robotics Safety Filter on QNX Neutrino RTOS 8.0
 
-**Estimated Lab Time:** 45 minutes | **Target:** QNX SDP 8.0 (`x86_64` QEMU / hardware) | **Repository:** [princejain756/aegis-cbf](https://github.com/princejain756/aegis-cbf)
+**Estimated Lab Time:** 50 minutes | **Target:** QNX SDP 8.0 (`x86_64` QEMU / hardware) | **Repository:** [princejain756/aegis-cbf](https://github.com/princejain756/aegis-cbf)
 
-This standalone tutorial teaches you how to isolate an untrusted AI motion planner (trained `9->16->16->3` `tanh` MLP in `ai_planner`: `57.25%` pure neural OOD breach rate unfiltered, `65.80%` combined mixed suite) from simulated surgical actuator hardware on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, privileged-band `SCHED_FIFO` priority partitioning (`72f > 68f > 63 > 10`), `_NTO_CHF_FIXED_PRIORITY` resource manager channels, split resource managers, kernel-attested caller identity checks, trusted server-side 750 ms operator hold verification, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, and a sampled-data multi-capsule TV-CBF filter (`solve_dual_cbf_qp()` KKT projection subroutine plus ZOH refinement heuristic).
+This standalone tutorial teaches you how to isolate an untrusted AI motion planner (trained `9->16->16->3` `tanh` MLP in `ai_planner`: `57.25%` pure neural OOD breach rate unfiltered, `65.80%` combined mixed suite) from simulated surgical actuator hardware on **QNX Neutrino RTOS 8.0** using compiled `secpol` type enforcement, privileged-band `SCHED_FIFO` priority partitioning (`72f > 68f > 63 > 10`), `_NTO_CHF_FIXED_PRIORITY` resource manager channels, split resource managers, kernel-attested caller identity checks, trusted server-side 750 ms operator hold verification, user-space PCI MMIO with `InterruptAttachEvent`, double-buffered CRC32 shared memory checkpoints, independent driver actuation bounds, and a 16-substep continuous-time Lipschitz swept-clearance TV-CBF filter (`solve_dual_cbf_qp()`).
 
-> **Research & Scope Notice:** This guide uses synthetic surgical carotid geometry, simulated actuator power telemetry, and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. It is not a medical device. Published benchmarks and timing discussions cover AEGIS-CBF application correctness invariants and capability boundaries in a non-commercial QEMU hackathon setting only, with zero QNX OS or middleware latency comparisons.
+> **Research & Scope Notice:** This guide uses synthetic surgical carotid geometry, simulated actuator power telemetry, and QEMU PCI `edu` (`0x1234:0x11e8`) hardware. `supervisor_d`, `safety_arbiter`, and `drv_pci_stage` form the trusted computing base (TCB). Not a medical device.
+
+---
+
+## Module 0: Clean-Room Setup, Base QNX 8.0 QEMU Image & Policy Merge
+
+Starting from a clean QNX SDP 8.0 workstation without an existing `merged.secpol`, bootstrap the QEMU workspace and merge `qnx/policy/aegis.secpol` cleanly:
+
+```bash
+source ~/qnx800/qnxsdp-env.sh
+mkdir -p /tmp/aegis-qemu && cd /tmp/aegis-qemu
+# 1. Generate a base QEMU workspace & policy once via --secpol=generate
+mkqnximage --type=qemu --arch=x86_64 --secpol=generate --build
+#    Boot the generated VM once (or export existing base policy on target):
+#    secpolgenerate -u -S /tmp/secpol.bin -c /tmp/base.secpol
+
+# 2. Cross-compile AEGIS-CBF and merge base + aegis.secpol into merged.secpol
+cd /path/to/aegis-cbf
+./scripts/build-qnx.sh --image-dir /tmp/aegis-qemu
+./scripts/merge-secpol.sh --base /tmp/base.secpol --out /tmp/aegis-qemu/merged.secpol
+(cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
+```
+
+**Verify & Expected Failure:** Running `secpolcompile -m` inside `scripts/merge-secpol.sh` prints `[merge-secpol] Verified binary policy compilation cleanly via secpolcompile -m.` Omitting `--base` on a fresh workspace fails immediately with `base QNX QEMU policy text file not found` instead of generating an unbootable partial policy.
 
 ---
 
@@ -208,18 +231,25 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 
 ---
 
+**Verify & Expected Failure (Modules 1 to 6):**
+- *Module 1*: Unlinking `/dev/urandom` or running without `random_t` connect rights causes `supervisor_d` to exit immediately (`FATAL`) rather than falling back to a constant session ID.
+- *Module 2*: Running `on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once --probe-operator --probe-priority` must fail every probe with `errno=1 (Operation not permitted)`.
+- *Module 3/4/5*: Executing `kill -11 <drv_pid>` revokes the active epoch, confirms `lost=0` across `/aegis_stage_shm`, and keeps motion `INHIBITED`; sending `{"cmd":"rearm"}` without a >= 750 ms `rearm_begin` hold increments `rearm_rejections_count`.
+- *Module 6/7*: `make host-test && make host-eval` must verify 12/12 C11 invariants (including 64,000 dense swept probes, driver bounds rejection, and 4-baseline 200-step comparative evaluation) with `breaches=0`.
+
 ## Module 7: Reproducing All 5 Live QNX 8.0 Verification Gates
 
-From the repository root, verify host invariants, trained MLP OOD ablation, daemon transitions, gateway E2E behavior, and frontend truth tests:
+From the repository root, verify all host invariants (12/12 C11 suites + 4-baseline OOD eval + WebSocket E2E + truthContract tests):
 ```bash
 ./scripts/verify-gates.sh --mode host
 ```
 
-Inside a sourced QNX SDP 8.0 environment, build, rebuild the QEMU image, boot QEMU, and execute all live QNX gates (Gates 1 to 5b):
+Inside a sourced QNX SDP 8.0 environment, merge policy, rebuild the QEMU image, boot QEMU, and execute all live QNX gates (Gates 1 to 5b):
 ```bash
 source ~/qnx800/qnxsdp-env.sh
 ./scripts/build-qnx.sh --image-dir /path/to/qemu-vm
-(cd /path/to/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build)
+./scripts/merge-secpol.sh --base /path/to/base.secpol --out /path/to/qemu-vm/merged.secpol
+(cd /path/to/qemu-vm && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/qemu-vm/merged.secpol --build)
 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```
@@ -237,4 +267,4 @@ source ~/qnx800/qnxsdp-env.sh
 - [ ] All 5 `pidin` processes run under distinct confined `secpol` types with `drv_pci_stage` (`72f`) and `safety_arbiter` (`68f`) isolated above the `1..63` unprivileged band via `_NTO_CHF_FIXED_PRIORITY`.
 - [ ] `ai_planner` returns `EPERM` on all 4 negative probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`, and `SCHED_FIFO:68`).
 - [ ] `kill -11` revokes authority and recovers `/aegis_stage_shm` with `lost_encoder_steps == 0` while remaining `MOTION_INHIBITED`.
-- [ ] C11 invariant suite records `10/10` passes (`50,000` steps `min_h = +0.1636 mm`, `breaches = 0`) and `1,000`-episode OOD eval drops policy violations from `57.25%` (`458/800` neural-only) and `65.80%` (`658/1,000` mixed) to `0.00%` (`0/1,000`).
+- [ ] C11 invariant suite records `12/12` passes (`50,000` bifurcation steps + `64,000` continuous swept probes, `breaches = 0`) and `1,000`-episode OOD eval matches unfiltered accuracy on feasible targets (`0.154 mm` vs `0.152 mm`, `100.00% < 1.0 mm`) with `0.00%` violations.

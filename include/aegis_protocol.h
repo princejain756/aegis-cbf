@@ -15,6 +15,8 @@ extern "C" {
 #define AEGIS_MIN_SAFETY_MARGIN_MM  2.00
 #define AEGIS_LASER_INTERLOCK_MM    2.50
 #define AEGIS_MAX_TIP_SPEED_MM_S    25.00
+#define AEGIS_MAX_ACTUATE_DT_S      0.105
+#define AEGIS_MAX_STEP_DISP_MM      2.65
 #define AEGIS_MAX_LASER_MW          1500u
 
 /* Shared stage workspace bounds (enforced consistently in CBF prediction & actuator stage) */
@@ -160,7 +162,8 @@ typedef struct {
     uint8_t  ckpt_crc_valid;
     uint32_t applied_laser_mw;
     uint8_t  actuator_output_confirmed;
-    uint8_t  reserved_pad[3];
+    uint8_t  driver_actuated;
+    uint8_t  reserved_pad[2];
     uint64_t cbf_projections_count;
     uint64_t total_control_ticks;
     uint64_t boundary_breaches_count;

@@ -29,6 +29,9 @@ aegis_reject_reason_t aegis_authority_validate_frame(
     int64_t now_ns
 );
 
+/* Independent driver-side check of dt_sec, |v| <= AEGIS_MAX_TIP_SPEED_MM_S, and per-step displacement */
+bool aegis_validate_actuation_bounds(const double vel_mm_s[3], double dt_sec);
+
 const char *aegis_authority_state_label(authority_state_t state);
 const char *aegis_reject_reason_label(aegis_reject_reason_t reason);
 const char *aegis_planner_mode_label(aegis_planner_mode_t mode);

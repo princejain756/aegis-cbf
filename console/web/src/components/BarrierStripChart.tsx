@@ -1,7 +1,12 @@
 import { useEffect, useRef } from "react";
 import type { BarrierSample, FeedFreshness } from "../types/telemetry";
-import { formatMmSigned, formatMw } from "../lib/displayLabels";
-import { resolveCanonicalClearance } from "../lib/truthContract";
+import { formatMw } from "../lib/displayLabels";
+import {
+  formatClearanceMm,
+  formatMarginMm,
+  isTelemetryGap,
+  resolveCanonicalClearance,
+} from "../lib/truthContract";
 
 interface BarrierStripChartProps {
   history: BarrierSample[];
@@ -222,14 +227,7 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
 
         const isGapAfterPrev = (i: number): boolean => {
           if (i <= 0) return true;
-          const prev = win[i - 1];
-          const curr = win[i];
-          const rxDelta =
-            curr.rx_ms !== undefined && prev.rx_ms !== undefined
-              ? curr.rx_ms - prev.rx_ms
-              : curr.elapsed_ms - prev.elapsed_ms;
-          const elapsedDelta = curr.elapsed_ms - prev.elapsed_ms;
-          return rxDelta > GAP_BREAK_MS || elapsedDelta > GAP_BREAK_MS || elapsedDelta < 0;
+          return isTelemetryGap(win[i - 1], win[i], GAP_BREAK_MS);
         };
 
         // Strict plot-area clipping (including top y=2..18 annotation gutter for [E#] badges)
@@ -503,7 +501,7 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
 
         drawTrace(radiusColor, 1.35, [4, 3], (s) => toY1(s.carotid_radius_mm));
         drawTrace(dLineColor, 1.9, [], (s) => toY1(s.signed_dist_mm), true, 6.5, (s) => s.signed_dist_mm);
-        drawTrace(hLineColor, 1.9, [], (s) => toY2(s.cbf_h_mm), true, 1.25, (s) => s.cbf_h_mm);
+        drawTrace(hLineColor, 1.9, [], (s) => toY2(s.signed_dist_mm - 2.0), true, 1.25, (s) => s.signed_dist_mm - 2.0);
 
         // Draw 2.00 mm floor and 0.00 mm datum ABOVE traces so contact against threshold stays crisp & never vanishes
         ctx.save();
@@ -519,7 +517,7 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
         ctx.restore();
 
         // Compact ceiling indicator when visible trace exceeds +1.25 mm high-res band
-        if (win.some((s) => s.cbf_h_mm > 1.25)) {
+        if (win.some((s) => s.signed_dist_mm - 2.0 > 1.25)) {
           ctx.fillStyle = hLineColor;
           ctx.font = '600 9px "Geist Mono", ui-monospace, monospace';
           ctx.textAlign = "left";
@@ -531,8 +529,9 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
         let minSampleIdx = -1;
         let minSampleVal = Infinity;
         for (let i = 0; i < win.length; i++) {
-          if (Number.isFinite(win[i].cbf_h_mm) && win[i].cbf_h_mm < minSampleVal) {
-            minSampleVal = win[i].cbf_h_mm;
+          const hVal = win[i].signed_dist_mm - 2.0;
+          if (Number.isFinite(hVal) && hVal < minSampleVal) {
+            minSampleVal = hVal;
             minSampleIdx = i;
           }
         }
@@ -551,7 +550,7 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
           ctx.closePath();
           ctx.stroke();
           ctx.fill();
-          const minTxt = `min ${formatMmSigned(minSampleVal)}`;
+          const minTxt = `min ${formatMarginMm(minSampleVal)}`;
           ctx.font = '600 9.5px "Geist Mono", ui-monospace, monospace';
           const twM = ctx.measureText(minTxt).width + 6;
           const thM = 13;
@@ -620,8 +619,7 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
     const curr = visibleWin[i];
     if (i > 0) {
       const prev = visibleWin[i - 1];
-      const rxDelta = (curr.rx_ms ?? curr.elapsed_ms) - (prev.rx_ms ?? prev.elapsed_ms);
-      if (rxDelta > GAP_BREAK_MS) {
+      if (isTelemetryGap(prev, curr, GAP_BREAK_MS)) {
         gapCount += 1;
       }
       if (curr.actuator_output_confirmed !== true && prev.actuator_output_confirmed === true) {
@@ -663,14 +661,14 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
             {unconfCount > 0 ? ` · ${unconfCount} unconf` : ""})
           </span>
         </div>
-        <div className="flex flex-nowrap overflow-hidden items-center gap-x-2 text-[10.5px]">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
           <span className="inline-flex items-center gap-1 numeral whitespace-nowrap">
             <span className="h-2 w-2 rounded-full bg-[#0F5E54] dark:bg-[#67C4B4]" />
-            <span>d(x) {Number.isFinite(latestCanon.dMm) ? `${latestCanon.dMm.toFixed(2)} mm` : "N/A"}</span>
+            <span>d(x) {formatClearanceMm(latestCanon.rawDMm)}</span>
           </span>
           <span className="inline-flex items-center gap-1 numeral whitespace-nowrap">
             <span className="h-2 w-2 rounded-full bg-[#8A4F00] dark:bg-[#E0AE58]" />
-            <span>h(x) {Number.isFinite(latestCanon.hMm) ? formatMmSigned(latestCanon.hMm) : "N/A"}</span>
+            <span>h(x) {formatMarginMm(latestCanon.rawHMm)}</span>
           </span>
           <span className="inline-flex items-center gap-1 numeral whitespace-nowrap">
             <span className="h-0.5 w-[18px] border-t-2 border-dashed border-[#DC2626] dark:border-[#F87171]" />

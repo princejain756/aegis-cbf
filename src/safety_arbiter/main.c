@@ -28,6 +28,7 @@ typedef struct {
     aegis_bifurcation_t carotid_bif;
     int               drv_fd;
     int64_t           boot_ns;
+    int64_t           plant_origin_ns;
     int64_t           last_tick_ns;
     double            cardiac_phase;
     aegis_vec3_t      tip_pos_mm;
@@ -47,6 +48,7 @@ typedef struct {
     bool              laser_latched_off;
     bool              infeasible_hold;
     bool              actuator_output_confirmed;
+    bool              driver_actuated_tick;
     uint32_t          applied_laser_mw;
 
     aegis_planner_mode_t planner_mode;
@@ -333,8 +335,11 @@ static const char *rearm_block_reason(void) {
 }
 
 static void step_control(int64_t now, double dt) {
-    g_arb.cardiac_phase = fmod(g_arb.cardiac_phase + dt * g_arb.carotid_bif.cardiac_freq_hz, 1.0);
+    double plant_sec = (double)(now - g_arb.plant_origin_ns) / 1e9;
+    g_arb.cardiac_phase = fmod(plant_sec * g_arb.carotid_bif.cardiac_freq_hz, 1.0);
+    if (g_arb.cardiac_phase < 0.0) g_arb.cardiac_phase += 1.0;
     g_arb.total_control_ticks += 1u;
+    g_arb.driver_actuated_tick = false;
 
     if (!g_arb.driver_online) {
         try_connect_driver(now, false);
@@ -365,6 +370,7 @@ static void step_control(int64_t now, double dt) {
     }
 
     bool planner_frame_ready =
+        (dt > 0.0) &&
         (!g_arb.planner_frozen) &&
         (g_arb.auth.state == AEGIS_AUTH_ARMED) &&
         g_arb.has_valid_planner_frame &&
@@ -414,6 +420,7 @@ static void step_control(int64_t now, double dt) {
             }
         }
 
+        bool actuated = false;
         if (!cbf.infeasible_hold && frame.sequence > g_arb.last_actuated_seq) {
             aegis_hw_devctl_t hw;
             memset(&hw, 0, sizeof(hw));
@@ -427,13 +434,19 @@ static void step_control(int64_t now, double dt) {
             }
             sync_reply_from_drv(&hw.reply);
             g_arb.expected_encoder_steps = hw.reply.encoder_steps;
+            actuated = true;
         } else if (cbf.infeasible_hold || cbf.laser_latched_off) {
             inhibit_driver_output(now);
         }
 
-        g_arb.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
-        g_arb.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
-        g_arb.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
+        g_arb.driver_actuated_tick = actuated;
+        if (actuated) {
+            g_arb.safe_vel_mm_s[0] = cbf.safe_vel_mm_s[0];
+            g_arb.safe_vel_mm_s[1] = cbf.safe_vel_mm_s[1];
+            g_arb.safe_vel_mm_s[2] = cbf.safe_vel_mm_s[2];
+        } else {
+            g_arb.safe_vel_mm_s[0] = g_arb.safe_vel_mm_s[1] = g_arb.safe_vel_mm_s[2] = 0.0;
+        }
         compute_wall_witness();
         return;
     }
@@ -464,9 +477,9 @@ static int on_timer_pulse(message_context_t *ctp, int code, unsigned flags, void
                      dt * 1000.0, (unsigned long long)prev);
             push_event(now, "safety_arbiter", "DEADLINE_MISS", "Inhibited", d);
         }
-        dt = 0.033;
+        dt = 0.0;
     } else if (dt <= 0.0) {
-        dt = 0.033;
+        dt = 0.0;
     }
     g_arb.last_tick_ns = now;
     step_control(now, dt);
@@ -686,6 +699,7 @@ static void populate_snapshot(aegis_full_snapshot_t *snap, int64_t now) {
     snap->base.cbf_active = g_arb.cbf_active ? 1u : 0u;
     snap->base.laser_latched_off = g_arb.laser_latched_off ? 1u : 0u;
     snap->base.actuator_output_confirmed = g_arb.actuator_output_confirmed ? 1u : 0u;
+    snap->base.driver_actuated = g_arb.driver_actuated_tick ? 1u : 0u;
     snap->base.infeasible_hold = g_arb.infeasible_hold ? 1u : 0u;
     snap->base.ckpt_crc_valid = g_arb.ckpt_crc_valid;
     snap->base.applied_laser_mw = g_arb.applied_laser_mw;
@@ -980,6 +994,7 @@ int main(int argc, char **argv) {
     arb_slog_init();
     int64_t now = monotonic_ns();
     g_arb.boot_ns = now;
+    g_arb.plant_origin_ns = now;
     g_arb.last_tick_ns = now;
     g_arb.arbiter_pid = (int32_t)getpid();
     g_arb.drv_fd = -1;

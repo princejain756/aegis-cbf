@@ -23,10 +23,16 @@ export const AUTHORITY_HEADLINES: Readonly<Record<string, string>> = {
 export function formatMmSigned(value: number | null | undefined): string {
   const n = Number(value);
   if (!Number.isFinite(n)) return "Not sampled";
+  if (n < 0) {
+    const absVal = Math.abs(n);
+    return absVal < 0.05 ? `-${absVal.toFixed(3)} mm` : `-${absVal.toFixed(2)} mm`;
+  }
+  if (n > 0 && n < 0.05) {
+    return `+${n.toFixed(3)} mm`;
+  }
   const rounded = Math.round(n * 100) / 100;
   if (Object.is(rounded, -0) || rounded === 0) return "+0.00 mm";
-  const sign = rounded > 0 ? "+" : "-";
-  return `${sign}${Math.abs(rounded).toFixed(2)} mm`;
+  return `+${rounded.toFixed(2)} mm`;
 }
 
 export function formatMw(value: number | null | undefined): string {

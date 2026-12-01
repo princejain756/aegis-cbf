@@ -85,6 +85,7 @@ if [[ -n "$IMAGE_DIR" ]]; then
   done
   cp -f "$ROOT_DIR/qnx/policy/aegis.secpol" "$IMAGE_DIR/aegis.secpol"
   echo "[build-qnx] Staged binaries into $IMAGE_DIR/local/files/system/bin/."
-  echo "[build-qnx] Rebuild the QEMU image from $IMAGE_DIR with:"
-  echo "  mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/path/to/merged.secpol --build"
+  echo "[build-qnx] Merge your base QEMU policy and rebuild the QEMU image:"
+  echo "  ./scripts/merge-secpol.sh --base /path/to/base.secpol --out $IMAGE_DIR/merged.secpol"
+  echo "  (cd $IMAGE_DIR && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=$IMAGE_DIR/merged.secpol --build)"
 fi

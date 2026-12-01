@@ -840,7 +840,7 @@ export function SurgicalViewport({
         data-testid="viewport-status-card"
         className="pointer-events-none absolute top-3 left-4 inline-flex items-center gap-2 text-[11px] font-medium text-[var(--text-meta)] bg-[var(--bg-surface)]/92 border border-[var(--border-line)] rounded-md px-2.5 py-1 backdrop-blur-[2px]"
       >
-        <span>2-capsule bifurcation + 28 mm shaft CBF</span>
+        <span>Telemetry schematic · 2-capsule + 28 mm shaft (illustrative media)</span>
         <span className="h-3 w-px bg-[var(--border-line)]" />
         <span className="font-semibold text-[var(--text-ink)]">
           {formatViewportStatus(snapshot, freshness) === "Live 30 Hz"
@@ -878,7 +878,7 @@ export function SurgicalViewport({
       {/* Bottom-right complete vector, target, contact & shell legend (desktop/tablet) */}
       <div
         data-testid="viewport-legend-card"
-        className={`pointer-events-none absolute bottom-3 hidden sm:flex ${isCompactHud ? "right-3 px-2 py-1 text-[10px] gap-1.5" : "right-4 px-2.5 py-1.5 text-[10.5px] gap-2"} items-center text-[var(--text-muted)] bg-[var(--bg-surface)]/92 border border-[var(--border-line)] rounded backdrop-blur-[2px]`}
+        className={`pointer-events-none absolute bottom-3 hidden sm:flex ${isCompactHud ? "right-3 px-2 py-1 text-[10px] gap-x-2 gap-y-0.5 flex-wrap justify-end max-w-[340px]" : "right-4 px-2.5 py-1.5 text-[10.5px] gap-2"} items-center text-[var(--text-muted)] bg-[var(--bg-surface)]/92 border border-[var(--border-line)] rounded backdrop-blur-[2px]`}
       >
         <span className="inline-flex items-center gap-1 whitespace-nowrap">
           <span className="w-3 h-1.5 border-t-2 border-[#0284C7] dark:border-[#38BDF8] bg-[#0284C7]/20 dark:bg-[#38BDF8]/20" />
@@ -889,15 +889,15 @@ export function SurgicalViewport({
             <span className="w-2.5 h-[2px] border-t-2 border-dashed border-[#A72D26] dark:border-[#EE8A82]" />
             <span className="w-1.5 h-1.5 rotate-45 border-t border-r border-[#A72D26] dark:border-[#EE8A82] -ml-1" />
           </span>
-          Proposed
+          AI proposed
         </span>
         <span className="inline-flex items-center gap-1 whitespace-nowrap">
           <span className="w-3 h-[2.5px] bg-[#B46B00] dark:bg-[#E0AE58]" />
-          Applied
+          CBF filtered
         </span>
         <span className="inline-flex items-center gap-1 whitespace-nowrap">
           <span className="w-3 h-[2px] border-t-2 border-dotted border-[#0F5E54] dark:border-[#67C4B4]" />
-          Trail
+          Driver ack trail
         </span>
         <span className="inline-flex items-center gap-1 whitespace-nowrap">
           <span className="w-2.5 h-2.5 rounded-full border border-[#0E6E86] dark:border-[#79BCC8] inline-flex items-center justify-center">

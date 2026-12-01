@@ -8,8 +8,11 @@ import {
   formatActiveBranch,
   formatActuatorPowerState,
   formatCheckpointStatus,
+  formatClearanceMm,
   formatHeaderEpoch,
+  formatMarginMm,
   formatViewportStatus,
+  isTelemetryGap,
   isValidEventRow,
   isValidTelemetryPacket,
   resolveCanonicalClearance,
@@ -54,6 +57,8 @@ test("verifyBar0Id and verifyBar0Liveness reject mismatches and missing samples"
 
   assert.equal(verifyBar0Liveness("0x5AA50FF0").status, "Match");
   assert.equal(verifyBar0Liveness("0x00000000").status, "Mismatch");
+  assert.equal(verifyBar0Liveness("0x010000ED_BAD").status, "Not sampled");
+  assert.equal(verifyBar0Liveness("0x123456789").status, "Not sampled");
   assert.equal(verifyBar0Liveness("Not sampled").status, "Not sampled");
 });
 
@@ -232,7 +237,23 @@ test("isValidTelemetryPacket, formatViewportStatus, and formatHeaderEpoch reject
   assert.equal(isValidTelemetryPacket({ ...validPacket, active_branch: 2 }), false);
   assert.equal(isValidTelemetryPacket({ ...validPacket, planner_mode: 9 }), false);
   assert.equal(isValidEventRow({ seq: 1, elapsed_ms: 10, source: "s", event: "E", outcome: "Ok", detail: "d" }), true);
-  assert.equal(resolveCanonicalClearance({ signed_dist_mm: 2.254, tip_clearance_mm: 2.254, shaft_clearance_mm: 2.254 }).hMm, 0.25);
+  assert.equal(isValidTelemetryPacket({ ...validPacket, signed_dist_mm: 2.5, cbf_h_mm: 0.1 }), false);
+
+  const minorBreach = resolveCanonicalClearance({
+    signed_dist_mm: 1.999,
+    tip_clearance_mm: 1.999,
+    shaft_clearance_mm: 2.4,
+  });
+  assert.equal(minorBreach.isBreach, true);
+  assert.ok(minorBreach.rawHMm < 0);
+  assert.equal(formatMarginMm(minorBreach.rawHMm), "-0.001 mm");
+  assert.equal(formatClearanceMm(minorBreach.rawDMm), "1.999 mm");
+  assert.equal(formatMarginMm(0.004), "+0.004 mm");
+  assert.equal(formatMarginMm(0.34), "+0.34 mm");
+
+  assert.equal(isTelemetryGap({ rx_ms: 100, elapsed_ms: 100 }, { rx_ms: 340, elapsed_ms: 340 }, 250), false);
+  assert.equal(isTelemetryGap({ rx_ms: 100, elapsed_ms: 100 }, { rx_ms: 360, elapsed_ms: 360 }, 250), true);
+  assert.equal(isTelemetryGap({ rx_ms: 100, elapsed_ms: 300 }, { rx_ms: 130, elapsed_ms: 280 }, 250), true);
 
   const retired = new Set(["0xOLD1", "0xOLD2"]);
   assert.equal(shouldAcceptBootSession("0xCURR", retired, "0xCURR"), true);
