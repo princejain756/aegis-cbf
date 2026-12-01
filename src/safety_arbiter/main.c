@@ -64,6 +64,7 @@ typedef struct {
     uint64_t          last_actuated_frame_epoch;
     uint64_t          mode_cbf_projections[4];
     uint64_t          mode_stale_rejections[4];
+    uint64_t          invalid_mode_rejections;
 
     uint64_t          event_seq;
     uint64_t          revoked_epoch;
@@ -414,7 +415,9 @@ static void step_control(int64_t now, double dt) {
 
         if (cbf.cbf_active) {
             g_arb.cbf_projections_count += 1u;
-            g_arb.mode_cbf_projections[frame.planner_mode & 3u] += 1u;
+            if (frame.planner_mode < AEGIS_PLANNER_MODE_COUNT) {
+                g_arb.mode_cbf_projections[frame.planner_mode] += 1u;
+            }
             if (!was_cbf || frame.planner_mode != g_arb.last_cbf_proj_mode) {
                 g_arb.last_cbf_proj_mode = frame.planner_mode;
                 char d[156];
@@ -792,6 +795,7 @@ static void populate_snapshot(aegis_full_snapshot_t *snap, int64_t now) {
         snap->mode_cbf_projections[i] = g_arb.mode_cbf_projections[i];
         snap->mode_stale_rejections[i] = g_arb.mode_stale_rejections[i];
     }
+    snap->invalid_mode_rejections = g_arb.invalid_mode_rejections;
 
     snap->ring_count = g_arb.ring_count;
     for (int i = 0; i < g_arb.ring_count && i < AEGIS_MAX_EVENTS_RING; i++) {
@@ -884,8 +888,14 @@ static int io_devctl_intent(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_
             g_arb.last_logged_reject = 0u;
             g_arb.last_logged_reject_mode = 0xFFFFFFFFu;
         } else {
-            if (rej == AEGIS_REJECT_STALE_EPOCH || rej == AEGIS_REJECT_BAD_SESSION) {
-                g_arb.mode_stale_rejections[req.frame.planner_mode & 3u] += 1u;
+            if (rej == AEGIS_REJECT_INVALID_MODE) {
+                g_arb.invalid_mode_rejections += 1u;
+            } else if (rej == AEGIS_REJECT_STALE_EPOCH || rej == AEGIS_REJECT_BAD_SESSION) {
+                if (req.frame.planner_mode < AEGIS_PLANNER_MODE_COUNT) {
+                    g_arb.mode_stale_rejections[req.frame.planner_mode] += 1u;
+                } else {
+                    g_arb.invalid_mode_rejections += 1u;
+                }
             }
             if (g_arb.auth.state == AEGIS_AUTH_ARMED &&
                 ((uint32_t)rej != g_arb.last_logged_reject ||

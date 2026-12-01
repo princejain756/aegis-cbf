@@ -80,6 +80,8 @@ aegis_reject_reason_t aegis_authority_validate_frame(
         rej = AEGIS_REJECT_BAD_VERSION;
     } else if (frame->boot_session != ctx->boot_session || ctx->boot_session == 0u) {
         rej = AEGIS_REJECT_BAD_SESSION;
+    } else if (frame->planner_mode >= AEGIS_PLANNER_MODE_COUNT) {
+        rej = AEGIS_REJECT_INVALID_MODE;
     } else if (ctx->state != AEGIS_AUTH_ARMED) {
         rej = (frame->authority_epoch < ctx->authority_epoch)
             ? AEGIS_REJECT_STALE_EPOCH
@@ -162,6 +164,7 @@ const char *aegis_reject_reason_label(aegis_reject_reason_t reason) {
         case AEGIS_REJECT_NOT_ARMED:        return "Actuator Inhibited (Not Armed)";
         case AEGIS_REJECT_NONFINITE_INPUT:  return "Non-Finite Trajectory Rejected";
         case AEGIS_REJECT_SECPOL_DENIED:    return "Kernel secpol Denied";
+        case AEGIS_REJECT_INVALID_MODE:     return "Invalid Planner Mode";
         default:                            return "Rejected";
     }
 }

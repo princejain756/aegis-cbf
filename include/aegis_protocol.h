@@ -61,6 +61,7 @@ typedef enum {
     AEGIS_MODE_TANGENTIAL_SATURATION = 2,
     AEGIS_MODE_STALE_EPOCH_REPLAY = 3
 } aegis_planner_mode_t;
+#define AEGIS_PLANNER_MODE_COUNT    4u
 
 typedef enum {
     AEGIS_AUTH_DISARMED = 0,
@@ -82,7 +83,8 @@ typedef enum {
     AEGIS_REJECT_LEASE_OVERSIZED = 7,
     AEGIS_REJECT_NOT_ARMED = 8,
     AEGIS_REJECT_NONFINITE_INPUT = 9,
-    AEGIS_REJECT_SECPOL_DENIED = 10
+    AEGIS_REJECT_SECPOL_DENIED = 10,
+    AEGIS_REJECT_INVALID_MODE = 11
 } aegis_reject_reason_t;
 
 typedef struct {
@@ -322,6 +324,7 @@ typedef struct {
     uint64_t last_actuated_frame_epoch;
     uint64_t mode_cbf_projections[4];
     uint64_t mode_stale_rejections[4];
+    uint64_t invalid_mode_rejections;
     int32_t  ring_count;
     aegis_event_row_t events[AEGIS_MAX_EVENTS_RING];
 } aegis_full_snapshot_t;

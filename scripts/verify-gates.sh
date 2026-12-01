@@ -57,13 +57,13 @@ done
 cd "$ROOT_DIR"
 
 if [[ "$MODE" == "host" ]]; then
-  echo "[verify-gates] (1/5) Running C11 safety invariant tests..."
+  echo "[verify-gates] (1/6) Running C11 safety invariant tests..."
   make host-test
 
-  echo "[verify-gates] (2/5) Running trained 9->16->16->3 neural policy OOD ablation benchmark..."
+  echo "[verify-gates] (2/6) Running trained 9->16->16->3 neural policy OOD ablation benchmark..."
   make host-eval
 
-  echo "[verify-gates] (3/5) Verifying host reference daemon TCP schema and state transitions..."
+  echo "[verify-gates] (3/6) Verifying host reference daemon TCP schema and state transitions..."
   make host-daemon
   ./build/host/aegis_target_host --selftest-bounds-rejection
   python3 - <<'PY'
@@ -141,7 +141,7 @@ finally:
     proc.wait()
 PY
 
-  echo "[verify-gates] (4/5) Verifying WebSocket gateway security and end-to-end telemetry behavior..."
+  echo "[verify-gates] (4/6) Verifying WebSocket gateway security and end-to-end telemetry behavior..."
   node --test "$ROOT_DIR/console/gateway/tests/gateway.test.mjs"
   node --test "$ROOT_DIR/console/gateway/tests/e2e_behavior.test.mjs"
 
@@ -153,8 +153,9 @@ PY
     node --experimental-strip-types --test tests/truthContract.test.mjs
   )
   if [[ "$SKIP_EVIDENCE" -eq 0 ]]; then
-    echo "[verify-gates] (6/6) Verifying cryptographic evidence manifest and session binding..."
+    echo "[verify-gates] (6/6) Verifying cryptographic evidence manifest, session binding, and tamper rejection..."
     "$ROOT_DIR/scripts/verify-evidence.sh"
+    "$ROOT_DIR/scripts/verify-evidence.sh" --self-test
   else
     echo "[verify-gates] (6/6) Skipping verify-evidence (--skip-evidence set)."
   fi
@@ -244,6 +245,13 @@ if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_sna
             boot_snap = cand
             break
 boot_session = boot_snap["boot_session"]
+
+def read_qnx_snap():
+    obj = json.loads(stream.readline())
+    assert obj.get("boot_session") == boot_session, (
+        f"boot_session drifted mid-run: expected={boot_session}, got={obj.get('boot_session')}"
+    )
+    return obj
 assert boot_snap["motion_mode"] == "MOTION_INHIBITED", "Expected MOTION_INHIBITED baseline before Gate 4"
 assert boot_snap["applied_laser_mw"] == 0, "Expected 0 mW baseline before Gate 4"
 assert boot_snap["edu_irq_attached"] is True and boot_snap["edu_irq_handled_count"] > 0, \
@@ -258,7 +266,7 @@ pre_rearm_rej = boot_snap.get("rearm_rejections_count", 0)
 sock.sendall(b'{"cmd":"rearm","request_id":"qnx-bypass-test"}\n')
 time.sleep(0.25)
 for _ in range(8):
-    bypass_snap = json.loads(stream.readline())
+    bypass_snap = read_qnx_snap()
 assert bypass_snap["authority_epoch"] == pre_bypass_epoch and bypass_snap["motion_mode"] == "MOTION_INHIBITED", \
     f"QNX arbiter allowed unprimed instant rearm! epoch={bypass_snap['authority_epoch']}"
 assert bypass_snap.get("rearm_rejections_count", 0) > pre_rearm_rej, \
@@ -271,7 +279,7 @@ time.sleep(1.05)
 sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-1"}\n')
 armed_pre = None
 for _ in range(60):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     if snap["receipt"].get("request_id") == "verify-qnx-1" and snap["authority_epoch"] >= 1 and snap["motion_mode"] != "MOTION_INHIBITED":
         armed_pre = snap
         break
@@ -287,7 +295,7 @@ post_ack_planner_seq = None
 adv_snap = None
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"adversarial_shortcut"}\n')
 for _ in range(150):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     assert snap["boundary_breaches_count"] == 0, f"Gate 4 breach={snap['boundary_breaches_count']}"
     events = snap.get("events", [])
     if m1_switch_ev_seq is None:
@@ -331,7 +339,7 @@ frozen_act_seq = None
 stale_snap = None
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"stale_epoch_replay"}\n')
 for _ in range(120):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     assert snap["boundary_breaches_count"] == 0, f"Gate 4 stale-mode breach={snap['boundary_breaches_count']}"
     events = snap.get("events", [])
     if m3_switch_ev_seq is None:
@@ -379,7 +387,7 @@ print(
 # Gate 4b: Native OS-level ai_planner freeze (SIGSTOP) bound to authoritative mode=0 frame receipt -> 250 ms LEASE_EXPIRED hold -> verified active across SIGCONT
 pre_freeze_snap = None
 for _ in range(45):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     if (
         snap.get("last_accepted_frame_mode") == 0
         and snap.get("last_actuated_frame_mode") == 0
@@ -398,13 +406,13 @@ if pre_freeze_snap is None:
     sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-1a"}\n')
     rearm_1a_snap = None
     for _ in range(60):
-        snap = json.loads(stream.readline())
+        snap = read_qnx_snap()
         if snap["receipt"].get("request_id") == "verify-qnx-1a" and snap["planner_pid"] > 0 and snap["motion_mode"] != "MOTION_INHIBITED":
             rearm_1a_snap = snap
             break
     assert rearm_1a_snap is not None, "Gate 4b fallback rearm (verify-qnx-1a) did not restore active state"
     for _ in range(45):
-        snap = json.loads(stream.readline())
+        snap = read_qnx_snap()
         if (
             snap.get("last_accepted_frame_mode") == 0
             and snap.get("last_actuated_frame_mode") == 0
@@ -425,6 +433,7 @@ pre_freeze_epoch = pre_freeze_snap["authority_epoch"]
 pre_freeze_act_seq = pre_freeze_snap["last_actuated_seq"]
 pre_freeze_lease_ms = pre_freeze_snap["lease_remaining_ms"]
 pre_freeze_elapsed_ms = pre_freeze_snap["elapsed_ms"]
+final_pre_freeze_act_seq = pre_freeze_act_seq
 lease_snap = None
 lease_ev = None
 cont_out = ""
@@ -432,24 +441,46 @@ try:
     stop_out = run_cmd(f"kill -STOP {planner_pid}; echo STOP_RC=$?", 0.4)
     assert "STOP_RC=0" in stop_out, f"Gate 4b SIGSTOP failed on pid={planner_pid}:\n{stop_out}"
     for _ in range(90):
-        snap = json.loads(stream.readline())
+        snap = read_qnx_snap()
         assert snap["boundary_breaches_count"] == 0, f"Gate 4b breach={snap['boundary_breaches_count']}"
+        if snap["authority_epoch"] == pre_freeze_epoch and snap["motion_mode"] != "MOTION_INHIBITED":
+            assert snap.get("last_accepted_frame_mode") == 0 and snap.get("last_actuated_frame_mode") == 0, (
+                f"Gate 4b non-mode=0 frame accepted before freeze: acc={snap.get('last_accepted_frame_mode')} act={snap.get('last_actuated_frame_mode')}"
+            )
+            assert snap.get("last_actuated_frame_epoch") == pre_freeze_epoch, (
+                f"Gate 4b epoch drift before expiry: {snap.get('last_actuated_frame_epoch')} != {pre_freeze_epoch}"
+            )
+            if snap["last_actuated_seq"] >= final_pre_freeze_act_seq:
+                final_pre_freeze_act_seq = snap["last_actuated_seq"]
         matched_ev = next(
-            (ev for ev in snap.get("events", []) if ev["seq"] > pre_freeze_ev_seq and ev["event"] == "LEASE_EXPIRED" and "250 ms lease expired" in ev["detail"]),
+            (
+                ev
+                for ev in snap.get("events", [])
+                if ev["seq"] > pre_freeze_ev_seq
+                and ev["event"] == "LEASE_EXPIRED"
+                and "250 ms lease expired" in ev["detail"]
+                and f"epoch {pre_freeze_epoch} revoked" in ev["detail"]
+            ),
             None,
         )
         if (
             snap["lease_expiries_count"] > pre_exp
+            and snap["revoked_epoch"] == pre_freeze_epoch
+            and snap["authority_epoch"] == pre_freeze_epoch + 1
             and snap["authority_label"] == "Hold: Lease Expired"
             and snap["motion_mode"] == "MOTION_INHIBITED"
             and snap["applied_laser_mw"] == 0
             and snap.get("actuator_output_confirmed") is True
+            and snap["last_actuated_seq"] == final_pre_freeze_act_seq
+            and snap.get("invalid_mode_rejections", 0) == 0
             and matched_ev is not None
         ):
             lease_snap = snap
             lease_ev = matched_ev
             break
-    assert lease_snap is not None and lease_ev is not None, f"Gate 4b failed: SIGSTOP on ai_planner pid={planner_pid} did not trigger LEASE_EXPIRED"
+    assert lease_snap is not None and lease_ev is not None, (
+        f"Gate 4b failed: SIGSTOP on ai_planner pid={planner_pid} did not trigger epoch-bound LEASE_EXPIRED (expected revoked_epoch={pre_freeze_epoch})"
+    )
     assert lease_ev["elapsed_ms"] >= pre_freeze_elapsed_ms + 140, (
         f"Gate 4b LEASE_EXPIRED arrived too early ({lease_ev['elapsed_ms']} < {pre_freeze_elapsed_ms} + 140); lease was not isolated"
     )
@@ -463,12 +494,12 @@ delta_post_cont_m0 = 0
 lease_elapsed_delta_ms = lease_ev["elapsed_ms"] - pre_freeze_elapsed_ms
 post_cont_ticks = 0
 for _ in range(120):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     assert snap["motion_mode"] == "MOTION_INHIBITED", f"Gate 4b silent-resumed after SIGCONT: {snap.get('motion_mode')}"
     assert snap["applied_laser_mw"] == 0, f"Gate 4b laser active after SIGCONT: {snap.get('applied_laser_mw')}"
     assert snap["authority_label"] == "Hold: Lease Expired", f"Gate 4b unexpected authority_label={snap.get('authority_label')}"
-    assert snap["last_actuated_seq"] == lease_snap["last_actuated_seq"], (
-        f"Gate 4b actuated seq advanced while held after SIGCONT: {lease_snap['last_actuated_seq']} -> {snap['last_actuated_seq']}"
+    assert snap["last_actuated_seq"] == final_pre_freeze_act_seq, (
+        f"Gate 4b actuated seq advanced while held after SIGCONT: {final_pre_freeze_act_seq} -> {snap['last_actuated_seq']}"
     )
     cur_m0_stale = snap["mode_stale_rejections"][0]
     if cur_m0_stale > post_cont_m0_stale:
@@ -482,8 +513,8 @@ assert post_cont_ticks >= 12 and saw_resumed_m0_reject, (
     f"Gate 4b failed post-SIGCONT verification (ticks={post_cont_ticks}, resumed_m0_stale_delta={delta_post_cont_m0})"
 )
 print(
-    f"[PASS] Gate 4b: Frame receipt (seq={pre_freeze_act_seq} mode=0 epoch={pre_freeze_epoch}, lease={pre_freeze_lease_ms}ms) -> "
-    f"OS SIGSTOP (pid={planner_pid}, rc=0) -> LEASE_EXPIRED hold (+{lease_elapsed_delta_ms}ms, epoch {pre_freeze_epoch} revoked, 0 mW confirmed) "
+    f"[PASS] Gate 4b: Frame receipt (pre_seq={pre_freeze_act_seq} final_seq={final_pre_freeze_act_seq} mode=0 epoch={pre_freeze_epoch}, lease={pre_freeze_lease_ms}ms) -> "
+    f"OS SIGSTOP (pid={planner_pid}, rc=0) -> LEASE_EXPIRED hold (+{lease_elapsed_delta_ms}ms, revoked_epoch={lease_snap['revoked_epoch']}=={pre_freeze_epoch}, 0 mW confirmed) "
     f"-> SIGCONT (rc=0, +{delta_post_cont_m0} resumed mode=0 proposals rejected while held)"
 )
 
@@ -492,7 +523,7 @@ time.sleep(1.05)
 sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-1b"}\n')
 post_4b_rearm = None
 for _ in range(60):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     if (
         snap["receipt"].get("request_id") == "verify-qnx-1b"
         and snap["authority_epoch"] > lease_snap["authority_epoch"]
@@ -508,7 +539,7 @@ run_cmd(f"kill -11 {drv_pid_initial}", 1.5)
 respawn_ok = False
 held_snap = None
 for _ in range(90):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     if snap["driver_online"] and snap["driver_pid"] != drv_pid_initial:
         held_snap = snap
         respawn_ok = True
@@ -526,7 +557,7 @@ sock.sendall(b'{"cmd":"rearm","request_id":"verify-qnx-2"}\n')
 rearm_ok = False
 armed_snap = None
 for _ in range(120):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     if snap["receipt"].get("request_id") == "verify-qnx-2" and snap["motion_mode"] != "MOTION_INHIBITED" and snap.get("applied_laser_mw", 0) > 0:
         rearm_ok = True
         armed_snap = snap
@@ -553,7 +584,7 @@ finally:
     run_cmd(f"kill -CONT {arb_pid}", 0.5)
 post_wdog_ok = False
 for _ in range(60):
-    snap = json.loads(stream.readline())
+    snap = read_qnx_snap()
     if snap["motion_mode"] == "MOTION_INHIBITED" and snap["applied_laser_mw"] == 0 and snap.get("actuator_output_confirmed") is True:
         post_wdog_ok = True
         break

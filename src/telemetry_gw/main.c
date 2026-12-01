@@ -118,6 +118,7 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         "\"last_accepted_frame_mode\":%u,\"last_actuated_frame_mode\":%u,\"last_actuated_frame_epoch\":%llu,"
         "\"mode_cbf_projections\":[%llu,%llu,%llu,%llu],"
         "\"mode_stale_rejections\":[%llu,%llu,%llu,%llu],"
+        "\"invalid_mode_rejections\":%llu,"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         s->base.schema_version,
@@ -193,6 +194,7 @@ static void send_snapshot_json(int client_fd, const aegis_full_snapshot_t *s) {
         (unsigned long long)s->mode_stale_rejections[1],
         (unsigned long long)s->mode_stale_rejections[2],
         (unsigned long long)s->mode_stale_rejections[3],
+        (unsigned long long)s->invalid_mode_rejections,
         s->receipt_req_id,
         (unsigned long long)s->receipt_prev_epoch,
         (unsigned long long)s->receipt_new_epoch,

@@ -199,14 +199,27 @@ static void test_authority_fsm_strict(void) {
 
     uint64_t ep2 = aegis_authority_rearm(&ctx, 400000000LL, 200000000LL);
     assert(ep2 == 3u);
-    aegis_authority_disarm(&ctx);
-    assert(ctx.state == AEGIS_AUTH_HOLD_OPERATOR);
     f.authority_epoch = ep2;
     f.sequence = 1u;
     f.valid_until_ns = 600000000LL;
+    uint64_t acc_before = ctx.frames_accepted;
+    uint64_t stale_before = ctx.stale_epochs_rejected;
+    uint32_t bad_modes[3] = { 4u, 7u, 255u };
+    for (int bi = 0; bi < 3; bi++) {
+        f.planner_mode = bad_modes[bi];
+        assert(aegis_authority_validate_frame(&ctx, &f, 405000000LL) == AEGIS_REJECT_INVALID_MODE);
+        assert(ctx.frames_accepted == acc_before);
+        assert(ctx.stale_epochs_rejected == stale_before);
+    }
+    aegis_authority_disarm(&ctx);
+    assert(ctx.state == AEGIS_AUTH_HOLD_OPERATOR);
+    f.planner_mode = 255u;
+    assert(aegis_authority_validate_frame(&ctx, &f, 408000000LL) == AEGIS_REJECT_INVALID_MODE);
+    assert(ctx.stale_epochs_rejected == stale_before);
+    f.planner_mode = AEGIS_MODE_MLP_RESECTION;
     assert(aegis_authority_validate_frame(&ctx, &f, 410000000LL) == AEGIS_REJECT_STALE_EPOCH);
 
-    printf("[PASS] test_authority_fsm_strict: epoch=%llu stale_rejected=%llu expiries=%llu\n",
+    printf("[PASS] test_authority_fsm_strict: epoch=%llu stale_rejected=%llu invalid_mode_tested=4 expiries=%llu\n",
            (unsigned long long)ctx.authority_epoch,
            (unsigned long long)ctx.stale_epochs_rejected,
            (unsigned long long)ctx.lease_expiries);
