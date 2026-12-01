@@ -235,6 +235,7 @@ export function startGateway(opts = {}) {
   let upstreamPaused = false;
   let upstreamStallTimer = null;
   let pendingDisarm = null;
+  let mustDisarmOnReconnect = false;
   const pendingControl = [];
   let pendingTarget = null;
   let pendingSync = null;
@@ -256,6 +257,7 @@ export function startGateway(opts = {}) {
 
   function clearUpstreamQueues(reason) {
     if (pendingDisarm) {
+      mustDisarmOnReconnect = true;
       notifyUpstreamError(pendingDisarm, reason);
       pendingDisarm = null;
     }
@@ -467,6 +469,12 @@ export function startGateway(opts = {}) {
     sock.on("connect", () => {
       if (typeof sock.setNoDelay === "function") {
         sock.setNoDelay(true);
+      }
+      if (mustDisarmOnReconnect) {
+        mustDisarmOnReconnect = false;
+        try {
+          sock.write('{"cmd":"disarm"}\n');
+        } catch {}
       }
       console.log(`[gateway] connected to target ${targetHost}:${targetPort}`);
     });

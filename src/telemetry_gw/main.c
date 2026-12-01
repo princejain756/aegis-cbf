@@ -423,9 +423,10 @@ int main(int argc, char **argv) {
 
     while (g_running) {
         if (op_fd < 0) {
-            op_fd = open(AEGIS_DEV_OPERATOR, O_RDWR);
+            op_fd = open(AEGIS_DEV_OPERATOR, g_read_only ? O_RDONLY : O_RDWR);
         }
 
+        int had_client = (client_fd >= 0);
         struct pollfd pfds[2];
         int nfds = 1;
         pfds[0].fd = srv;
@@ -455,6 +456,13 @@ int main(int argc, char **argv) {
                     close(op_fd);
                     op_fd = -1;
                 }
+            }
+        }
+
+        if (had_client && client_fd < 0 && !g_read_only && op_fd >= 0) {
+            if (devctl(op_fd, DCMD_AEGIS_OP_LINK_LOST, NULL, 0, NULL) != EOK) {
+                close(op_fd);
+                op_fd = -1;
             }
         }
     }

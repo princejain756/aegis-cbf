@@ -15,6 +15,7 @@ extern "C" {
 #define AEGIS_PROTO_MAGIC           0x41454738u /* "AEG8" */
 #define AEGIS_PROTO_VERSION         2u
 #define AEGIS_MAX_LEASE_NS          250000000LL /* 250 ms hard upper bound */
+#define AEGIS_OP_LEASE_NS           1500000000LL /* 1500 ms operator control liveness bound while armed */
 #define AEGIS_REARM_MIN_HOLD_NS     750000000LL /* 750 ms trusted server-side hold minimum */
 #define AEGIS_MIN_SAFETY_MARGIN_MM  2.00
 #define AEGIS_LASER_INTERLOCK_MM    2.50
@@ -286,6 +287,11 @@ typedef struct {
     int32_t  planner_frozen;
     int32_t  run_exploit_probe;
 } aegis_propose_reply_t;
+
+typedef struct {
+    int32_t probe_pid;
+    int32_t probe_errno;
+} aegis_sup_probe_report_t;
 
 typedef union {
     aegis_propose_req_t   req;
@@ -782,6 +788,7 @@ typedef struct {
     uint64_t mode_cbf_projections[4];
     uint64_t mode_stale_rejections[4];
     uint64_t invalid_mode_rejections;
+    uint32_t exploit_probe_req_seq;
     int32_t  ring_count;
     aegis_event_row_t events[AEGIS_MAX_EVENTS_RING];
 } aegis_full_snapshot_t;
@@ -794,8 +801,9 @@ typedef struct {
 #define DCMD_AEGIS_PROPOSE         __DIOTF(_DCMD_MISC, 0x20, aegis_intent_devctl_t)
 #define DCMD_AEGIS_CMD             __DIOT(_DCMD_MISC, 0x21, aegis_cmd_req_t)
 #define DCMD_AEGIS_SNAPSHOT        __DIOF(_DCMD_MISC, 0x22, aegis_full_snapshot_t)
-#define DCMD_AEGIS_EXPLOIT_PROBE   __DIOT(_DCMD_MISC, 0x23, int32_t)
+#define DCMD_AEGIS_EXPLOIT_PROBE   __DIOT(_DCMD_MISC, 0x23, aegis_sup_probe_report_t)
 #define DCMD_AEGIS_HW_INHIBIT      __DIOTF(_DCMD_MISC, 0x24, aegis_hw_devctl_t)
+#define DCMD_AEGIS_OP_LINK_LOST    __DION(_DCMD_MISC, 0x25)
 #endif
 
 #ifdef __cplusplus

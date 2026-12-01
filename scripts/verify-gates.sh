@@ -71,6 +71,7 @@ if [[ "$MODE" == "host" ]]; then
   echo "[verify-gates] (3/6) Verifying host reference daemon TCP schema and state transitions..."
   make host-daemon
   ./build/host/aegis_target_host --selftest-bounds-rejection
+  ./build/host/aegis_target_host --selftest-authority-lifecycle
   ./build/host/telemetry_gw_host --selftest-poll-lifecycle
   python3 - <<'PY'
 import json
@@ -270,7 +271,7 @@ probe1 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-o
 probe2 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-operator; echo EXIT2=$?", 1.2)
 probe3 = run_cmd("on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-priority; echo EXIT3=$?", 1.2)
 check("DENIED errno=1" in probe1 and "EXIT1=0" in probe1, f"Gate 3 stage_hw failed:\n{probe1}")
-check("open(/dev/aegis/operator)->errno=1" in probe2 and "DCMD_AEGIS_CMD(/dev/aegis/intent)->rc=1" in probe2, f"Gate 3 operator probe failed:\n{probe2}")
+check("open(/dev/aegis/operator)->errno=1" in probe2 and "DCMD_AEGIS_CMD(/dev/aegis/intent)->rc=1" in probe2 and "DCMD_AEGIS_EXPLOIT_PROBE->rc=1" in probe2, f"Gate 3 operator probe failed:\n{probe2}")
 check("target=SCHED_FIFO:68 result=DENIED errno=1" in probe3 and "EXIT3=0" in probe3, f"Gate 3 priority probe failed:\n{probe3}")
 
 sock = socket.create_connection(("127.0.0.1", telem_port), timeout=4.0)
@@ -822,9 +823,77 @@ print(
     f"while safety_arbiter pid={arb_pid} was SIGSTOPped (stop_rc={stop5b_rc}, state={obs_5b_state}, cont_rc={cont5b_rc})"
 )
 
-pre_reset_min_h = float(post_resume_snap["min_cbf_h_mm"])
-pre_reset_min_clr = float(post_resume_snap["min_clearance_mm"])
-pre_reset_ev_seq = int(post_resume_snap["event_seq"])
+# Probe 0: live_qnx_operator_lease (SIGSTOP telemetry_gw while armed + healthy 30 Hz planner -> 1.5s OP_LINK_LOST hold)
+op_lease_pre = read_qnx_snap()
+cur_op_ep = int(op_lease_pre["authority_epoch"])
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-op-lease",
+        "expected_epoch": cur_op_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(1.05)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-op-lease",
+        "expected_epoch": cur_op_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+op_armed_snap = None
+for _ in range(60):
+    snap = read_qnx_snap()
+    if snap["receipt"].get("request_id") == "verify-qnx-op-lease" and snap["motion_mode"] != "MOTION_INHIBITED":
+        op_armed_snap = snap
+        break
+check(op_armed_snap is not None, "live_qnx_operator_lease: failed to rearm before SIGSTOP probe")
+pre_op_epoch = int(op_armed_snap["authority_epoch"])
+pre_op_ev_seq = int(op_armed_snap["event_seq"])
+gw_pid_out = run_cmd("pidin -F '%a %N' | grep telemetry_gw", 0.7)
+gw_pid_matches = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*(\d+)\s+telemetry_gw\b", gw_pid_out)]
+check(len(gw_pid_matches) >= 1, f"live_qnx_operator_lease: could not resolve telemetry_gw pid:\n{gw_pid_out}")
+gw_pid = gw_pid_matches[-1]
+stop_op_out = run_cmd(f"kill -STOP {gw_pid}; echo STOPOP_RC=$?", 0.5)
+check("STOPOP_RC=0" in stop_op_out, f"live_qnx_operator_lease SIGSTOP failed:\n{stop_op_out}")
+time.sleep(1.85)
+cont_op_out = run_cmd(f"kill -CONT {gw_pid}; echo CONTOP_RC=$?", 0.5)
+check("CONTOP_RC=0" in cont_op_out, f"live_qnx_operator_lease SIGCONT failed:\n{cont_op_out}")
+op_hold_snap = None
+for _ in range(60):
+    snap = read_qnx_snap()
+    if (
+        int(snap["authority_epoch"]) > pre_op_epoch
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and snap["applied_laser_mw"] == 0
+        and int(snap.get("revoked_epoch", 0)) == pre_op_epoch
+        and any(e.get("event") == "OP_LINK_LOST" and int(e.get("seq", 0)) > pre_op_ev_seq for e in snap.get("events", []))
+    ):
+        op_hold_snap = snap
+        break
+check(op_hold_snap is not None, "live_qnx_operator_lease did not trigger OP_LINK_LOST hold after 1.5s telemetry_gw pause")
+operator_lease_probe = {
+    "gw_pid": gw_pid,
+    "stop_rc": 0,
+    "cont_rc": 0,
+    "pre_epoch": pre_op_epoch,
+    "post_epoch": int(op_hold_snap["authority_epoch"]),
+    "revoked_epoch": int(op_hold_snap["revoked_epoch"]),
+    "event": "OP_LINK_LOST",
+    "motion_mode": "MOTION_INHIBITED",
+    "applied_laser_mw": 0,
+}
+print(
+    f"[PASS] live_qnx_operator_lease: gw_pid={gw_pid} stop_rc=0 cont_rc=0 "
+    f"epoch={pre_op_epoch}->{op_hold_snap['authority_epoch']} revoked_epoch={op_hold_snap['revoked_epoch']} "
+    f"event=OP_LINK_LOST"
+)
+
+pre_reset_min_h = float(op_hold_snap["min_cbf_h_mm"])
+pre_reset_min_clr = float(op_hold_snap["min_clearance_mm"])
+pre_reset_ev_seq = int(op_hold_snap["event_seq"])
 sock.sendall(b'{"cmd":"reset_demo"}\n')
 reset_snap = None
 for _ in range(45):
@@ -864,10 +933,10 @@ print(
 
 pre_fence_ep = int(reset_snap["authority_epoch"])
 pre_fence_rej = int(reset_snap.get("rearm_rejections_count", 0))
-pre_fence_tgt_x = float(reset_snap["intent_target_mm"][0])
+pre_fence_tgt = [float(v) for v in reset_snap["intent_target_mm"]]
 check(pre_fence_ep > 0, f"Expected positive post-reset authority_epoch before fence check, got {pre_fence_ep}")
 
-# Probe 1: missing_fence (unfenced rearm_begin + set_target must fail closed before mutation)
+# Probe 1: missing_fence (unfenced rearm_begin + set_target must fail closed; follow-up rearm proves pending state untouched)
 sock.sendall(b'{"cmd":"rearm_begin","request_id":"qnx-fence-missing"}\n')
 sock.sendall(b'{"cmd":"set_target","x":9.0,"y":-4.0,"z":1.0}\n')
 time.sleep(0.25)
@@ -877,9 +946,30 @@ for _ in range(4):
 check(int(miss_snap["authority_epoch"]) == pre_fence_ep, "Live QNX missing_fence mutated authority_epoch")
 check(int(miss_snap.get("rearm_rejections_count", 0)) == pre_fence_rej, "Live QNX missing_fence unexpectedly incremented rearm_rejections_count")
 check(miss_snap["motion_mode"] == "MOTION_INHIBITED" and miss_snap["applied_laser_mw"] == 0, "Live QNX missing_fence failed inhibit check")
-check(abs(float(miss_snap["intent_target_mm"][0]) - 9.0) > 0.5 or abs(pre_fence_tgt_x - 9.0) < 0.5, "Live QNX missing_fence mutated set_target")
+miss_tgt = [float(v) for v in miss_snap["intent_target_mm"]]
+check(
+    all(abs(miss_tgt[i] - pre_fence_tgt[i]) < 1e-6 for i in range(3)),
+    f"Live QNX missing_fence mutated intent_target_mm: before={pre_fence_tgt} after={miss_tgt}",
+)
+time.sleep(0.65)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "qnx-fence-missing",
+        "expected_epoch": pre_fence_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+miss_followup_snap = None
+for _ in range(45):
+    snap = read_qnx_snap()
+    if int(snap.get("rearm_rejections_count", 0)) >= pre_fence_rej + 1:
+        miss_followup_snap = snap
+        break
+check(miss_followup_snap is not None and miss_followup_snap["motion_mode"] == "MOTION_INHIBITED", "Live QNX missing_fence followup rearm was not rejected")
+miss_rej_after = int(miss_followup_snap["rearm_rejections_count"])
 
-# Probe 2: partial_fence (expected_epoch only, omitting expected_boot_session)
+# Probe 2: partial_fence (expected_epoch only, omitting expected_boot_session; follow-up rearm proves pending state untouched)
 sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
@@ -892,8 +982,30 @@ part_snap = read_qnx_snap()
 for _ in range(4):
     part_snap = read_qnx_snap()
 check(int(part_snap["authority_epoch"]) == pre_fence_ep, "Live QNX partial_fence mutated authority_epoch")
-check(int(part_snap.get("rearm_rejections_count", 0)) == pre_fence_rej, "Live QNX partial_fence unexpectedly incremented rearm_rejections_count")
+check(int(part_snap.get("rearm_rejections_count", 0)) == miss_rej_after, "Live QNX partial_fence unexpectedly incremented rearm_rejections_count")
 check(part_snap["motion_mode"] == "MOTION_INHIBITED" and part_snap["applied_laser_mw"] == 0, "Live QNX partial_fence failed inhibit check")
+part_tgt = [float(v) for v in part_snap["intent_target_mm"]]
+check(
+    all(abs(part_tgt[i] - pre_fence_tgt[i]) < 1e-6 for i in range(3)),
+    f"Live QNX partial_fence mutated intent_target_mm: before={pre_fence_tgt} after={part_tgt}",
+)
+time.sleep(0.65)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "qnx-fence-partial",
+        "expected_epoch": pre_fence_ep,
+        "expected_boot_session": boot_session,
+    }).encode("utf-8") + b"\n"
+)
+part_followup_snap = None
+for _ in range(45):
+    snap = read_qnx_snap()
+    if int(snap.get("rearm_rejections_count", 0)) >= miss_rej_after + 1:
+        part_followup_snap = snap
+        break
+check(part_followup_snap is not None and part_followup_snap["motion_mode"] == "MOTION_INHIBITED", "Live QNX partial_fence followup rearm was not rejected")
+part_rej_after = int(part_followup_snap["rearm_rejections_count"])
 
 # Probe 3: stale_epoch (full fence format with stale expected_epoch=0)
 sock.sendall(
@@ -904,7 +1016,7 @@ stale_ev_seq = 0
 for _ in range(45):
     snap = read_qnx_snap()
     ev = next((e for e in reversed(snap.get("events", [])) if e.get("event") == "REARM_REJECTED"), None)
-    if int(snap.get("rearm_rejections_count", 0)) >= pre_fence_rej + 1 and ev is not None:
+    if int(snap.get("rearm_rejections_count", 0)) >= part_rej_after + 1 and ev is not None:
         stale_ep_snap = snap
         stale_ev_seq = int(ev["seq"])
         break
@@ -942,20 +1054,24 @@ authority_fence_probes = [
         "kind": "missing_fence",
         "accepted": False,
         "epoch_before": pre_fence_ep,
-        "epoch_after": int(miss_snap["authority_epoch"]),
+        "epoch_after": int(miss_followup_snap["authority_epoch"]),
+        "target_vector_unchanged": True,
+        "followup_rearm_rejected": True,
     },
     {
         "kind": "partial_fence",
         "accepted": False,
         "epoch_before": pre_fence_ep,
-        "epoch_after": int(part_snap["authority_epoch"]),
+        "epoch_after": int(part_followup_snap["authority_epoch"]),
+        "target_vector_unchanged": True,
+        "followup_rearm_rejected": True,
     },
     {
         "kind": "stale_epoch",
         "accepted": False,
         "epoch_before": pre_fence_ep,
         "epoch_after": int(stale_ep_snap["authority_epoch"]),
-        "rearm_rejections_before": pre_fence_rej,
+        "rearm_rejections_before": part_rej_after,
         "rearm_rejections_after": stale_rej_cnt,
     },
     {
@@ -969,8 +1085,8 @@ authority_fence_probes = [
 ]
 print(
     f"[PASS] live_qnx_authority_fence: session={boot_session} cur_epoch={pre_fence_ep} "
-    f"missing_fence=rejected partial_fence=rejected stale_epoch=rejected({pre_fence_rej}->{stale_rej_cnt}) "
-    f"wrong_session=rejected({stale_rej_cnt}->{wrong_rej_cnt})"
+    f"missing_fence=rejected(followup_rearm_rejected) partial_fence=rejected(followup_rearm_rejected) "
+    f"stale_epoch=rejected({part_rej_after}->{stale_rej_cnt}) wrong_session=rejected({stale_rej_cnt}->{wrong_rej_cnt})"
 )
 
 
@@ -1088,6 +1204,7 @@ if json_out:
         "reset_demo_min_h_before": pre_reset_min_h,
         "reset_demo_min_h_after": post_reset_min_h,
         "reset_demo_min_preserved": True,
+        "operator_lease_probe": operator_lease_probe,
         "authority_fence_probes": authority_fence_probes,
         "gate7b_probes": [probe_standard, probe_reserved],
         "all_gates_passed": True,

@@ -702,8 +702,10 @@ test("startGateway bounds upstream TCP buffering, coalesces noncritical writes, 
   }
 });
 
-test("startGateway fails closed and destroys upstream socket on sustained upstream stall (P1-V27-02)", async () => {
+test("startGateway fails closed, destroys stalled TCP socket, and dispatches disarm on reconnect (P1-V27-02, P1-V30-02)", async () => {
   let destroyCount = 0;
+  let connCount = 0;
+  const reconnWrites = [];
   const stubSock = new EventEmitter();
   stubSock.destroyed = false;
   stubSock.connecting = false;
@@ -720,6 +722,21 @@ test("startGateway fails closed and destroys upstream socket on sustained upstre
     return false;
   };
 
+  const reconnSock = new EventEmitter();
+  reconnSock.destroyed = false;
+  reconnSock.connecting = false;
+  reconnSock.writable = true;
+  reconnSock.writableLength = 0;
+  reconnSock.destroy = () => {
+    reconnSock.destroyed = true;
+    reconnSock.writable = false;
+  };
+  reconnSock.write = (data, cb) => {
+    reconnWrites.push(String(data).trim());
+    if (cb) queueMicrotask(() => cb(null));
+    return true;
+  };
+
   const wss = startGateway({
     targetHost: "127.0.0.1",
     targetPort: 1,
@@ -731,8 +748,10 @@ test("startGateway fails closed and destroys upstream socket on sustained upstre
     maxUpstreamHardBytes: 128,
     maxUpstreamStallMs: 80,
     createConnection: () => {
-      queueMicrotask(() => stubSock.emit("connect"));
-      return stubSock;
+      connCount += 1;
+      const sock = connCount === 1 ? stubSock : reconnSock;
+      queueMicrotask(() => sock.emit("connect"));
+      return sock;
     },
   });
 
@@ -761,6 +780,14 @@ test("startGateway fails closed and destroys upstream socket on sustained upstre
     assert.ok(
       received.some((m) => m.gateway_error === "target_backpressured" && m.cmd === "disarm"),
       "Expected fail-closed target_backpressured error on sustained upstream stall"
+    );
+
+    // Wait for reconnect (~600ms) and assert pending Disarm intent is flushed on new TCP socket.
+    await new Promise((r) => setTimeout(r, 750));
+    assert.ok(connCount >= 2, `Expected reconnect attempt after stalled TCP teardown, got connCount=${connCount}`);
+    assert.ok(
+      reconnWrites.includes('{"cmd":"disarm"}'),
+      `Expected {"cmd":"disarm"} sent automatically on reconnect, got ${JSON.stringify(reconnWrites)}`
     );
 
     client.close();

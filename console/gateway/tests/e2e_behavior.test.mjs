@@ -557,3 +557,92 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
     await new Promise((resolve) => proxyServer.close(resolve));
   }
 });
+
+test("Operator transport loss revokes armed authority natively while planner remains active (P1-V30-02)", async () => {
+  const targetPort = 18992;
+  const targetProc = spawn(path.join(ROOT, "build/host/aegis_target_host"), [String(targetPort)], {
+    stdio: "ignore",
+  });
+
+  const connectTarget = async () => {
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        return await new Promise((resolve, reject) => {
+          const s = net.createConnection({ host: "127.0.0.1", port: targetPort });
+          s.once("connect", () => resolve(s));
+          s.once("error", reject);
+        });
+      } catch {
+        await sleep(50);
+      }
+    }
+    throw new Error("Timed out connecting to aegis_target_host");
+  };
+
+  try {
+    const sock1 = await connectTarget();
+    let buf1 = "";
+    const pkts1 = [];
+    sock1.on("data", (chunk) => {
+      buf1 += chunk.toString("utf8");
+      const lines = buf1.split("\n");
+      buf1 = lines.pop() || "";
+      for (const ln of lines) {
+        if (ln.trim()) pkts1.push(JSON.parse(ln.trim()));
+      }
+    });
+
+    const boot = await waitForPacket(pkts1, (p) => p.schema === 2 && p.driver_online === true);
+    const bootSession = boot.boot_session;
+    sock1.write(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "op-loss-1",
+        expected_boot_session: bootSession,
+        expected_epoch: boot.authority_epoch,
+      }) + "\n"
+    );
+    await sleep(850);
+    sock1.write(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "op-loss-1",
+        expected_boot_session: bootSession,
+        expected_epoch: boot.authority_epoch,
+      }) + "\n"
+    );
+    const armed = await waitForPacket(pkts1, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
+    assert.ok(armed.applied_laser_mw > 0 || armed.cbf_active);
+
+    // Drop operator TCP link cleanly while healthy planner continues running inside target
+    sock1.destroy();
+    await sleep(150);
+
+    const sock2 = await connectTarget();
+    let buf2 = "";
+    const pkts2 = [];
+    sock2.on("data", (chunk) => {
+      buf2 += chunk.toString("utf8");
+      const lines = buf2.split("\n");
+      buf2 = lines.pop() || "";
+      for (const ln of lines) {
+        if (ln.trim()) pkts2.push(JSON.parse(ln.trim()));
+      }
+    });
+    const postLoss = await waitForPacket(
+      pkts2,
+      (p) =>
+        p.schema === 2 &&
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0 &&
+        p.authority_epoch === armed.authority_epoch + 1 &&
+        p.revoked_epoch === armed.authority_epoch &&
+        Array.isArray(p.events) &&
+        p.events.some((e) => e.event === "OP_LINK_LOST")
+    );
+    assert.equal(postLoss.boundary_breaches_count, 0);
+    sock2.destroy();
+  } finally {
+    targetProc.kill("SIGTERM");
+  }
+});

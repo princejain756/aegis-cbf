@@ -54,39 +54,69 @@ static uint64_t mint_boot_session(void) {
     exit(EXIT_FAILURE);
 }
 
-static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc_t *c) {
-    char path[256];
-    snprintf(path, sizeof(path), "%s/%s", bin_dir, c->bin_name);
-
+static int spawn_confined_argv(const char *path, char *const argv[], const char *secpol_type, pid_t *out_pid) {
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) != 0) {
         perror("posix_spawnattr_init");
         return -1;
     }
 
-    int sec_rc = secpol_posix_spawnattr_settypeid(NULL, &attr, c->secpol_type, 0);
+    int sec_rc = secpol_posix_spawnattr_settypeid(NULL, &attr, secpol_type, 0);
     if (sec_rc != 0) {
         fprintf(stderr,
                 "[supervisor_d FATAL] secpol_posix_spawnattr_settypeid(%s) failed: rc=%d (%s); failing closed (zero inherited type fallback)\n",
-                c->secpol_type, sec_rc, strerror(sec_rc));
+                secpol_type, sec_rc, strerror(sec_rc));
         fflush(stderr);
         posix_spawnattr_destroy(&attr);
         return -1;
     }
 
-    char *argv[4];
-    argv[0] = path;
-    argv[1] = (char *)"--boot-session";
-    argv[2] = (char *)session_arg;
-    argv[3] = NULL;
     extern char **environ;
-
     pid_t pid = -1;
     int rc = posix_spawn(&pid, path, NULL, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
         fprintf(stderr, "[supervisor_d FATAL] posix_spawn(%s) failed: %s\n", path, strerror(rc));
         fflush(stderr);
+        return -1;
+    }
+    *out_pid = pid;
+    return 0;
+}
+
+static int run_confined_ai_probe(const char *bin_dir, const char *session_arg, const char *flag, pid_t *out_pid) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/ai_planner", bin_dir);
+    char *argv[5];
+    argv[0] = path;
+    argv[1] = (char *)flag;
+    argv[2] = (char *)"--boot-session";
+    argv[3] = (char *)session_arg;
+    argv[4] = NULL;
+    pid_t child_pid = -1;
+    if (spawn_confined_argv(path, argv, "aegis_ai_t", &child_pid) != 0) {
+        return -1;
+    }
+    if (out_pid) *out_pid = child_pid;
+    int wstatus = 0;
+    if (waitpid(child_pid, &wstatus, 0) != child_pid) {
+        return -1;
+    }
+    return WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+}
+
+static pid_t spawn_role(const char *bin_dir, const char *session_arg, child_proc_t *c) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", bin_dir, c->bin_name);
+
+    char *argv[4];
+    argv[0] = path;
+    argv[1] = (char *)"--boot-session";
+    argv[2] = (char *)session_arg;
+    argv[3] = NULL;
+
+    pid_t pid = -1;
+    if (spawn_confined_argv(path, argv, c->secpol_type, &pid) != 0) {
         return -1;
     }
 
@@ -162,6 +192,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    int op_fd = -1;
+    uint32_t last_probe_seq = 0u;
+
     while (g_running) {
         int status = 0;
         pid_t dead = waitpid(-1, &status, WNOHANG);
@@ -181,6 +214,28 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (op_fd < 0) {
+            op_fd = open(AEGIS_DEV_OPERATOR, O_RDWR);
+        }
+        if (op_fd >= 0) {
+            aegis_full_snapshot_t snap;
+            memset(&snap, 0, sizeof(snap));
+            if (devctl(op_fd, DCMD_AEGIS_SNAPSHOT, &snap, sizeof(snap), NULL) == EOK) {
+                if (snap.exploit_probe_req_seq > last_probe_seq) {
+                    last_probe_seq = snap.exploit_probe_req_seq;
+                    pid_t hw_probe_pid = -1;
+                    if (run_confined_ai_probe(bin_dir, session_arg, "--probe-once", &hw_probe_pid) == 0 && hw_probe_pid > 0) {
+                        aegis_sup_probe_report_t rep = { (int32_t)hw_probe_pid, EPERM };
+                        devctl(op_fd, DCMD_AEGIS_EXPLOIT_PROBE, &rep, sizeof(rep), NULL);
+                    }
+                    (void)run_confined_ai_probe(bin_dir, session_arg, "--probe-operator", NULL);
+                }
+            } else {
+                close(op_fd);
+                op_fd = -1;
+            }
+        }
+
         int64_t now = monotonic_ns();
         for (int i = 0; i < 4; i++) {
             if (procs[i].pid < 0 && procs[i].respawn_at_ns > 0 && now >= procs[i].respawn_at_ns) {
@@ -194,6 +249,8 @@ int main(int argc, char **argv) {
         }
         usleep(50000);
     }
+
+    if (op_fd >= 0) close(op_fd);
 
     for (int i = 3; i >= 0; i--) {
         if (procs[i].pid > 0) {

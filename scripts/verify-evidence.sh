@@ -529,6 +529,7 @@ def verify_all(
         "gate5b_observed_state",
         "gate5b_cont_rc",
         "lost_encoder_steps",
+        "operator_lease_probe",
         "authority_fence_probes",
         "gate7b_probes",
     ):
@@ -879,10 +880,33 @@ def verify_all(
     validate_gate7b_probe(probes[0], "standard", None, all_g[0:10])
     validate_gate7b_probe(probes[1], "reserved_nonce", "drop_telemetry", all_g[10:20])
 
+    m_op_lease = re.search(
+        r"^\[PASS\] live_qnx_operator_lease: gw_pid=(\d+) stop_rc=0 cont_rc=0 "
+        r"epoch=(\d+)->(\d+) revoked_epoch=(\d+) event=OP_LINK_LOST$",
+        gate_section,
+        re.M,
+    )
+    check(m_op_lease is not None, "Missing strict [PASS] live_qnx_operator_lease line in native-qnx-gates.txt")
+    op_probe = gate_res.get("operator_lease_probe")
+    check(isinstance(op_probe, dict), f"Missing operator_lease_probe in result JSON: {op_probe!r}")
+    check(
+        op_probe.get("gw_pid") == int(m_op_lease.group(1))
+        and op_probe.get("pre_epoch") == int(m_op_lease.group(2))
+        and op_probe.get("post_epoch") == int(m_op_lease.group(3))
+        and op_probe.get("revoked_epoch") == int(m_op_lease.group(4)) == op_probe.get("pre_epoch")
+        and op_probe.get("post_epoch") > op_probe.get("pre_epoch")
+        and op_probe.get("stop_rc") == 0
+        and op_probe.get("cont_rc") == 0
+        and op_probe.get("event") == "OP_LINK_LOST"
+        and op_probe.get("motion_mode") == "MOTION_INHIBITED"
+        and op_probe.get("applied_laser_mw") == 0,
+        f"operator_lease_probe invariant/transcript mismatch: {op_probe!r}",
+    )
+
     m_fence = re.search(
         rf"^\[PASS\] live_qnx_authority_fence: session={re.escape(gate_session)} cur_epoch=(\d+) "
-        rf"missing_fence=rejected partial_fence=rejected stale_epoch=rejected\((\d+)->(\d+)\) "
-        rf"wrong_session=rejected\((\d+)->(\d+)\)$",
+        rf"missing_fence=rejected\(followup_rearm_rejected\) partial_fence=rejected\(followup_rearm_rejected\) "
+        rf"stale_epoch=rejected\((\d+)->(\d+)\) wrong_session=rejected\((\d+)->(\d+)\)$",
         gate_section,
         re.M,
     )
@@ -905,8 +929,12 @@ def verify_all(
             f"Invalid authority_fence_probe invariants: {fp!r}",
         )
     check(
-        set(fence_probes[0].keys()) == {"kind", "accepted", "epoch_before", "epoch_after"}
-        and set(fence_probes[1].keys()) == {"kind", "accepted", "epoch_before", "epoch_after"}
+        set(fence_probes[0].keys()) == {"kind", "accepted", "epoch_before", "epoch_after", "target_vector_unchanged", "followup_rearm_rejected"}
+        and fence_probes[0].get("target_vector_unchanged") is True
+        and fence_probes[0].get("followup_rearm_rejected") is True
+        and set(fence_probes[1].keys()) == {"kind", "accepted", "epoch_before", "epoch_after", "target_vector_unchanged", "followup_rearm_rejected"}
+        and fence_probes[1].get("target_vector_unchanged") is True
+        and fence_probes[1].get("followup_rearm_rejected") is True
         and fence_probes[2].get("rearm_rejections_before") == st_before
         and fence_probes[2].get("rearm_rejections_after") == st_after
         and fence_probes[3].get("rearm_rejections_before") == ws_before
@@ -1559,6 +1587,28 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_fence_followup_not_rejected(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["authority_fence_probes"][0]["followup_rearm_rejected"] = False
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["authority_fence_probes"] = jdata["authority_fence_probes"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_operator_lease_not_inhibited(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["operator_lease_probe"]["applied_laser_mw"] = 850
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["operator_lease_probe"] = jdata["operator_lease_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1593,6 +1643,8 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_32_fence_missing_probe", m_fence_missing_probe, False),
             ("case_33_fence_accepted_true", m_fence_accepted_true, False),
             ("case_34_fence_transcript_rejection_flat", m_fence_transcript_rejection_flat, False),
+            ("case_35_fence_followup_not_rejected", m_fence_followup_not_rejected, False),
+            ("case_36_operator_lease_not_inhibited", m_operator_lease_not_inhibited, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1633,13 +1685,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 34-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 36-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 34/34 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 36/36 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

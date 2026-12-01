@@ -627,6 +627,48 @@ static void test_canonical_command_parser_differential(void) {
     printf("[PASS] test_canonical_command_parser_differential: compact_vs_spaced=OK fences=OK negative_24=OK\n");
 }
 
+/* Suite 14: Centralized lease expiry cleanup across planner IPC and epoch-bound rearm handshake */
+static void test_lease_expiry_and_pending_rearm_epoch_binding(void) {
+    authority_ctx_t auth;
+    aegis_authority_init(&auth, 0x1AC4D78F6EF27ULL);
+    int64_t t0 = 1000000000LL;
+    uint64_t ep1 = aegis_authority_rearm(&auth, t0, AEGIS_MAX_LEASE_NS);
+    assert(ep1 == 1u && auth.state == AEGIS_AUTH_ARMED);
+
+    motion_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.magic = AEGIS_PROTO_MAGIC;
+    f.version = AEGIS_PROTO_VERSION;
+    f.boot_session = auth.boot_session;
+    f.authority_epoch = ep1;
+    f.sequence = 1u;
+    f.valid_until_ns = t0 + 200000000LL;
+    assert(aegis_authority_validate_frame(&auth, &f, t0 + 50000000LL) == AEGIS_REJECT_NONE);
+
+    /* Advance beyond frame valid_until_ns -> validate_frame triggers lease expiry fail-closed */
+    int64_t t_exp = t0 + 260000000LL;
+    f.sequence = 2u;
+    f.valid_until_ns = t_exp + 200000000LL;
+    aegis_reject_reason_t rej = aegis_authority_validate_frame(&auth, &f, t_exp);
+    assert(rej == AEGIS_REJECT_STALE_EPOCH);
+    assert(auth.state == AEGIS_AUTH_HOLD_LEASE_EXPIRED);
+    assert(auth.authority_epoch == ep1 + 1u);
+    assert(auth.lease_expiries == 1u);
+
+    /* Ensure fence matching binds strictly to post-expiry epoch ep1 + 1, rejecting old ep1 */
+    aegis_parsed_cmd_t old_rearm, new_rearm;
+    assert(aegis_parse_operator_cmd_json(
+        "{\"cmd\":\"rearm\",\"request_id\":\"r1\",\"expected_epoch\":1,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
+        false, &old_rearm));
+    assert(!aegis_cmd_matches_fence(&old_rearm, auth.boot_session, auth.authority_epoch));
+    assert(aegis_parse_operator_cmd_json(
+        "{\"cmd\":\"rearm\",\"request_id\":\"r1\",\"expected_epoch\":2,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
+        false, &new_rearm));
+    assert(aegis_cmd_matches_fence(&new_rearm, auth.boot_session, auth.authority_epoch));
+
+    printf("[PASS] test_lease_expiry_and_pending_rearm_epoch_binding: ipc_expiry=OK epoch_bump=1->2 fence_isolation=OK\n");
+}
+
 int main(void) {
     test_cbf_50k_bifurcation_and_shaft_strict();
     test_held_state_full_cardiac_cycle();
@@ -641,6 +683,7 @@ int main(void) {
     test_driver_actuation_bounds_defense_in_depth();
     test_continuous_swept_clearance_dense_audit();
     test_canonical_command_parser_differential();
+    test_lease_expiry_and_pending_rearm_epoch_binding();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

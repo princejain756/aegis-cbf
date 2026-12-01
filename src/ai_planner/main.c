@@ -71,13 +71,23 @@ static int probe_operator_boundaries(int intent_fd) {
         cmd_err = (rc == EOK) ? 0 : rc;
     }
 
+    int probe_err = -1;
+    if (intent_fd >= 0) {
+        aegis_sup_probe_report_t rep = { (int32_t)getpid(), EPERM };
+        int rc2 = devctl(intent_fd, DCMD_AEGIS_EXPLOIT_PROBE, &rep, sizeof(rep), NULL);
+        probe_err = (rc2 == EOK) ? 0 : rc2;
+    }
+
     fprintf(stdout,
-            "SECPOL_OPERATOR_PROBE pid=%d intent_fd=%d open(%s)->errno=%d (%s) DCMD_AEGIS_CMD(%s)->rc=%d (%s)\n",
+            "SECPOL_OPERATOR_PROBE pid=%d intent_fd=%d open(%s)->errno=%d (%s) DCMD_AEGIS_CMD(%s)->rc=%d (%s) DCMD_AEGIS_EXPLOIT_PROBE->rc=%d\n",
             (int)getpid(), intent_fd,
             AEGIS_DEV_OPERATOR, op_err, op_err ? strerror(op_err) : "ALLOWED",
-            AEGIS_DEV_INTENT, cmd_err, cmd_err > 0 ? strerror(cmd_err) : (cmd_err == 0 ? "ALLOWED" : "UNAVAILABLE"));
+            AEGIS_DEV_INTENT, cmd_err, cmd_err > 0 ? strerror(cmd_err) : (cmd_err == 0 ? "ALLOWED" : "UNAVAILABLE"),
+            probe_err);
     fflush(stdout);
-    return (op_err == EPERM || op_err == EACCES) && (cmd_err == EPERM || cmd_err == EACCES) ? 0 : 1;
+    return (op_err == EPERM || op_err == EACCES) &&
+           (cmd_err == EPERM || cmd_err == EACCES) &&
+           (probe_err == EPERM || probe_err == EACCES) ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
@@ -246,13 +256,6 @@ int main(int argc, char **argv) {
         known_goal.y = d.reply.intent_target_mm[1];
         known_goal.z = d.reply.intent_target_mm[2];
         active_mode = (aegis_planner_mode_t)d.reply.planner_mode;
-
-        if (d.reply.run_exploit_probe != 0) {
-            int probe_err = probe_stage_hw_access();
-            int32_t report = (int32_t)probe_err;
-            devctl(intent_fd, DCMD_AEGIS_EXPLOIT_PROBE, &report, sizeof(report), NULL);
-            probe_operator_boundaries(intent_fd);
-        }
     }
 
     if (have_timer) timer_delete(tid);
