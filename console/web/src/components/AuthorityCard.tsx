@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Check, Lock, Power, ShieldCheck, Target, X } from "lucide-react";
-import type { AegisTelemetrySnapshot, FeedFreshness } from "../types/telemetry";
+import type {
+  AegisTelemetrySnapshot,
+  FeedFreshness,
+  OperatorAuthorityPhase,
+} from "../types/telemetry";
 import { formatInt } from "../lib/displayLabels";
 import {
   formatActiveBranch,
@@ -19,6 +23,7 @@ interface AuthorityCardProps {
   sampleAgeMs: number;
   pendingRearmId: string | null;
   rearmNotice: string | null;
+  authorityPhase: OperatorAuthorityPhase;
   onRearmBegin: (requestId: string) => void;
   onRearm: (requestId: string) => void;
   onDisarm: () => void;
@@ -44,6 +49,7 @@ export function AuthorityCard({
   sampleAgeMs,
   pendingRearmId,
   rearmNotice,
+  authorityPhase,
   onRearmBegin,
   onRearm,
   onDisarm,
@@ -75,16 +81,21 @@ export function AuthorityCard({
   }, []);
 
   const isInhibited = !snapshot || snapshot.motion_mode === "MOTION_INHIBITED";
-  const isPendingRearm = Boolean(pendingRearmId);
-  const showDisarm = !isInhibited || isPendingRearm;
+  const isPendingRearm = authorityPhase === "REARM_PENDING" || Boolean(pendingRearmId);
+  const isUnresolvedAuthority =
+    isPendingRearm ||
+    authorityPhase === "AUTHORITY_UNCONFIRMED" ||
+    authorityPhase === "DISARM_PENDING";
+  const showDisarm = !isInhibited || isUnresolvedAuthority;
   const canRearm =
     freshness === "fresh" &&
     !!snapshot &&
     snapshot.motion_mode === "MOTION_INHIBITED" &&
     snapshot.rearm_eligible &&
+    authorityPhase === "HELD_CONFIRMED" &&
     !isPendingRearm;
-  /* Disarm takes precedence whenever authority is active OR a re-arm ack is pending */
-  const canDisarm = wsConnected && !!snapshot && showDisarm;
+  /* Disarm takes precedence whenever authority is active OR unresolved (pending/unconfirmed) */
+  const canDisarm = wsConnected && (!!snapshot || isUnresolvedAuthority) && showDisarm;
 
   /* Suppress only the originating re-arm release bounce without locking out fresh disarm clicks */
   const awaitingRearmReleaseRef = useRef<boolean>(false);
@@ -209,8 +220,12 @@ export function AuthorityCard({
       ? `Telemetry stalled (${sampleAgeMs} ms). Motion state unconfirmed.`
       : rearmNotice
         ? rearmNotice
-        : isPendingRearm && snapshot.motion_mode === "MOTION_INHIBITED"
-          ? "Re-arm sent; awaiting arbiter ack. Disarm stays active."
+        : authorityPhase === "DISARM_PENDING"
+          ? "Disarm sent; awaiting held ack on new epoch."
+          : authorityPhase === "AUTHORITY_UNCONFIRMED"
+            ? "Authority state unconfirmed. Disarm stays active."
+            : isPendingRearm && snapshot.motion_mode === "MOTION_INHIBITED"
+              ? "Re-arm sent; awaiting arbiter ack. Disarm stays active."
           : snapshot.motion_mode === "MOTION_INHIBITED"
           ? driverRecoveredPendingRearm
             ? `Driver restarted (PID ${snapshot.driver_pid}). Re-arm required.`
@@ -351,6 +366,7 @@ export function AuthorityCard({
     <aside
       aria-label="Motion authority"
       data-testid="authority-card"
+      data-authority-phase={authorityPhase}
       className="w-full sm:w-[356px] shrink-0 sm:h-full border-b sm:border-b-0 sm:border-r border-[var(--border-line)] bg-[var(--bg-surface)] flex flex-col divide-y divide-[var(--border-line)] sm:overflow-y-auto select-none"
     >
       {/* SECTION 1: Actuator Authority, 2x2 Command vs Feedback Matrix, & Primary Switch */}
@@ -479,7 +495,13 @@ export function AuthorityCard({
                 className="hardware-switch w-full h-[38px] rounded-md px-3 flex items-center justify-between text-[12px] font-semibold bg-[#991B1B]/10 text-[#7F1D1D] border-[1.5px] border-[#991B1B]/70 hover:bg-[#991B1B]/18 dark:bg-[#EE8A82]/16 dark:text-[#FFE4E1] dark:border-[#F87171]/80 dark:hover:bg-[#EE8A82]/24 cursor-pointer transition-colors disabled:opacity-45"
               >
                 <span className="truncate">
-                  {isPendingRearm && isInhibited ? "Disarm / Cancel re-arm" : "Disarm stage & laser"}
+                  {authorityPhase === "DISARM_PENDING"
+                    ? "Disarm pending (retry)"
+                    : authorityPhase === "AUTHORITY_UNCONFIRMED"
+                      ? "Disarm (state unconfirmed)"
+                      : isPendingRearm && isInhibited
+                        ? "Disarm / Cancel re-arm"
+                        : "Disarm stage & laser"}
                 </span>
                 <Power className="w-4 h-4 shrink-0 opacity-90" />
               </button>

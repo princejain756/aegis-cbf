@@ -28,6 +28,7 @@ export function App() {
     wsConnected,
     pendingRearmId,
     rearmNotice,
+    authorityPhase,
     sendCommand,
     exportTraceJson,
   } = useAegisTelemetry();
@@ -167,6 +168,7 @@ export function App() {
           sampleAgeMs={sampleAgeMs}
           pendingRearmId={pendingRearmId}
           rearmNotice={rearmNotice}
+          authorityPhase={authorityPhase}
           onRearmBegin={(requestId) => handleCommand({ cmd: "rearm_begin", request_id: requestId })}
           onRearm={(requestId) => handleCommand({ cmd: "rearm", request_id: requestId })}
           onDisarm={() => handleCommand({ cmd: "disarm" })}

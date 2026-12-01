@@ -109,3 +109,10 @@ export interface AegisTelemetrySnapshot {
 }
 
 export type FeedFreshness = "fresh" | "delayed" | "unavailable";
+
+export type OperatorAuthorityPhase =
+  | "HELD_CONFIRMED"
+  | "REARM_PENDING"
+  | "AUTHORITY_UNCONFIRMED"
+  | "ACTIVE_CONFIRMED"
+  | "DISARM_PENDING";

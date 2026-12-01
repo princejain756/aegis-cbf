@@ -125,16 +125,23 @@ export function validateCommandMessage(raw, options = {}) {
   return { ok: false, reason: "disallowed_cmd" };
 }
 
-export function startGateway() {
+export function startGateway(opts = {}) {
+  const targetHost = opts.targetHost ?? TARGET_HOST;
+  const targetPort = opts.targetPort ?? TARGET_PORT;
+  const wsPort = opts.wsPort ?? WS_PORT;
+  const readOnly = opts.readOnly ?? READONLY_MODE;
+  const allowEmptyOrigin = opts.allowEmptyOrigin ?? ALLOW_NONBROWSER_WS;
+  const operatorToken = opts.operatorToken ?? OPERATOR_TOKEN;
+
   const wss = new WebSocketServer({
     host: "127.0.0.1",
-    port: WS_PORT,
+    port: wsPort,
     verifyClient: (info, done) => {
-      if (!isAllowedOrigin(info.origin, { allowEmptyOrigin: ALLOW_NONBROWSER_WS })) {
+      if (!isAllowedOrigin(info.origin, { allowEmptyOrigin })) {
         done(false, 403, "Forbidden origin");
         return;
       }
-      if (!isAuthorizedRequest(info.req, OPERATOR_TOKEN)) {
+      if (!isAuthorizedRequest(info.req, operatorToken)) {
         done(false, 401, "Unauthorized");
         return;
       }
@@ -145,6 +152,7 @@ export function startGateway() {
   let tcpSock = null;
   let tcpBuf = "";
   let reconnectTimer = null;
+  let closed = false;
 
   function broadcast(line) {
     for (const ws of wss.clients) {
@@ -155,12 +163,12 @@ export function startGateway() {
   }
 
   function connectTarget() {
-    if (tcpSock) return;
-    const sock = net.createConnection({ host: TARGET_HOST, port: TARGET_PORT });
+    if (closed || tcpSock) return;
+    const sock = net.createConnection({ host: targetHost, port: targetPort });
     tcpSock = sock;
 
     sock.on("connect", () => {
-      console.log(`[gateway] connected to target ${TARGET_HOST}:${TARGET_PORT}`);
+      console.log(`[gateway] connected to target ${targetHost}:${targetPort}`);
     });
 
     sock.on("data", (chunk) => {
@@ -176,7 +184,7 @@ export function startGateway() {
 
     const cleanup = () => {
       if (tcpSock === sock) tcpSock = null;
-      if (!reconnectTimer) {
+      if (!closed && !reconnectTimer) {
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
           connectTarget();
@@ -190,20 +198,58 @@ export function startGateway() {
 
   wss.on("connection", (ws) => {
     ws.on("message", (raw) => {
-      const res = validateCommandMessage(raw, { readOnly: READONLY_MODE });
+      const res = validateCommandMessage(raw, { readOnly });
       if (!res.ok) {
         ws.send(JSON.stringify({ gateway_error: res.reason }));
         return;
       }
-      if (tcpSock && !tcpSock.destroyed) {
-        tcpSock.write(res.line + "\n");
+      let cmdName = null;
+      try {
+        const parsedCmd = JSON.parse(res.line);
+        if (typeof parsedCmd.cmd === "string") {
+          cmdName = parsedCmd.cmd;
+        }
+      } catch {
+        cmdName = null;
       }
+      if (!tcpSock || tcpSock.destroyed || tcpSock.connecting || !tcpSock.writable) {
+        ws.send(JSON.stringify({ gateway_error: "target_unavailable", cmd: cmdName }));
+        return;
+      }
+      tcpSock.write(res.line + "\n", (err) => {
+        if (err && ws.readyState === 1) {
+          ws.send(JSON.stringify({ gateway_error: "target_write_failed", cmd: cmdName }));
+        }
+      });
     });
   });
 
+  wss.shutdown = async () => {
+    closed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (tcpSock && !tcpSock.destroyed) {
+      tcpSock.destroy();
+      tcpSock = null;
+    }
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore already-closed client sockets during shutdown.
+      }
+    }
+    await new Promise((resolve) => {
+      wss.close(() => resolve());
+    });
+  };
+
   connectTarget();
+  const actualPort = wss.address()?.port ?? wsPort;
   console.log(
-    `[gateway] WebSocket bridge ws://127.0.0.1:${WS_PORT} <-> tcp://${TARGET_HOST}:${TARGET_PORT} (readonly=${READONLY_MODE})`
+    `[gateway] WebSocket bridge ws://127.0.0.1:${actualPort} <-> tcp://${targetHost}:${targetPort} (readonly=${readOnly})`
   );
   return wss;
 }

@@ -312,7 +312,13 @@ test("Sprint B UI components contain no fake hardcoded fallback literals or EULA
   assert.equal(authority.includes('key="rearm-cta"'), true);
   assert.equal(authority.includes("rearmGuard"), false);
   assert.equal(authority.includes("showDisarm"), true);
+  assert.equal(authority.includes("data-authority-phase={authorityPhase}"), true);
   assert.equal(authority.includes("Disarm / Cancel re-arm"), true);
+  assert.equal(authority.includes("Disarm pending (retry)"), true);
+  assert.equal(authority.includes("Disarm (state unconfirmed)"), true);
+  assert.equal(hook.includes("AUTHORITY_UNCONFIRMED"), true);
+  assert.equal(hook.includes("DISARM_PENDING"), true);
+  assert.equal(hook.includes("gateway_error"), true);
   assert.equal(chart.includes("10s sample min"), true);
   assert.equal(authority.includes("wsConnected"), true);
   assert.equal(authority.includes("hold active"), false);

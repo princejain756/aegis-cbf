@@ -60,13 +60,13 @@ function makePacket(st) {
     driver_pid: 299023,
     prev_driver_pid: 299023,
     planner_frozen: false,
-    driver_online: true,
-    motion_mode: active ? "MOTION_ALLOWED" : "MOTION_INHIBITED",
+    driver_online: st.driverOnline !== undefined ? st.driverOnline : true,
+    motion_mode: st.motionMode || (active ? "MOTION_ALLOWED" : "MOTION_INHIBITED"),
     authority_label: active ? "Armed" : "Operator Disarmed",
     planner_mode: 0,
     planner_mode_label: "MLP Resection Policy",
     last_reject_reason: "None",
-    rearm_eligible: !active,
+    rearm_eligible: st.rearmEligible !== undefined ? st.rearmEligible : !active,
     rearm_block_reason: "",
     recent_secpol_denial: false,
     lease_remaining_ms: active ? 190 : 0,
@@ -85,12 +85,12 @@ function makePacket(st) {
     min_clearance_mm: 3.1,
     min_cbf_h_mm: 1.1,
     cbf_psi: 4.95,
-    cbf_active: false,
+    cbf_active: Boolean(st.cbfActive),
     laser_latched_off: !active,
-    actuator_output_confirmed: true,
-    driver_actuated: true,
+    actuator_output_confirmed: st.actuatorConfirmed !== undefined ? st.actuatorConfirmed : true,
+    driver_actuated: st.actuatorConfirmed !== undefined ? st.actuatorConfirmed : true,
     infeasible_hold: false,
-    applied_laser_mw: active ? 850 : 0,
+    applied_laser_mw: st.appliedLaserMw !== undefined ? st.appliedLaserMw : (active ? 850 : 0),
     cbf_projections_count: 0,
     total_control_ticks: st.ticks,
     boundary_breaches_count: 0,
@@ -148,6 +148,7 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
   };
   const receivedCmds = [];
   let timer = null;
+  let syntheticServerGrantMs = null;
   let disarmCmdReceivedAtMs = null;
 
   try {
@@ -172,6 +173,7 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
         }
         receivedCmds.push(parsed);
         if (parsed.cmd === "rearm") {
+          syntheticServerGrantMs = performance.now();
           state.prevEpoch = state.epoch;
           state.epoch = 1;
           state.inhibited = false;
@@ -213,12 +215,24 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
     await page.mouse.down();
 
     const disarmBtn = page.locator('[data-testid="disarm-button"]');
-    await disarmBtn.waitFor({ state: "visible", timeout: 5000 });
-    const armedAtMs = performance.now();
+    await page.waitForFunction(
+      () => {
+        const card = document.querySelector('[data-testid="authority-card"]');
+        const btn = document.querySelector('[data-testid="disarm-button"]');
+        return card?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED" && Boolean(btn);
+      },
+      undefined,
+      { polling: "raf", timeout: 5000 }
+    );
+    const browserGrantObservedMs = performance.now();
 
     // Critical P1-V20-01 assertion: disarm button must be enabled at 0 ms post-rearm (never disabled by timer lockout)
     const immediatelyDisabled = await disarmBtn.isDisabled();
     assert.equal(immediatelyDisabled, false, "disarm-button must remain enabled immediately after re-arm");
+    assert.equal(
+      await page.locator('[data-testid="authority-card"]').getAttribute("data-authority-phase"),
+      "ACTIVE_CONFIRMED"
+    );
 
     // Release originating pointer right over disarm-button; must NOT accidentally bounce-disarm
     await page.mouse.up();
@@ -233,30 +247,44 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
       /EPOCH 1 ACTIVE/
     );
 
-    // Fresh deliberate click within < 250 ms post-rearm must dispatch immediately
+    // Fresh deliberate click must dispatch immediately after synthetic server grant
     const clickIssuedAtMs = performance.now();
     await disarmBtn.click();
     await page.waitForFunction(() => {
       const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent || "";
-      return badge.includes("E2 HELD");
+      const phase = document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase");
+      return badge.includes("E2 HELD") && phase === "HELD_CONFIRMED";
     }, undefined, { timeout: 3000 });
     const heldAckRenderedAtMs = performance.now();
+    assert.notEqual(syntheticServerGrantMs, null, "Expected server grant timestamp on rearm");
     assert.notEqual(disarmCmdReceivedAtMs, null, "Expected WebSocket server to receive disarm command");
     assert.equal(
       receivedCmds.filter((c) => c.cmd === "disarm").length,
       1,
       "Expected exactly 1 deliberate disarm command"
     );
+    assert.ok(
+      syntheticServerGrantMs <= browserGrantObservedMs &&
+        browserGrantObservedMs <= clickIssuedAtMs &&
+        clickIssuedAtMs <= disarmCmdReceivedAtMs &&
+        disarmCmdReceivedAtMs <= heldAckRenderedAtMs,
+      "Expected monotonic timestamps across server grant, browser render, disarm click, receipt, and held render"
+    );
+    const grantToRenderMs = browserGrantObservedMs - syntheticServerGrantMs;
     const browserDispatchMs = disarmCmdReceivedAtMs - clickIssuedAtMs;
-    const postGrantDispatchMs = disarmCmdReceivedAtMs - armedAtMs;
+    const syntheticGrantToDisarmReceiptMs = disarmCmdReceivedAtMs - syntheticServerGrantMs;
     const ackRenderMs = heldAckRenderedAtMs - disarmCmdReceivedAtMs;
+    assert.ok(
+      grantToRenderMs >= 0 && grantToRenderMs <= 250,
+      `Grant-to-render latency exceeded 250 ms bound: ${grantToRenderMs.toFixed(1)} ms`
+    );
     assert.ok(
       browserDispatchMs >= 0 && browserDispatchMs <= 250,
       `Browser disarm dispatch exceeded 250 ms bound: ${browserDispatchMs.toFixed(1)} ms`
     );
     assert.ok(
-      postGrantDispatchMs >= 0 && postGrantDispatchMs <= 250,
-      `Post-grant disarm dispatch exceeded 250 ms bound: ${postGrantDispatchMs.toFixed(1)} ms`
+      syntheticGrantToDisarmReceiptMs >= 0 && syntheticGrantToDisarmReceiptMs <= 350,
+      `Synthetic grant-to-disarm receipt exceeded 350 ms bound: ${syntheticGrantToDisarmReceiptMs.toFixed(1)} ms`
     );
     assert.ok(
       ackRenderMs >= 0 && ackRenderMs <= 1000,
@@ -368,6 +396,10 @@ test("Disarm stays available and dispatches immediately during delayed re-arm ac
     // P1-V21-01 assertion: disarm button must mount immediately while re-arm ack is still pending (even while telemetry still reports MOTION_INHIBITED)
     const disarmBtn = page.locator('[data-testid="disarm-button"]');
     await disarmBtn.waitFor({ state: "visible", timeout: 5000 });
+    assert.equal(
+      await page.locator('[data-testid="authority-card"]').getAttribute("data-authority-phase"),
+      "REARM_PENDING"
+    );
     assert.equal(await disarmBtn.isDisabled(), false, "disarm-button must remain enabled while re-arm ack is pending");
     assert.match((await disarmBtn.textContent()) || "", /Disarm \/ Cancel re-arm/);
 
@@ -381,7 +413,8 @@ test("Disarm stays available and dispatches immediately during delayed re-arm ac
     await disarmBtn.click();
     await page.waitForFunction(() => {
       const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent || "";
-      return badge.includes("E1 HELD");
+      const phase = document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase");
+      return badge.includes("E1 HELD") && phase === "HELD_CONFIRMED";
     }, undefined, { timeout: 3000 });
 
     assert.notEqual(rearmReceivedAtMs, null, "Expected rearm command on WebSocket");
@@ -398,6 +431,295 @@ test("Disarm stays available and dispatches immediately during delayed re-arm ac
   } finally {
     if (timer) clearInterval(timer);
     if (delayedAckTimer) clearTimeout(delayedAckTimer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Unresolved authority phases persist across re-arm timeout, withheld disarm ack, gateway error, and reconnect until fresh held ack", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: true,
+    epoch: 0,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 1,
+    elapsedMs: 1000,
+    ticks: 10,
+    seq: 300,
+    heldSeq: 300,
+    reqId: "",
+  };
+  let timer = null;
+  let wsCount = 0;
+  let disarmAttempt = 0;
+  let activeWs = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      wsCount += 1;
+      activeWs = ws;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 40);
+
+      ws.onMessage((msg) => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(String(msg));
+        } catch {
+          return;
+        }
+        if (parsed.cmd === "rearm") {
+          // Intentionally withhold active ack indefinitely so client re-arm timer expires into AUTHORITY_UNCONFIRMED
+          return;
+        }
+        if (parsed.cmd === "disarm") {
+          disarmAttempt += 1;
+          if (disarmAttempt === 1) {
+            // 1st disarm: withhold held ack while stale epoch=0 MOTION_INHIBITED ticks keep arriving
+            return;
+          }
+          if (disarmAttempt === 2) {
+            // 2nd disarm: simulate gateway target_unavailable error
+            ws.send(JSON.stringify({ gateway_error: "target_unavailable", cmd: "disarm" }));
+            return;
+          }
+          // 3rd disarm: issue genuine held ack on epoch 1
+          state.prevEpoch = state.epoch;
+          state.revokedEpoch = state.epoch;
+          state.epoch = 1;
+          state.inhibited = true;
+          state.heldSeq = state.seq;
+          push();
+        }
+      });
+
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    const card = page.locator('[data-testid="authority-card"]');
+    const rearmBtn = page.locator('[data-testid="rearm-button"]');
+    const disarmBtn = page.locator('[data-testid="disarm-button"]');
+    await rearmBtn.waitFor({ state: "visible", timeout: 10000 });
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="rearm-button"]');
+      return b && !b.hasAttribute("disabled");
+    });
+    assert.equal(await card.getAttribute("data-authority-phase"), "HELD_CONFIRMED");
+
+    // 1) Hold rearm until REARM_PENDING mounts Disarm CTA, then release hold without bouncing
+    const box = await rearmBtn.boundingBox();
+    assert.ok(box, "Missing rearm-button bounding box");
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await disarmBtn.waitFor({ state: "visible", timeout: 5000 });
+    assert.equal(await card.getAttribute("data-authority-phase"), "REARM_PENDING");
+    await page.mouse.up();
+
+    // 2) Wait for REARM_TIMEOUT_MS (>3000 ms) into AUTHORITY_UNCONFIRMED; stale epoch=0 frames must NOT clear it
+    await page.waitForFunction(() => {
+      return document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED";
+    }, undefined, { timeout: 6000 });
+    await page.waitForTimeout(160);
+    assert.equal(await card.getAttribute("data-authority-phase"), "AUTHORITY_UNCONFIRMED");
+    assert.equal(await rearmBtn.count(), 0, "Re-arm CTA must not mount while authority is unconfirmed");
+    assert.equal(await disarmBtn.isDisabled(), false, "Disarm CTA must stay enabled while authority is unconfirmed");
+
+    // 3) 1st Disarm with withheld ack transitions to DISARM_PENDING and persists across epoch=0 ticks
+    await disarmBtn.click();
+    await page.waitForFunction(() => {
+      return document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "DISARM_PENDING";
+    }, undefined, { timeout: 2000 });
+    await page.waitForTimeout(160);
+    assert.equal(await card.getAttribute("data-authority-phase"), "DISARM_PENDING");
+    assert.equal(await disarmBtn.isDisabled(), false, "Disarm retry must remain enabled in DISARM_PENDING");
+    assert.match((await disarmBtn.textContent()) || "", /Disarm pending \(retry\)/);
+
+    // 4) 2nd Disarm hits gateway target_unavailable -> AUTHORITY_UNCONFIRMED with error notice
+    await disarmBtn.click();
+    await page.waitForFunction(() => {
+      const cardEl = document.querySelector('[data-testid="authority-card"]');
+      return (
+        cardEl?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        (cardEl?.textContent || "").includes("target_unavailable")
+      );
+    }, undefined, { timeout: 2000 });
+    assert.equal(await disarmBtn.isDisabled(), false);
+
+    // 5) Drop and reconnect WebSocket -> must stay AUTHORITY_UNCONFIRMED on epoch=0 frames after reconnect
+    const prevWsCount = wsCount;
+    assert.ok(activeWs, "Expected active WebSocket connection");
+    activeWs.close();
+    await page.waitForFunction(
+      (expectedMin) => window.__aegisWsReconnectCheck === undefined || expectedMin > 0,
+      prevWsCount + 1
+    );
+    const deadline = Date.now() + 5000;
+    while (wsCount < prevWsCount + 1 && Date.now() < deadline) {
+      await page.waitForTimeout(50);
+    }
+    assert.ok(wsCount >= prevWsCount + 1, "Expected WebSocket client to reconnect after server drop");
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="disarm-button"]');
+      return b && !b.hasAttribute("disabled");
+    }, undefined, { timeout: 4000 });
+    await page.waitForTimeout(160);
+    assert.equal(await card.getAttribute("data-authority-phase"), "AUTHORITY_UNCONFIRMED");
+
+    // 6) Final deliberate Disarm receives epoch=1 held ack -> resolves cleanly to HELD_CONFIRMED
+    await disarmBtn.click();
+    await page.waitForFunction(() => {
+      const badge = document.querySelector('[data-testid="header-epoch-badge"]')?.textContent || "";
+      const phase = document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase");
+      return badge.includes("E1 HELD") && phase === "HELD_CONFIRMED";
+    }, undefined, { timeout: 3000 });
+    await rearmBtn.waitFor({ state: "visible", timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Driver SIGSEGV unconfirmed hold resolves to HELD_CONFIRMED on same-epoch respawn and ACTIVE_CONFIRMED on re-arm", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 2,
+    elapsedMs: 2000,
+    ticks: 50,
+    seq: 400,
+    heldSeq: 350,
+    reqId: "cap-rearm-1",
+    driverOnline: true,
+    actuatorConfirmed: true,
+    rearmEligible: false,
+    cbfActive: false,
+    appliedLaserMw: 850,
+  };
+  let timer = null;
+  let pushFn = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      pushFn = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      pushFn();
+      timer = setInterval(pushFn, 40);
+
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    const card = page.locator('[data-testid="authority-card"]');
+    const disarmBtn = page.locator('[data-testid="disarm-button"]');
+    const rearmBtn = page.locator('[data-testid="rearm-button"]');
+    await disarmBtn.waitFor({ state: "visible", timeout: 10000 });
+    assert.equal(await card.getAttribute("data-authority-phase"), "ACTIVE_CONFIRMED");
+
+    // 1) Driver SIGSEGV at epoch 2: MOTION_INHIBITED while actuator_output_confirmed=false -> AUTHORITY_UNCONFIRMED
+    state.prevEpoch = 1;
+    state.revokedEpoch = 1;
+    state.epoch = 2;
+    state.inhibited = true;
+    state.motionMode = "MOTION_INHIBITED";
+    state.driverOnline = false;
+    state.actuatorConfirmed = false;
+    state.rearmEligible = false;
+    state.appliedLaserMw = 0;
+    state.eventSeq += 1;
+    pushFn();
+
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      return (
+        c?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        (c?.textContent || "").includes("Arbiter inhibited without confirmed actuator hold")
+      );
+    }, undefined, { timeout: 3000 });
+    assert.equal(await disarmBtn.isDisabled(), false, "Disarm must stay enabled during unconfirmed driver fault hold");
+    assert.equal(await rearmBtn.count(), 0, "Re-arm must stay hidden while driver hold output is unconfirmed");
+
+    // 2) Driver respawns at SAME epoch 2 with actuator_output_confirmed=true -> HELD_CONFIRMED + re-arm enabled
+    state.driverOnline = true;
+    state.actuatorConfirmed = true;
+    state.rearmEligible = true;
+    state.eventSeq += 1;
+    pushFn();
+
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const b = document.querySelector('[data-testid="rearm-button"]');
+      return (
+        c?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
+        Boolean(b) &&
+        !b.hasAttribute("disabled") &&
+        !(c?.textContent || "").includes("Arbiter inhibited without confirmed actuator hold")
+      );
+    }, undefined, { timeout: 3000 });
+
+    // 3) External/headless re-arm advances to epoch 3 (MOTION_LIMITED with CBF active, 0 mW) -> ACTIVE_CONFIRMED
+    state.prevEpoch = 2;
+    state.epoch = 3;
+    state.inhibited = false;
+    state.motionMode = "MOTION_LIMITED";
+    state.rearmEligible = false;
+    state.cbfActive = true;
+    state.appliedLaserMw = 0;
+    state.reqId = "cap-rearm-2";
+    state.eventSeq += 1;
+    pushFn();
+
+    await page.waitForFunction(() => {
+      const c = document.querySelector('[data-testid="authority-card"]');
+      const b = document.querySelector('[data-testid="disarm-button"]');
+      return (
+        c?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED" &&
+        (b?.textContent || "").includes("Disarm stage & laser") &&
+        !(c?.textContent || "").includes("Arbiter inhibited without confirmed actuator hold")
+      );
+    }, undefined, { timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
     await browser.close();
     await new Promise((resolve) => server.close(resolve));
   }

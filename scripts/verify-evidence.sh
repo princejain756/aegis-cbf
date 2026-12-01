@@ -646,33 +646,64 @@ def verify_all(
     check("QNX noname 8.0.0" in transcript_txt, "QNX 8.0.0 uname -a missing in native-qnx-gates.txt")
     check("BAR0 ID=0x010000ED Liveness=0x5AA50FF0 irq_vector=259" in transcript_txt, "PCI BAR0/MSI line missing in native-qnx-gates.txt")
     check("[verify-gates] ALL LIVE QNX 8.0 GATES PASSED." in transcript_txt, "ALL LIVE QNX 8.0 GATES PASSED marker missing")
-    m5b_raw_stop = re.search(rf"^\[GATE5B_RAW\] stop_cmd: kill -STOP (\d+) -> STOP5B_RC=0$", transcript_txt, re.M)
-    m5b_raw_pidin = re.search(r"^\[GATE5B_RAW\] pidin_stopped: (.+)$", transcript_txt, re.M)
-    m5b_raw_cnt = re.search(r"^\[GATE5B_RAW\] watchdog_counts: before=(\d+) during=(\d+)$", transcript_txt, re.M)
-    m5b_raw_ev = re.search(r"^\[GATE5B_RAW\] watchdog_event: (.+)$", transcript_txt, re.M)
-    m5b_raw_cont = re.search(rf"^\[GATE5B_RAW\] cont_cmd: kill -CONT (\d+) -> CONT5B_RC=0$", transcript_txt, re.M)
-    m5b_raw_post = re.search(
+
+    transcript_sections = transcript_txt.split("=== POST-GATE GUEST INSPECTION ===")
+    check(
+        len(transcript_sections) == 2,
+        f"Expected exactly 1 '=== POST-GATE GUEST INSPECTION ===' boundary in native-qnx-gates.txt, found {len(transcript_sections) - 1}",
+    )
+    gate_section, post_gate_section = transcript_sections
+
+    check(
+        len(re.findall(r"^\[GATE5B_RAW\]", transcript_txt, re.M)) == 6,
+        "Expected exactly 6 [GATE5B_RAW] lines across native-qnx-gates.txt",
+    )
+    m5b_raw_stop_all = re.findall(r"^\[GATE5B_RAW\] stop_cmd: kill -STOP (\d+) -> STOP5B_RC=0$", gate_section, re.M)
+    m5b_raw_pidin_all = re.findall(r"^\[GATE5B_RAW\] pidin_stopped: (.+)$", gate_section, re.M)
+    m5b_raw_cnt_all = re.findall(r"^\[GATE5B_RAW\] watchdog_counts: before=(\d+) during=(\d+)$", gate_section, re.M)
+    m5b_raw_ev_all = re.findall(r"^\[GATE5B_RAW\] watchdog_event: (.+)$", gate_section, re.M)
+    m5b_raw_cont_all = re.findall(r"^\[GATE5B_RAW\] cont_cmd: kill -CONT (\d+) -> CONT5B_RC=0$", gate_section, re.M)
+    m5b_raw_post_all = re.findall(
         r"^\[GATE5B_RAW\] post_resume_confirmed: seq=(\d+) mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true$",
-        transcript_txt,
+        gate_section,
         re.M,
     )
     check(
-        all((m5b_raw_stop, m5b_raw_pidin, m5b_raw_cnt, m5b_raw_ev, m5b_raw_cont, m5b_raw_post)),
-        "One or more [GATE5B_RAW] evidence lines missing in native-qnx-gates.txt",
+        all(
+            len(matches) == 1
+            for matches in (
+                m5b_raw_stop_all,
+                m5b_raw_pidin_all,
+                m5b_raw_cnt_all,
+                m5b_raw_ev_all,
+                m5b_raw_cont_all,
+                m5b_raw_post_all,
+            )
+        ),
+        "Expected exactly one of each [GATE5B_RAW] evidence line in the gate section of native-qnx-gates.txt",
     )
-    check(int(m5b_raw_stop.group(1)) == arb5b_pid, "Gate 5b raw stop_cmd arbiter pid mismatch")
-    check(m5b_raw_pidin.group(1).strip() == pidin_stopped_line, "Gate 5b raw pidin_stopped mismatch against result JSON")
+    check(int(m5b_raw_stop_all[0]) == arb5b_pid, "Gate 5b raw stop_cmd arbiter pid mismatch")
+    check(m5b_raw_pidin_all[0].strip() == pidin_stopped_line, "Gate 5b raw pidin_stopped mismatch against result JSON")
     check(
-        int(m5b_raw_cnt.group(1)) == wdog_before and int(m5b_raw_cnt.group(2)) == wdog_during,
+        int(m5b_raw_cnt_all[0][0]) == wdog_before and int(m5b_raw_cnt_all[0][1]) == wdog_during,
         "Gate 5b raw watchdog_counts mismatch against result JSON",
     )
-    check(m5b_raw_ev.group(1).strip() == wdog_event_line, "Gate 5b raw watchdog_event mismatch against result JSON")
+    check(m5b_raw_ev_all[0].strip() == wdog_event_line, "Gate 5b raw watchdog_event mismatch against result JSON")
+
+    slog_marker = f"$ slog2info | grep 'aegis_drv_pci.{drv5b_pid}' | tail -n 10"
+    slog_parts = post_gate_section.split(slog_marker)
     check(
-        transcript_txt.count(wdog_event_line) >= 2,
-        f"Gate 5b raw slog2info event line not independently preserved in post-gate slog2info output: {wdog_event_line!r}",
+        len(slog_parts) == 2,
+        f"Expected exactly 1 post-gate slog2info command section ({slog_marker!r})",
     )
-    check(int(m5b_raw_cont.group(1)) == arb5b_pid, "Gate 5b raw cont_cmd arbiter pid mismatch")
-    check(int(m5b_raw_post.group(1)) == post_res_seq, "Gate 5b raw post_resume_confirmed seq mismatch against result JSON")
+    slog_block = slog_parts[1].split("\n$ ", 1)[0]
+    slog_lines = [ln.strip() for ln in slog_block.splitlines() if ln.strip()]
+    check(
+        wdog_event_line in slog_lines,
+        f"Gate 5b raw slog2info event line missing from post-gate slog2info block: {wdog_event_line!r}",
+    )
+    check(int(m5b_raw_cont_all[0]) == arb5b_pid, "Gate 5b raw cont_cmd arbiter pid mismatch")
+    check(int(m5b_raw_post_all[0]) == post_res_seq, "Gate 5b raw post_resume_confirmed seq mismatch against result JSON")
 
     m12 = re.search(rf"^\[PASS\] Gate 1 & Gate 2: QNX 8\.0 processes \(session={re.escape(gate_session)}\)", transcript_txt, re.M)
     m3 = re.search(r"^\[PASS\] Gate 3: Negative secpol EPERM matrix .* verified$", transcript_txt, re.M)
@@ -1167,6 +1198,27 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_build_receipt"]["build_receipt_sha256"] = sha256_file(rp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_gate5b_duplicate_raw_substitution(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            rp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            rdata = json.load(open(rp, "r", encoding="utf-8"))
+            drv_pid = rdata["gate5b_driver_pid"]
+            wdog_line = rdata["gate5b_watchdog_event_line"]
+            txt = open(tp, "r", encoding="utf-8").read()
+            gate_sec, post_sec = txt.split("=== POST-GATE GUEST INSPECTION ===", 1)
+            slog_marker = f"$ slog2info | grep 'aegis_drv_pci.{drv_pid}' | tail -n 10"
+            post_pre, post_slog = post_sec.split(slog_marker, 1)
+            post_slog_clean = "\n".join(
+                ln for ln in post_slog.splitlines() if ln.strip() != wdog_line.strip()
+            )
+            post_pre_dup = post_pre + f"\n[FAKE_LOG] {wdog_line}\n"
+            new_txt = gate_sec + "=== POST-GATE GUEST INSPECTION ===" + post_pre_dup + slog_marker + post_slog_clean
+            open(tp, "w", encoding="utf-8").write(new_txt)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1187,6 +1239,7 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_18_gate5b_non_stopped_state", m_gate5b_non_stopped_state, False),
             ("case_19_gate5b_split_driver_watchdog", m_gate5b_split_driver_watchdog, False),
             ("case_20_receipt_commit_header_mismatch", m_receipt_commit_header_mismatch, False),
+            ("case_21_gate5b_duplicate_raw_substitution", m_gate5b_duplicate_raw_substitution, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1227,13 +1280,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 20-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 21-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 20/20 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 21/21 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

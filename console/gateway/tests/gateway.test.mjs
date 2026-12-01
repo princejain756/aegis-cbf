@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
+import net from "node:net";
 import test from "node:test";
-import { isAllowedOrigin, isAuthorizedRequest, validateCommandMessage } from "../server.mjs";
+import { WebSocket } from "ws";
+import {
+  isAllowedOrigin,
+  isAuthorizedRequest,
+  startGateway,
+  validateCommandMessage,
+} from "../server.mjs";
 
 test("isAllowedOrigin allows loopback origins and rejects empty or external origins", () => {
   assert.equal(isAllowedOrigin("http://127.0.0.1:4173"), true);
@@ -43,4 +50,52 @@ test("validateCommandMessage enforces strict allowlist, bounds, and readOnly gua
   assert.equal(validateCommandMessage('{"cmd":"set_planner_mode","mode":"bogus"}').ok, false);
   assert.equal(validateCommandMessage("x".repeat(600)).ok, false);
   assert.equal(validateCommandMessage('{"cmd":"disarm"}', { readOnly: true }).ok, false);
+});
+
+test("startGateway reports target_unavailable when upstream TCP target is disconnected", async () => {
+  const probe = net.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const closedPort = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: closedPort,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const ws = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+
+    const msg = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for gateway_error")), 4000);
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ cmd: "disarm" }));
+      });
+      ws.on("message", (buf) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(buf.toString("utf8")));
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.equal(msg.gateway_error, "target_unavailable");
+    assert.equal(msg.cmd, "disarm");
+    ws.close();
+  } finally {
+    await wss.shutdown();
+  }
 });
