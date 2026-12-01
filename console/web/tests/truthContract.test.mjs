@@ -3,9 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
+  accumulateVerificationMilestones,
   classifyFreshness,
   classifySource,
   computeEffectiveSampleAgeMs,
+  EMPTY_VERIFICATION_MILESTONES,
+  expireChallengeFreshness,
   formatActiveBranch,
   formatActuatorPowerState,
   formatCheckpointStatus,
@@ -16,6 +19,7 @@ import {
   formatViewportWitnessLabel,
   isConfirmedActiveAuthority,
   isConfirmedHeldAuthority,
+  isSyncChallengeExpired,
   isTelemetryGap,
   isValidEventRow,
   isValidTelemetryPacket,
@@ -24,6 +28,8 @@ import {
   resolveSessionMinH,
   resetConnectionFreshness,
   shouldAcceptBootSession,
+  SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS,
+  SYNC_CHALLENGE_MAX_LIFETIME_MS,
   updateSourceFreshness,
   verifyBar0Id,
   verifyBar0Liveness,
@@ -685,32 +691,136 @@ test("Bounded-RTT clock challenge and preserved boot anchor reject cold-start an
   assert.equal(sf.sourceSynced, true);
   assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 5145)), "fresh");
 
-  // 1000 ppm bounded clock drift over 30 s stays fresh without false alarms (30,000 ms wall, 29,985 ms source).
-  sf = updateSourceFreshness(sf, "0xS1", 36025, 35145, { nonce: "sc-2", elapsed_ms: 6010 }, null);
-  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 35145)), "fresh");
+  // 1000 ppm bounded clock drift within 30 s verification lifetime stays fresh without false alarms (29,900 ms wall, 29,885 ms source).
+  sf = updateSourceFreshness(sf, "0xS1", 35925, 35000, { nonce: "sc-2", elapsed_ms: 6010 }, null);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 35000)), "fresh");
 
   // Delayed 420 ms historical snapshots arriving with zero receive gap are flagged delayed.
-  sf = updateSourceFreshness(sf, "0xS1", 36060, 35565, { nonce: "sc-2", elapsed_ms: 6010 }, null);
-  const delayedAge = computeEffectiveSampleAgeMs(sf, 35565);
+  sf = updateSourceFreshness(sf, "0xS1", 35925, 35420, { nonce: "sc-2", elapsed_ms: 6010 }, null);
+  const delayedAge = computeEffectiveSampleAgeMs(sf, 35420);
   assert.ok(delayedAge > 250, `Expected delayed source age > 250 ms, got ${delayedAge}`);
   assert.equal(classifyFreshness(true, true, delayedAge), "delayed");
 
   // WebSocket drop & reconnect on SAME boot_session preserves anchorOffsetMs while requiring fresh challenge.
-  sf = resetConnectionFreshness(sf, 35600);
+  sf = resetConnectionFreshness(sf, 35450);
   assert.equal(sf.challengeVerified, false);
   assert.notEqual(sf.anchorOffsetMs, null);
 
   // Reconnect replays 5000 ms old frames at 30 Hz; preserved boot anchor marks unavailable immediately.
-  const ch3 = { nonce: "sc-3", sentAtRxMs: 35600 };
-  sf = updateSourceFreshness(sf, "0xS1", 31500, 35610, { nonce: "", elapsed_ms: 0 }, ch3);
-  const reconnectStaleAge = computeEffectiveSampleAgeMs(sf, 35610);
+  const ch3 = { nonce: "sc-3", sentAtRxMs: 35450 };
+  sf = updateSourceFreshness(sf, "0xS1", 31350, 35460, { nonce: "", elapsed_ms: 0 }, ch3);
+  const reconnectStaleAge = computeEffectiveSampleAgeMs(sf, 35460);
   assert.ok(reconnectStaleAge >= 4900, `Expected reconnect delayed age >= 4900 ms, got ${reconnectStaleAge}`);
   assert.equal(classifyFreshness(true, true, reconnectStaleAge), "unavailable");
 
   // Catch-up live frame + bounded-RTT echo resolves cleanly to fresh.
-  sf = updateSourceFreshness(sf, "0xS1", 36550, 35655, { nonce: "sc-3", elapsed_ms: 36540 }, ch3);
+  sf = updateSourceFreshness(sf, "0xS1", 36400, 35505, { nonce: "sc-3", elapsed_ms: 36390 }, ch3);
   assert.equal(sf.challengeVerified, true);
-  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 35655)), "fresh");
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 35505)), "fresh");
+});
+
+test("Verified clock challenge expires after 30 s when refreshes fail and drift budget stays capped (P1-V27-01)", () => {
+  const ch1 = { nonce: "sc-ttl-1", sentAtRxMs: 1000 };
+  let sf = updateSourceFreshness(null, "0xTTL", 10015, 1020, { nonce: "sc-ttl-1", elapsed_ms: 10010 }, ch1);
+  assert.equal(sf.challengeVerified, true);
+  assert.equal(isSyncChallengeExpired(sf, 1020), false);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 1020)), "fresh");
+
+  // Just inside 30 s verification lifetime with live paced telemetry: still fresh.
+  sf = updateSourceFreshness(sf, "0xTTL", 39995, 31000, { nonce: "sc-ttl-1", elapsed_ms: 10010 }, null);
+  assert.equal(sf.challengeVerified, true);
+  assert.equal(isSyncChallengeExpired(sf, 31000), false);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 31000)), "fresh");
+
+  // Failed periodic refresh past 30 s (sentAtRxMs=1000 + 30001 = 31001) expires freshness despite 30 Hz stream.
+  const chFail = { nonce: "sc-ttl-fail", sentAtRxMs: 31001 };
+  sf = updateSourceFreshness(sf, "0xTTL", 40005, 31010, { nonce: "sc-ttl-1", elapsed_ms: 10010 }, chFail);
+  assert.equal(sf.challengeVerified, false);
+  assert.equal(sf.sourceSynced, false);
+  assert.equal(isSyncChallengeExpired(sf, 31010), true);
+  assert.ok(computeEffectiveSampleAgeMs(sf, 31010) >= 251);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 31010)), "delayed");
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(sf, 32100)), "unavailable");
+
+  // After 90 minutes (5,400,000 ms) without refresh, drift budget stays capped at SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS (30 ms).
+  const ninetyMinRx = 1020 + 5_400_000;
+  // Delay stream by 1200 ms relative to original anchor; under uncapped 1000 ppm (5400 ms) this would be hidden!
+  const delayedSourceElapsed = 10000 + 5_400_000 - 1200;
+  const expiredSf = expireChallengeFreshness(sf, ninetyMinRx);
+  const longRunSf = updateSourceFreshness(expiredSf, "0xTTL", delayedSourceElapsed, ninetyMinRx, null, null);
+  assert.ok(
+    longRunSf.sourceLagMs >= 1200 - 60 - SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS - 1,
+    `Expected capped drift budget <= ${SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS} ms, got lag=${longRunSf.sourceLagMs}`
+  );
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(longRunSf, ninetyMinRx)), "unavailable");
+
+  // A genuine fresh refresh re-verifies and restores fresh cleanly.
+  const chOk = { nonce: "sc-ttl-2", sentAtRxMs: ninetyMinRx + 980 };
+  const recovered = updateSourceFreshness(
+    longRunSf,
+    "0xTTL",
+    10000 + 5_401_000,
+    ninetyMinRx + 1000,
+    { nonce: "sc-ttl-2", elapsed_ms: 10000 + 5_400_995 },
+    chOk
+  );
+  assert.equal(recovered.challengeVerified, true);
+  assert.equal(classifyFreshness(true, true, computeEffectiveSampleAgeMs(recovered, ninetyMinRx + 1000)), "fresh");
+  assert.equal(SYNC_CHALLENGE_MAX_LIFETIME_MS, 30000);
+});
+
+test("accumulateVerificationMilestones is strictly boot-scoped and freshness/challenge gated (P2-V27-03)", () => {
+  const pktBootA = {
+    boot_session: "0xAA01",
+    authority_epoch: 2,
+    motion_mode: "MOTION_ALLOWED",
+    cbf_projections_count: 4,
+    driver_recoveries_count: 1,
+    driver_online: true,
+    lost_encoder_steps: 0,
+    ckpt_crc_valid: true,
+    secpol_denials_count: 1,
+  };
+
+  // Unverified or delayed telemetry never credits milestones.
+  let m = accumulateVerificationMilestones(EMPTY_VERIFICATION_MILESTONES, pktBootA, "delayed", false);
+  assert.deepEqual(m, { ...EMPTY_VERIFICATION_MILESTONES, bootSession: "0xAA01" });
+
+  m = accumulateVerificationMilestones(m, pktBootA, "fresh", false);
+  assert.deepEqual(m, { ...EMPTY_VERIFICATION_MILESTONES, bootSession: "0xAA01" });
+
+  // Verified live telemetry credits milestones for boot A.
+  m = accumulateVerificationMilestones(m, pktBootA, "fresh", true);
+  assert.deepEqual(m, {
+    bootSession: "0xAA01",
+    armed: true,
+    cbfFiltered: true,
+    faultInjected: true,
+    recoveredZeroLoss: true,
+    secpolDenied: true,
+  });
+
+  // Rebooting into boot B with clean counters resets all prior-boot milestones immediately.
+  const pktBootB = {
+    boot_session: "0xBB02",
+    authority_epoch: 0,
+    motion_mode: "MOTION_INHIBITED",
+    cbf_projections_count: 0,
+    driver_recoveries_count: 0,
+    driver_online: true,
+    lost_encoder_steps: 0,
+    ckpt_crc_valid: true,
+    secpol_denials_count: 0,
+  };
+  m = accumulateVerificationMilestones(m, pktBootB, "fresh", true);
+  assert.deepEqual(m, {
+    bootSession: "0xBB02",
+    armed: false,
+    cbfFiltered: false,
+    faultInjected: false,
+    recoveredZeroLoss: false,
+    secpolDenied: false,
+  });
 });
 
 test("Sprint B UI components contain no fake hardcoded fallback literals or EULA timing claims", () => {

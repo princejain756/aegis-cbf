@@ -19,38 +19,202 @@
 
 #include "aegis_protocol.h"
 
-static bool gw_extract_cmd(const char *line, char *cmd, size_t cap) {
-    cmd[0] = '\0';
-    const char *p = strstr(line, "\"cmd\":");
-    if (!p) return false;
-    p += 6;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return false;
-    p++;
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < cap) {
-        cmd[i++] = *p++;
-    }
-    cmd[i] = '\0';
-    return cmd[0] != '\0';
+typedef enum {
+    GW_CMD_REJECT = 0,
+    GW_CMD_FORWARD_ARBITER = 1,
+    GW_CMD_DROP_TELEMETRY = 2
+} gw_cmd_action_t;
+
+static const char *gw_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
 }
 
-static bool gw_cmd_allowed(const char *line) {
+static const char *gw_scan_json_string(const char *p, char *out, size_t cap, bool *truncated_or_escaped) {
+    if (*p != '"') return NULL;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            if (truncated_or_escaped) *truncated_or_escaped = true;
+            p++;
+            if (!*p) return NULL;
+            p++;
+            continue;
+        }
+        if (out && cap > 0) {
+            if (i + 1 < cap) {
+                out[i++] = *p;
+            } else if (truncated_or_escaped) {
+                *truncated_or_escaped = true;
+            }
+        }
+        p++;
+    }
+    if (*p != '"') return NULL;
+    if (out && cap > 0) out[i] = '\0';
+    return p + 1;
+}
+
+static const char *gw_skip_json_value(const char *p) {
+    p = gw_skip_ws(p);
+    if (*p == '"') {
+        return gw_scan_json_string(p, NULL, 0, NULL);
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = gw_scan_json_string(p, NULL, 0, NULL);
+                if (!p) return NULL;
+                continue;
+            }
+            if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                depth--;
+                p++;
+                if (depth == 0) return p;
+                continue;
+            }
+            p++;
+        }
+        return NULL;
+    }
+    const char *start = p;
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return (p > start) ? p : NULL;
+}
+
+static bool gw_is_valid_sync_nonce_str(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t len = 0;
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        bool ok = ((c >= 'A' && c <= 'Z') ||
+                   (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') ||
+                   c == '_' || c == '-');
+        if (!ok) return false;
+        len++;
+        if (len > 32) return false;
+    }
+    return len >= 1;
+}
+
+static bool gw_parse_top_level_cmd(
+    const char *line,
+    char *cmd_out,
+    size_t cmd_cap,
+    char *nonce_out,
+    size_t nonce_cap,
+    bool *has_cmd,
+    bool *has_nonce,
+    bool *has_extra_keys,
+    bool *invalid_value
+) {
+    if (!line || cmd_cap == 0 || nonce_cap == 0) return false;
+    cmd_out[0] = '\0';
+    nonce_out[0] = '\0';
+    *has_cmd = false;
+    *has_nonce = false;
+    *has_extra_keys = false;
+    *invalid_value = false;
+
+    const char *p = gw_skip_ws(line);
+    if (*p != '{') return false;
+    p = gw_skip_ws(p + 1);
+    if (*p == '}') return false;
+
+    while (*p) {
+        char key[48];
+        bool key_bad = false;
+        p = gw_scan_json_string(p, key, sizeof(key), &key_bad);
+        if (!p) return false;
+        p = gw_skip_ws(p);
+        if (*p != ':') return false;
+        p = gw_skip_ws(p + 1);
+
+        if (!key_bad && strcmp(key, "cmd") == 0) {
+            if (*has_cmd) return false;
+            *has_cmd = true;
+            bool val_bad = false;
+            p = gw_scan_json_string(p, cmd_out, cmd_cap, &val_bad);
+            if (!p) return false;
+            if (val_bad || cmd_out[0] == '\0') *invalid_value = true;
+        } else if (!key_bad && strcmp(key, "nonce") == 0) {
+            if (*has_nonce) return false;
+            *has_nonce = true;
+            bool val_bad = false;
+            p = gw_scan_json_string(p, nonce_out, nonce_cap, &val_bad);
+            if (!p) return false;
+            if (val_bad || nonce_out[0] == '\0') *invalid_value = true;
+        } else {
+            *has_extra_keys = true;
+            p = gw_skip_json_value(p);
+            if (!p) return false;
+        }
+
+        p = gw_skip_ws(p);
+        if (*p == ',') {
+            p = gw_skip_ws(p + 1);
+            if (*p == '}' || !*p) return false;
+            continue;
+        }
+        if (*p == '}') {
+            p = gw_skip_ws(p + 1);
+            return *p == '\0';
+        }
+        return false;
+    }
+    return false;
+}
+
+static gw_cmd_action_t gw_classify_cmd(const char *line, bool read_only) {
     char cmd[48];
-    if (!gw_extract_cmd(line, cmd, sizeof(cmd))) return false;
-    return (strcmp(cmd, "set_target") == 0 ||
-            strcmp(cmd, "set_planner_mode") == 0 ||
-            strcmp(cmd, "set_mode") == 0 ||
-            strcmp(cmd, "freeze_planner") == 0 ||
-            strcmp(cmd, "resume_planner") == 0 ||
-            strcmp(cmd, "crash_driver") == 0 ||
-            strcmp(cmd, "run_secpol_exploit") == 0 ||
-            strcmp(cmd, "disarm") == 0 ||
-            strcmp(cmd, "rearm_begin") == 0 ||
-            strcmp(cmd, "rearm") == 0 ||
-            strcmp(cmd, "reset_demo") == 0 ||
-            strcmp(cmd, "drop_telemetry") == 0 ||
-            strcmp(cmd, "sync_clock") == 0);
+    char nonce[48];
+    bool has_cmd = false;
+    bool has_nonce = false;
+    bool has_extra = false;
+    bool invalid_val = false;
+    if (!gw_parse_top_level_cmd(line, cmd, sizeof(cmd), nonce, sizeof(nonce),
+                                &has_cmd, &has_nonce, &has_extra, &invalid_val)) {
+        return GW_CMD_REJECT;
+    }
+    if (!has_cmd || invalid_val) return GW_CMD_REJECT;
+
+    if (strcmp(cmd, "sync_clock") == 0) {
+        if (!has_nonce || has_extra || !gw_is_valid_sync_nonce_str(nonce)) {
+            return GW_CMD_REJECT;
+        }
+        return GW_CMD_FORWARD_ARBITER;
+    }
+
+    if (read_only) {
+        return GW_CMD_REJECT;
+    }
+
+    if (strcmp(cmd, "drop_telemetry") == 0) {
+        return GW_CMD_DROP_TELEMETRY;
+    }
+
+    if (strcmp(cmd, "set_target") == 0 ||
+        strcmp(cmd, "set_planner_mode") == 0 ||
+        strcmp(cmd, "set_mode") == 0 ||
+        strcmp(cmd, "freeze_planner") == 0 ||
+        strcmp(cmd, "resume_planner") == 0 ||
+        strcmp(cmd, "crash_driver") == 0 ||
+        strcmp(cmd, "run_secpol_exploit") == 0 ||
+        strcmp(cmd, "disarm") == 0 ||
+        strcmp(cmd, "rearm_begin") == 0 ||
+        strcmp(cmd, "rearm") == 0 ||
+        strcmp(cmd, "reset_demo") == 0) {
+        return GW_CMD_FORWARD_ARBITER;
+    }
+    return GW_CMD_REJECT;
 }
 
 static bool gw_set_nonblocking(int fd) {
@@ -200,27 +364,19 @@ static int64_t monotonic_ns(void) {
 static int64_t g_drop_until_ns = 0;
 static bool g_read_only = false;
 
-static bool gw_cmd_is_sync_clock(const char *line) {
-    char cmd[48];
-    if (!gw_extract_cmd(line, cmd, sizeof(cmd))) return false;
-    return strcmp(cmd, "sync_clock") == 0;
-}
-
 static void qnx_on_cmd(const char *line, void *ctx) {
     int *op_fd = (int *)ctx;
-    bool is_sync = gw_cmd_is_sync_clock(line);
-    if ((!g_read_only || is_sync) && gw_cmd_allowed(line)) {
-        if (strstr(line, "\"drop_telemetry\"") != NULL) {
-            g_drop_until_ns = monotonic_ns() + 1800000000LL;
-        } else if (*op_fd >= 0) {
-            aegis_cmd_req_t cmd;
-            memset(&cmd, 0, sizeof(cmd));
-            snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
-                     (int)(sizeof(cmd.json_line) - 1), line);
-            if (devctl(*op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
-                close(*op_fd);
-                *op_fd = -1;
-            }
+    gw_cmd_action_t action = gw_classify_cmd(line, g_read_only);
+    if (action == GW_CMD_DROP_TELEMETRY) {
+        g_drop_until_ns = monotonic_ns() + 1800000000LL;
+    } else if (action == GW_CMD_FORWARD_ARBITER && *op_fd >= 0) {
+        aegis_cmd_req_t cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
+                 (int)(sizeof(cmd.json_line) - 1), line);
+        if (devctl(*op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd), NULL) != EOK) {
+            close(*op_fd);
+            *op_fd = -1;
         }
     }
 }
@@ -527,7 +683,7 @@ typedef struct {
 
 static void host_on_cmd(const char *line, void *ctx) {
     host_cmd_cap_t *cap = (host_cmd_cap_t *)ctx;
-    if (gw_cmd_allowed(line)) {
+    if (gw_classify_cmd(line, false) != GW_CMD_REJECT) {
         snprintf(cap->last_cmd, sizeof(cap->last_cmd), "%s", line);
         cap->count += 1;
     }
@@ -758,7 +914,23 @@ static int run_poll_lifecycle_selftest(void) {
     close(peer2);
     close(client_fd);
     close(srv);
-    printf("[PASS] host_poll_lifecycle_selftest: partial_tx=OK simultaneous_hangup_replace=OK live_replace=OK\n");
+
+    /* Case 4: Exact JSON top-level command dispatch & read-only rejection checks. */
+    if (gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"drop_telemetry\"}", true) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\"nonce\":\"drop_telemetry\",\"cmd\":\"sync_clock\"}", true) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"drop_telemetry\"}", false) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\"cmd\":\"drop_telemetry\"}", true) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"drop_telemetry\"}", false) != GW_CMD_DROP_TELEMETRY ||
+        gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"ok\",\"extra\":\"drop_telemetry\"}", true) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"ok\",\"cmd\":\"drop_telemetry\"}", true) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"note\":\"\\\"cmd\\\":\\\"drop_telemetry\\\"\",\"cmd\":\"disarm\"}", false) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\"note\":\"\\\"cmd\\\":\\\"drop_telemetry\\\"\",\"cmd\":\"disarm\"}", true) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"bad nonce!\"}", true) != GW_CMD_REJECT) {
+        fprintf(stderr, "[FAIL] exact JSON command dispatch check failed\n");
+        return 1;
+    }
+
+    printf("[PASS] host_poll_lifecycle_selftest: partial_tx=OK simultaneous_hangup_replace=OK live_replace=OK exact_cmd_dispatch=OK\n");
     return 0;
 }
 

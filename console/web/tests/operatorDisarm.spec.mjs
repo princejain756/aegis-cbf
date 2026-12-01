@@ -46,14 +46,16 @@ function makePacket(st) {
     st.bootWallMs = performance.now() - st.elapsedMs;
   }
   const wallElapsed = Math.round(performance.now() - st.bootWallMs - (st.lagOffsetMs || 0));
-  st.elapsedMs = Math.max(st.elapsedMs + 1, wallElapsed);
+  st.elapsedMs = st.exactMonotonic
+    ? wallElapsed
+    : Math.max(st.elapsedMs + 1, wallElapsed);
   st.ticks += 1;
   st.seq += 1;
   const active = !st.inhibited;
   return {
     schema: 2,
     source: "qnx_8_0_qemu_target",
-    boot_session: "0x1A2B3C4D5E6F",
+    boot_session: st.bootSession || "0x1A2B3C4D5E6F",
     elapsed_ms: st.elapsedMs,
     authority_epoch: st.epoch,
     revoked_epoch: st.revokedEpoch,
@@ -95,16 +97,16 @@ function makePacket(st) {
     driver_actuated: st.actuatorConfirmed !== undefined ? st.actuatorConfirmed : true,
     infeasible_hold: false,
     applied_laser_mw: st.appliedLaserMw !== undefined ? st.appliedLaserMw : (active ? 850 : 0),
-    cbf_projections_count: 0,
+    cbf_projections_count: st.cbfProjectionsCount ?? 0,
     total_control_ticks: st.ticks,
     boundary_breaches_count: 0,
-    secpol_denials_count: 0,
+    secpol_denials_count: st.secpolDenialsCount ?? 0,
     arbiter_role_denials_count: 0,
     rearm_rejections_count: st.rearmRejections ?? 0,
     last_secpol_errno: 0,
     stale_epochs_rejected: 0,
     lease_expiries_count: 0,
-    driver_recoveries_count: 0,
+    driver_recoveries_count: st.driverRecoveriesCount ?? 0,
     lost_encoder_steps: 0,
     last_planner_seq: st.seq,
     last_actuated_seq: active ? st.seq : st.heldSeq,
@@ -1573,12 +1575,13 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
     prevEpoch: 0,
     revokedEpoch: 0,
     eventSeq: 2,
-    elapsedMs: 1000,
+    elapsedMs: 15000,
+    exactMonotonic: true,
     ticks: 50,
     seq: 400,
     heldSeq: 350,
     reqId: "cap-rearm-1",
-    lagOffsetMs: 5000,
+    lagOffsetMs: 0,
     blockSyncClock: true,
     rearmEligible: false,
     appliedLaserMw: 850,
@@ -1591,6 +1594,35 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
+
+    await page.addInitScript(() => {
+      let perfOffset = 0;
+      const origPerfNow = window.performance.now.bind(window.performance);
+      window.performance.now = () => origPerfNow() + perfOffset;
+      window.__advanceVirtualNow = (ms) => {
+        perfOffset += ms;
+      };
+      window.__monitorActive = false;
+      window.__forbiddenStates = [];
+      const checkForbidden = () => {
+        if (!window.__monitorActive) return;
+        const card = document.querySelector('[data-testid="authority-card"]');
+        const vpStatus = document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim();
+        if (!card || !vpStatus || vpStatus === "Not sampled") return;
+        const phase = card.getAttribute("data-authority-phase");
+        const parkDisabled = document.querySelector('[data-testid="park-safe-btn"]')?.hasAttribute("disabled");
+        const rearmBtn = document.querySelector('[data-testid="rearm-button"]');
+        const rearmEnabled = Boolean(rearmBtn && !rearmBtn.hasAttribute("disabled"));
+        if (phase !== "AUTHORITY_UNCONFIRMED" || !parkDisabled || rearmEnabled || vpStatus === "Target active") {
+          window.__forbiddenStates.push({ phase, parkDisabled, rearmEnabled, vpStatus });
+        }
+      };
+      window.addEventListener("DOMContentLoaded", () => {
+        const obs = new MutationObserver(checkForbidden);
+        obs.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+        setInterval(checkForbidden, 25);
+      });
+    });
 
     await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
       wsCount += 1;
@@ -1621,14 +1653,20 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
       });
     });
 
+    // Advance virtual browser wall clock +5000 ms ahead of target clock before first packet.
     await page.goto(url);
+    await page.evaluate(() => {
+      window.__advanceVirtualNow(5000);
+      window.__monitorActive = true;
+    });
     await page.waitForFunction(
       () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED",
       undefined,
       { timeout: 10000 }
     );
 
-    // Part A: Cold start receiving 30 Hz frames 5000 ms delayed with no valid sync_clock echo must stay unconfirmed and escalate to unavailable.
+    // Part A: Cold start receiving genuine monotonic +33 ms/frame 30 Hz frames 5000 ms delayed stays strictly unconfirmed.
+    await page.waitForTimeout(400);
     await page.waitForFunction(() => {
       const vpStatus = document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim();
       const park = document.querySelector('[data-testid="park-safe-btn"]');
@@ -1641,9 +1679,16 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
     }, undefined, { timeout: 3000 });
     await page.click('[data-testid="stage-viewport"]');
     assert.equal(setTargetSent, 0, "Cold-start 5000 ms delayed 30 Hz stream must never allow target dragging");
+    const forbiddenA = await page.evaluate(() => {
+      window.__monitorActive = false;
+      const out = [...window.__forbiddenStates];
+      window.__forbiddenStates = [];
+      return out;
+    });
+    assert.deepEqual(forbiddenA, [], "Continuous observer saw forbidden UI state during delayed cold start");
 
-    // Unblock live sync_clock and catch up stream -> transitions cleanly to ACTIVE_CONFIRMED
-    state.lagOffsetMs = 0;
+    // Unblock live sync_clock and catch up target stream to browser clock -> transitions cleanly to ACTIVE_CONFIRMED
+    state.bootWallMs -= 5000;
     state.blockSyncClock = false;
     await page.waitForFunction(
       () => document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED",
@@ -1651,12 +1696,15 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
       { timeout: 3000 }
     );
 
-    // Part B: Drop WS, keep same boot_session, replay 5000 ms delayed 30 Hz active frames across reconnect without sync_clock.
+    // Part B: Drop WS, advance browser wall clock +5000 ms on same boot_session while target replays genuine +33 ms frames 5000 ms behind.
     const prevWsCount = wsCount;
-    state.lagOffsetMs = 5000;
     state.blockSyncClock = true;
     state.syncNonce = "";
     state.syncElapsedMs = 0;
+    await page.evaluate(() => {
+      window.__advanceVirtualNow(5000);
+      window.__monitorActive = true;
+    });
     activeWs.close();
 
     const deadline = Date.now() + 5000;
@@ -1665,7 +1713,7 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
     }
     assert.ok(wsCount >= prevWsCount + 1, "Expected WS reconnect in Part B");
 
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(450);
     await page.waitForFunction(() => {
       const card = document.querySelector('[data-testid="authority-card"]');
       const vpStatus = document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim();
@@ -1678,9 +1726,14 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
     }, undefined, { timeout: 3000 });
     await page.click('[data-testid="stage-viewport"]');
     assert.equal(setTargetSent, 0, "Post-reconnect 5000 ms delayed 30 Hz stream must remain unconfirmed");
+    const forbiddenB = await page.evaluate(() => {
+      window.__monitorActive = false;
+      return [...window.__forbiddenStates];
+    });
+    assert.deepEqual(forbiddenB, [], "Continuous observer saw forbidden UI state during delayed reconnect");
 
     // Catch up to real-time Epoch 2 HELD -> resolves cleanly to HELD_CONFIRMED
-    state.lagOffsetMs = 0;
+    state.bootWallMs -= 5000;
     state.blockSyncClock = false;
     state.prevEpoch = 1;
     state.revokedEpoch = 1;
@@ -1697,6 +1750,169 @@ test("Cold-start and post-reconnect 5000 ms delayed 30 Hz streams never confirm 
       return (
         card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
         badge === "E2 HELD · E1 REVOKED"
+      );
+    }, undefined, { timeout: 3000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Verified sync_clock expires after 30 s when refreshes fail and milestones stay boot/freshness-scoped (P1-V27-01, P2-V27-03)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    bootSession: "0x1A2B3C4D5E6F",
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 2,
+    elapsedMs: 1000,
+    exactMonotonic: true,
+    ticks: 50,
+    seq: 400,
+    heldSeq: 350,
+    reqId: "cap-rearm-1",
+    blockSyncClock: true,
+    rearmEligible: false,
+    appliedLaserMw: 850,
+    cbfProjectionsCount: 5,
+    driverRecoveriesCount: 1,
+    secpolDenialsCount: 2,
+  };
+  let timer = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.addInitScript(() => {
+      let perfOffset = 0;
+      const origPerfNow = window.performance.now.bind(window.performance);
+      window.performance.now = () => origPerfNow() + perfOffset;
+      window.__advanceVirtualNow = (ms) => {
+        perfOffset += ms;
+      };
+    });
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 33);
+      ws.onMessage((raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          handleSyncClock(state, parsed, push);
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForSelector('[data-testid="inspect-trace-btn"]', { timeout: 10000 });
+    await page.click('[data-testid="inspect-trace-btn"]');
+    await page.waitForSelector('[data-testid="judge-checklist"]', { timeout: 5000 });
+
+    // Part A: Unverified stream with fault/CBF/secpol counters MUST NOT credit milestones.
+    await page.waitForTimeout(250);
+    const unverifiedChecklist = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="judge-checklist"]');
+      return {
+        boot: el?.getAttribute("data-boot-session"),
+        armed: el?.getAttribute("data-milestone-armed"),
+        cbf: el?.getAttribute("data-milestone-cbf"),
+        crash: el?.getAttribute("data-milestone-crash"),
+        crc: el?.getAttribute("data-milestone-crc"),
+        secpol: el?.getAttribute("data-milestone-secpol"),
+      };
+    });
+    assert.deepEqual(unverifiedChecklist, {
+      boot: "0x1A2B3C4D5E6F",
+      armed: "false",
+      cbf: "false",
+      crash: "false",
+      crc: "false",
+      secpol: "false",
+    });
+
+    // Part B: Unblock sync_clock -> ACTIVE_CONFIRMED and all 5 milestones turn true for Boot A.
+    state.blockSyncClock = false;
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const el = document.querySelector('[data-testid="judge-checklist"]');
+      return (
+        card?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED" &&
+        el?.getAttribute("data-milestone-armed") === "true" &&
+        el?.getAttribute("data-milestone-secpol") === "true"
+      );
+    }, undefined, { timeout: 3000 });
+
+    // Now block periodic refreshes and advance both clocks +31,500 ms (> 30,000 ms challenge lifetime).
+    // Even with uninterrupted 30 Hz live telemetry, authority MUST drop to AUTHORITY_UNCONFIRMED.
+    state.blockSyncClock = true;
+    state.syncNonce = "";
+    state.syncElapsedMs = 0;
+    state.bootWallMs -= 31500;
+    await page.evaluate(() => window.__advanceVirtualNow(31500));
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const vpStatus = document.querySelector('[data-testid="viewport-status-text"]')?.textContent?.trim();
+      const park = document.querySelector('[data-testid="park-safe-btn"]');
+      const disarm = document.querySelector('[data-testid="disarm-button"]');
+      return (
+        card?.getAttribute("data-authority-phase") === "AUTHORITY_UNCONFIRMED" &&
+        vpStatus === "State unconfirmed" &&
+        Boolean(park?.hasAttribute("disabled")) &&
+        Boolean(disarm && !disarm.hasAttribute("disabled"))
+      );
+    }, undefined, { timeout: 3000 });
+
+    // Part C: Target reboots into Boot B (clean zero counters, unblocked sync_clock) -> milestones reset cleanly!
+    state.bootSession = "0x2B3C4D5E6F70";
+    state.inhibited = true;
+    state.motionMode = "MOTION_INHIBITED";
+    state.epoch = 0;
+    state.prevEpoch = 0;
+    state.revokedEpoch = 0;
+    state.reqId = "";
+    state.appliedLaserMw = 0;
+    state.rearmEligible = true;
+    state.cbfProjectionsCount = 0;
+    state.driverRecoveriesCount = 0;
+    state.secpolDenialsCount = 0;
+    state.ticks = 5;
+    state.seq = 10;
+    state.heldSeq = 10;
+    state.eventSeq = 1;
+    state.blockSyncClock = false;
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      const el = document.querySelector('[data-testid="judge-checklist"]');
+      return (
+        card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
+        el?.getAttribute("data-boot-session") === "0x2B3C4D5E6F70" &&
+        el?.getAttribute("data-milestone-cbf") === "false" &&
+        el?.getAttribute("data-milestone-secpol") === "false"
       );
     }, undefined, { timeout: 3000 });
   } finally {

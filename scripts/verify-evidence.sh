@@ -115,13 +115,13 @@ EXPECTED_SCREENSHOTS = {
     "mockups/live_flagship_03_rearm.png": "03_rearm",
 }
 
-EXPECTED_GATES = ["Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 4b", "Gate 5", "Gate 5b"]
+EXPECTED_GATES = ["Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 4b", "Gate 5", "Gate 5b", "Gate 7b"]
 
 EXPECTED_PUBLIC_TOTAL = 28
 EXPECTED_BROWSER_TOTAL = 31
 EXPECTED_RECEIPT_TOTAL = 32
 EXPECTED_SNAPSHOT_TOTAL = 3
-EXPECTED_GATES_TOTAL = 7
+EXPECTED_GATES_TOTAL = 8
 EXPECTED_QNX_LOCAL_BASE = 10
 EXPECTED_QNX_LOCAL_STRICT = 12
 
@@ -529,6 +529,17 @@ def verify_all(
         "gate5b_observed_state",
         "gate5b_cont_rc",
         "lost_encoder_steps",
+        "gate7b_nonce",
+        "gate7b_sync_elapsed_ms",
+        "gate7b_snap_elapsed_ms",
+        "gate7b_target_age_ms",
+        "gate7b_rtt_ms",
+        "gate7b_pre_event_seq",
+        "gate7b_post_event_seq",
+        "gate7b_pre_epoch",
+        "gate7b_post_epoch",
+        "gate7b_reserved_nonce_rtt_ms",
+        "gate7b_reserved_nonce_ok",
     ):
         check(
             gate_res.get(fld) == gates_meta.get(fld),
@@ -762,7 +773,12 @@ def verify_all(
         transcript_txt,
         re.M,
     )
-    check(all((m12, m3, m4, m4b, m5, m5b)), "One or more [PASS] Gate lines failed strict parsing in native-qnx-gates.txt")
+    m7b = re.search(
+        rf"^\[PASS\] Gate 7b: Live QNX sync_clock round-trip verified \(session={re.escape(gate_session)}, nonce=([A-Za-z0-9_-]{{1,32}}), sync_elapsed_ms=(\d+), snap_elapsed_ms=(\d+), target_age_ms=(\d+), rtt_ms=(\d+(?:\.\d+)?), event_seq=(\d+)->(\d+), epoch=(\d+)->(\d+), reserved_nonce_rtt_ms=(\d+(?:\.\d+)?)\)$",
+        gate_section,
+        re.M,
+    )
+    check(all((m12, m3, m4, m4b, m5, m5b, m7b)), "One or more [PASS] Gate lines failed strict parsing in native-qnx-gates.txt")
     check(int(m4.group(1)) == gates_meta["gate4_mode1_frame_seq"] and int(m4.group(1)) > 0, "Gate 4 m4 group 1 mismatch")
     check(int(m4.group(2)) == gates_meta["gate4_mode1_post_ack_projections"] and int(m4.group(2)) > 0, "Gate 4 m4 group 2 must be positive")
     check(int(m4.group(3)) == gates_meta["gate4_mode3_rejected_seq"] == int(m4.group(7)), "Gate 4 m4 rejected seq mismatch")
@@ -790,7 +806,55 @@ def verify_all(
     check(int(m5b.group(3)) == gate_res["gate5b_post_laser_mw"] == 0, "Gate 5b post laser mW mismatch")
     check(int(m5b.group(4)) == gate_res["gate5b_arbiter_pid"] == gates_meta["gate5b_arbiter_pid"], "Gate 5b arbiter pid mismatch")
     check(int(m5b.group(5)) == 0 and m5b.group(6) == "STOPPED" and int(m5b.group(7)) == 0, "Gate 5b STOP/CONT state verification failed")
-    checked_gates = 7
+
+    g7b_nonce = gate_res.get("gate7b_nonce", "")
+    g7b_sync_el = gate_res.get("gate7b_sync_elapsed_ms")
+    g7b_snap_el = gate_res.get("gate7b_snap_elapsed_ms")
+    g7b_tgt_age = gate_res.get("gate7b_target_age_ms")
+    g7b_rtt = gate_res.get("gate7b_rtt_ms")
+    g7b_pre_seq = gate_res.get("gate7b_pre_event_seq")
+    g7b_post_seq = gate_res.get("gate7b_post_event_seq")
+    g7b_pre_ep = gate_res.get("gate7b_pre_epoch")
+    g7b_post_ep = gate_res.get("gate7b_post_epoch")
+    g7b_res_rtt = gate_res.get("gate7b_reserved_nonce_rtt_ms")
+    check(
+        isinstance(g7b_nonce, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,32}", g7b_nonce)),
+        f"Gate 7b invalid nonce: {g7b_nonce!r}",
+    )
+    for int_nm, iv in (
+        ("gate7b_sync_elapsed_ms", g7b_sync_el),
+        ("gate7b_snap_elapsed_ms", g7b_snap_el),
+        ("gate7b_target_age_ms", g7b_tgt_age),
+        ("gate7b_pre_event_seq", g7b_pre_seq),
+        ("gate7b_post_event_seq", g7b_post_seq),
+        ("gate7b_pre_epoch", g7b_pre_ep),
+        ("gate7b_post_epoch", g7b_post_ep),
+    ):
+        check(isinstance(iv, int) and not isinstance(iv, bool), f"Gate 7b field {int_nm} must be int, got {iv!r}")
+    for flt_nm, fv in (
+        ("gate7b_rtt_ms", g7b_rtt),
+        ("gate7b_reserved_nonce_rtt_ms", g7b_res_rtt),
+    ):
+        check(
+            isinstance(fv, (int, float)) and not isinstance(fv, bool) and 0.0 <= float(fv) <= 250.0,
+            f"Gate 7b field {flt_nm} out of 0..250 ms bound: {fv!r}",
+        )
+    check(0 <= g7b_sync_el <= g7b_snap_el, "Gate 7b sync_elapsed_ms must be <= snap_elapsed_ms")
+    check(
+        g7b_tgt_age == (g7b_snap_el - g7b_sync_el) and 0 <= g7b_tgt_age <= 250,
+        f"Gate 7b target_age_ms {g7b_tgt_age} invalid (expected {g7b_snap_el - g7b_sync_el} in 0..250 ms)",
+    )
+    check(g7b_pre_seq == g7b_post_seq, f"Gate 7b mutated event_seq: {g7b_pre_seq} -> {g7b_post_seq}")
+    check(g7b_pre_ep == g7b_post_ep, f"Gate 7b mutated authority_epoch: {g7b_pre_ep} -> {g7b_post_ep}")
+    check(gate_res.get("gate7b_reserved_nonce_ok") is True, "Gate 7b reserved_nonce_ok must be true")
+    check(m7b.group(1) == g7b_nonce, "Gate 7b transcript nonce mismatch")
+    check(int(m7b.group(2)) == g7b_sync_el and int(m7b.group(3)) == g7b_snap_el, "Gate 7b transcript elapsed_ms mismatch")
+    check(int(m7b.group(4)) == g7b_tgt_age, "Gate 7b transcript target_age_ms mismatch")
+    check(abs(float(m7b.group(5)) - float(g7b_rtt)) <= 0.05, "Gate 7b transcript rtt_ms mismatch")
+    check(int(m7b.group(6)) == g7b_pre_seq and int(m7b.group(7)) == g7b_post_seq, "Gate 7b transcript event_seq mismatch")
+    check(int(m7b.group(8)) == g7b_pre_ep and int(m7b.group(9)) == g7b_post_ep, "Gate 7b transcript epoch mismatch")
+    check(abs(float(m7b.group(10)) - float(g7b_res_rtt)) <= 0.05, "Gate 7b transcript reserved_nonce_rtt_ms mismatch")
+    checked_gates = 8
 
     with open(os.path.join(root_dir, "docs/qnx-evidence.md"), "r", encoding="utf-8") as f:
         check(gate_session in f.read(), f"Unified boot_session {gate_session} missing from docs/qnx-evidence.md")
@@ -1334,6 +1398,72 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_gate7b_rtt_exceeds_250(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            rp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            mp = os.path.join(d, manifest_rel)
+            rdata = json.load(open(rp, "r", encoding="utf-8"))
+            rdata["gate7b_rtt_ms"] = 250.1
+            open(rp, "w", encoding="utf-8").write(json.dumps(rdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(r"(target_age_ms=\d+, rtt_ms=)\d+(?:\.\d+)?", r"\g<1>250.1", txt, count=1)
+            check(n == 1, "Expected Gate 7b rtt_ms in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["gate7b_rtt_ms"] = 250.1
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(rp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_gate7b_target_age_exceeds_250(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            rp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            mp = os.path.join(d, manifest_rel)
+            rdata = json.load(open(rp, "r", encoding="utf-8"))
+            new_snap_el = int(rdata["gate7b_sync_elapsed_ms"]) + 251
+            rdata["gate7b_snap_elapsed_ms"] = new_snap_el
+            rdata["gate7b_target_age_ms"] = 251
+            open(rp, "w", encoding="utf-8").write(json.dumps(rdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(
+                r"(snap_elapsed_ms=)\d+(, target_age_ms=)\d+",
+                rf"\g<1>{new_snap_el}\g<2>251",
+                txt,
+                count=1,
+            )
+            check(n == 1, "Expected Gate 7b target_age_ms in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["gate7b_snap_elapsed_ms"] = new_snap_el
+            mdata["qnx_live_gates"]["gate7b_target_age_ms"] = 251
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(rp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_gate7b_epoch_mutated(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            rp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            mp = os.path.join(d, manifest_rel)
+            rdata = json.load(open(rp, "r", encoding="utf-8"))
+            pre_ep = int(rdata["gate7b_pre_epoch"])
+            bad_post_ep = pre_ep + 1
+            rdata["gate7b_post_epoch"] = bad_post_ep
+            open(rp, "w", encoding="utf-8").write(json.dumps(rdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(
+                rf"(epoch={pre_ep}->)\d+",
+                rf"\g<1>{bad_post_ep}",
+                txt,
+                count=1,
+            )
+            check(n == 1, "Expected Gate 7b epoch transition in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["gate7b_post_epoch"] = bad_post_ep
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(rp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1359,6 +1489,9 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_23_gate5b_nested_cmd_in_slog_block", m_gate5b_nested_cmd_in_slog_block, False),
             ("case_24_gate5b_slog_missing_prompt", m_gate5b_slog_missing_prompt, False),
             ("case_25_gate5b_slog_exceeds_tail10", m_gate5b_slog_exceeds_tail10, False),
+            ("case_26_gate7b_rtt_exceeds_250", m_gate7b_rtt_exceeds_250, False),
+            ("case_27_gate7b_target_age_exceeds_250", m_gate7b_target_age_exceeds_250, False),
+            ("case_28_gate7b_epoch_mutated", m_gate7b_epoch_mutated, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1399,13 +1532,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 25-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 28-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 25/25 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 28/28 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

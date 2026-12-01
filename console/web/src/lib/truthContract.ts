@@ -8,8 +8,10 @@ export const FRESHNESS_FRESH_MS = 250;
 export const FRESHNESS_DELAYED_MS = 1000;
 export const SOURCE_CLOCK_UNCERTAINTY_MS = 60;
 export const SOURCE_CLOCK_MAX_DRIFT_PPM = 1000;
+export const SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS = 30;
 export const SYNC_CHALLENGE_RETRY_MS = 350;
 export const SYNC_REFRESH_INTERVAL_MS = 15000;
+export const SYNC_CHALLENGE_MAX_LIFETIME_MS = 30000;
 export const REARM_TIMEOUT_MS = 3000;
 export const EXPECTED_BAR0_ID = "0x010000ED";
 export const EXPECTED_BAR0_LIVENESS = "0x5AA50FF0";
@@ -57,6 +59,33 @@ export interface SourceFreshnessState {
   verifiedChallenge: VerifiedSyncChallenge | null;
 }
 
+export function isSyncChallengeExpired(
+  state: SourceFreshnessState | null,
+  nowMs: number
+): boolean {
+  if (!state || !state.challengeVerified || !state.verifiedChallenge) {
+    return true;
+  }
+  return nowMs - state.verifiedChallenge.sentAtRxMs > SYNC_CHALLENGE_MAX_LIFETIME_MS;
+}
+
+export function expireChallengeFreshness(
+  prev: SourceFreshnessState | null,
+  nowMs: number
+): SourceFreshnessState | null {
+  if (!prev || !isSyncChallengeExpired(prev, nowMs)) return prev;
+  const expiredAt = prev.verifiedChallenge
+    ? prev.verifiedChallenge.sentAtRxMs + SYNC_CHALLENGE_MAX_LIFETIME_MS
+    : (prev.challengeStartRxMs ?? nowMs);
+  return {
+    ...prev,
+    sourceSynced: false,
+    challengeVerified: false,
+    challengeStartRxMs: expiredAt,
+    verifiedChallenge: null,
+  };
+}
+
 export function resetConnectionFreshness(
   prev: SourceFreshnessState | null,
   startRxMs: number
@@ -91,6 +120,18 @@ export function updateSourceFreshness(
   let verifiedChallenge = isSameBoot && prev ? prev.verifiedChallenge : null;
 
   if (
+    challengeVerified &&
+    verifiedChallenge &&
+    rxMs - verifiedChallenge.sentAtRxMs > SYNC_CHALLENGE_MAX_LIFETIME_MS
+  ) {
+    challengeVerified = false;
+    challengeStartRxMs =
+      pendingChallenge?.sentAtRxMs ??
+      (verifiedChallenge.sentAtRxMs + SYNC_CHALLENGE_MAX_LIFETIME_MS);
+    verifiedChallenge = null;
+  }
+
+  if (
     pendingChallenge &&
     syncAck &&
     syncAck.nonce === pendingChallenge.nonce &&
@@ -106,6 +147,16 @@ export function updateSourceFreshness(
       ackAgeOnTargetMs >= 0 &&
       ackAgeOnTargetMs <= FRESHNESS_FRESH_MS
     ) {
+      if (anchorOffsetMs === null || offsetMs <= anchorOffsetMs) {
+        anchorOffsetMs = offsetMs;
+      } else {
+        const driftAllowanceSinceAnchor = Math.min(
+          SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS,
+          (Math.max(0, rxMs - anchorRxMs) * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000
+        );
+        anchorOffsetMs = Math.min(offsetMs, anchorOffsetMs + driftAllowanceSinceAnchor);
+      }
+      anchorRxMs = rxMs;
       challengeVerified = true;
       challengeStartRxMs = null;
       verifiedChallenge = {
@@ -132,7 +183,10 @@ export function updateSourceFreshness(
   }
 
   const anchorAgeMs = Math.max(0, rxMs - anchorRxMs);
-  const driftBudgetMs = (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
+  const driftBudgetMs = Math.min(
+    SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS,
+    (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000
+  );
   const sourceLagMs =
     anchorOffsetMs === null
       ? 0
@@ -165,7 +219,10 @@ export function computeEffectiveSampleAgeMs(
   let projectedAnchorAgeMs = 0;
   if (state.anchorOffsetMs !== null) {
     const anchorAgeMs = Math.max(0, nowMs - state.anchorRxMs);
-    const driftBudgetMs = (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
+    const driftBudgetMs = Math.min(
+      SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS,
+      (anchorAgeMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000
+    );
     const rawProjectedLagMs = Math.max(
       0,
       (nowMs - state.anchorOffsetMs) - state.lastElapsedMs
@@ -176,16 +233,20 @@ export function computeEffectiveSampleAgeMs(
     );
   }
 
-  if (!state.challengeVerified || !state.verifiedChallenge) {
-    const waitMs =
-      state.challengeStartRxMs !== null ? Math.max(0, nowMs - state.challengeStartRxMs) : 0;
+  if (isSyncChallengeExpired(state, nowMs) || !state.verifiedChallenge) {
+    const waitMs = state.verifiedChallenge
+      ? Math.max(0, nowMs - (state.verifiedChallenge.sentAtRxMs + SYNC_CHALLENGE_MAX_LIFETIME_MS))
+      : (state.challengeStartRxMs !== null ? Math.max(0, nowMs - state.challengeStartRxMs) : 0);
     return Math.round(
       Math.max(receiveAgeMs, state.sourceLagMs, projectedAnchorAgeMs, FRESHNESS_FRESH_MS + 1, waitMs)
     );
   }
 
   const challengeElapsedWallMs = Math.max(0, nowMs - state.verifiedChallenge.sentAtRxMs);
-  const challengeDriftMs = (challengeElapsedWallMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000;
+  const challengeDriftMs = Math.min(
+    SOURCE_CLOCK_MAX_DRIFT_BUDGET_MS,
+    (challengeElapsedWallMs * SOURCE_CLOCK_MAX_DRIFT_PPM) / 1_000_000
+  );
   const targetAdvanceMs = Math.max(0, state.lastElapsedMs - state.verifiedChallenge.targetElapsedMs);
   const challengeUpperAgeMs = Math.max(
     0,
@@ -1042,4 +1103,70 @@ export function resolveAuthorityPresentation(params: {
     drawerEpochChainHeading,
     drawerCauseHeading,
   };
+}
+
+export interface ScopedVerificationMilestones {
+  bootSession: string | null;
+  armed: boolean;
+  cbfFiltered: boolean;
+  faultInjected: boolean;
+  recoveredZeroLoss: boolean;
+  secpolDenied: boolean;
+}
+
+export const EMPTY_VERIFICATION_MILESTONES: ScopedVerificationMilestones = {
+  bootSession: null,
+  armed: false,
+  cbfFiltered: false,
+  faultInjected: false,
+  recoveredZeroLoss: false,
+  secpolDenied: false,
+};
+
+export function accumulateVerificationMilestones(
+  prev: ScopedVerificationMilestones,
+  snapshot: AegisTelemetrySnapshot | null,
+  freshness: FeedFreshness,
+  challengeVerified: boolean
+): ScopedVerificationMilestones {
+  if (!snapshot) return prev;
+
+  const isSameBoot = prev.bootSession === snapshot.boot_session;
+  const base: ScopedVerificationMilestones = isSameBoot
+    ? prev
+    : {
+        ...EMPTY_VERIFICATION_MILESTONES,
+        bootSession: snapshot.boot_session,
+      };
+
+  // Unverified, delayed, or offline telemetry can reset boot scope but never credits milestones.
+  if (freshness !== "fresh" || !challengeVerified) {
+    return isSameBoot ? prev : base;
+  }
+
+  const next: ScopedVerificationMilestones = {
+    bootSession: snapshot.boot_session,
+    armed: base.armed || (snapshot.authority_epoch >= 1 && snapshot.motion_mode !== "MOTION_INHIBITED"),
+    cbfFiltered: base.cbfFiltered || snapshot.cbf_projections_count > 0,
+    faultInjected: base.faultInjected || snapshot.driver_recoveries_count > 0 || !snapshot.driver_online,
+    recoveredZeroLoss:
+      base.recoveredZeroLoss ||
+      (snapshot.driver_recoveries_count > 0 &&
+        snapshot.driver_online &&
+        snapshot.lost_encoder_steps === 0 &&
+        snapshot.ckpt_crc_valid),
+    secpolDenied: base.secpolDenied || snapshot.secpol_denials_count > 0,
+  };
+
+  if (
+    next.bootSession === prev.bootSession &&
+    next.armed === prev.armed &&
+    next.cbfFiltered === prev.cbfFiltered &&
+    next.faultInjected === prev.faultInjected &&
+    next.recoveredZeroLoss === prev.recoveredZeroLoss &&
+    next.secpolDenied === prev.secpolDenied
+  ) {
+    return prev;
+  }
+  return next;
 }

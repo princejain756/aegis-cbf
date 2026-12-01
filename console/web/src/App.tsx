@@ -7,15 +7,12 @@ import { AuthorityCard } from "./components/AuthorityCard";
 import { ChaosDock } from "./components/ChaosDock";
 import { TraceDrawer, type VerificationMilestones } from "./components/TraceDrawer";
 import { applyThemeWithoutFreeze } from "./lib/displayLabels";
-import { classifySource, resolveAuthorityPresentation } from "./lib/truthContract";
-
-const EMPTY_MILESTONES: VerificationMilestones = {
-  armed: false,
-  cbfFiltered: false,
-  faultInjected: false,
-  recoveredZeroLoss: false,
-  secpolDenied: false,
-};
+import {
+  accumulateVerificationMilestones,
+  classifySource,
+  EMPTY_VERIFICATION_MILESTONES,
+  resolveAuthorityPresentation,
+} from "./lib/truthContract";
 
 export function App() {
   const {
@@ -26,6 +23,7 @@ export function App() {
     freshness,
     getLiveFreshness,
     wsConnected,
+    challengeVerified,
     pendingRearmId,
     rearmNotice,
     authorityPhase,
@@ -35,38 +33,17 @@ export function App() {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState<"operator" | "testbench">("operator");
-  const [milestones, setMilestones] = useState<VerificationMilestones>(EMPTY_MILESTONES);
+  const [milestones, setMilestones] = useState<VerificationMilestones>(EMPTY_VERIFICATION_MILESTONES);
   const [theme, setTheme] = useState<"light" | "dark">(() =>
     document.documentElement.classList.contains("dark") ? "dark" : "light"
   );
 
   useEffect(() => {
     if (!snapshot) return;
-    setMilestones((prev) => {
-      const next: VerificationMilestones = {
-        armed: prev.armed || (snapshot.authority_epoch >= 1 && snapshot.motion_mode !== "MOTION_INHIBITED"),
-        cbfFiltered: prev.cbfFiltered || snapshot.cbf_projections_count > 0,
-        faultInjected: prev.faultInjected || snapshot.driver_recoveries_count > 0 || !snapshot.driver_online,
-        recoveredZeroLoss:
-          prev.recoveredZeroLoss ||
-          (snapshot.driver_recoveries_count > 0 &&
-            snapshot.driver_online &&
-            snapshot.lost_encoder_steps === 0 &&
-            snapshot.ckpt_crc_valid),
-        secpolDenied: prev.secpolDenied || snapshot.secpol_denials_count > 0,
-      };
-      if (
-        next.armed === prev.armed &&
-        next.cbfFiltered === prev.cbfFiltered &&
-        next.faultInjected === prev.faultInjected &&
-        next.recoveredZeroLoss === prev.recoveredZeroLoss &&
-        next.secpolDenied === prev.secpolDenied
-      ) {
-        return prev;
-      }
-      return next;
-    });
-  }, [snapshot]);
+    setMilestones((prev) =>
+      accumulateVerificationMilestones(prev, snapshot, freshness, challengeVerified)
+    );
+  }, [snapshot, freshness, challengeVerified]);
 
   const toggleTheme = () => {
     const next = theme === "dark" ? "light" : "dark";
@@ -76,7 +53,10 @@ export function App() {
 
   const handleCommand = (cmd: Record<string, unknown>) => {
     if (cmd.cmd === "reset_demo") {
-      setMilestones(EMPTY_MILESTONES);
+      setMilestones({
+        ...EMPTY_VERIFICATION_MILESTONES,
+        bootSession: snapshot?.boot_session ?? null,
+      });
     }
     sendCommand(cmd);
   };

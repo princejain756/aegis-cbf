@@ -9,9 +9,11 @@ import {
   classifyFreshness,
   classifySource,
   computeEffectiveSampleAgeMs,
+  expireChallengeFreshness,
   FRESHNESS_FRESH_MS,
   isConfirmedActiveAuthority,
   isConfirmedHeldAuthority,
+  isSyncChallengeExpired,
   isValidTelemetryPacket,
   type PendingSyncChallenge,
   REARM_TIMEOUT_MS,
@@ -33,6 +35,7 @@ export function useAegisTelemetry() {
   const [history, setHistory] = useState<BarrierSample[]>([]);
   const [sampleAgeMs, setSampleAgeMs] = useState<number>(9999);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [challengeVerified, setChallengeVerified] = useState<boolean>(false);
   const [pendingRearmId, setPendingRearmId] = useState<string | null>(null);
   const [rearmNotice, setRearmNotice] = useState<string | null>(null);
   const [authorityPhase, setAuthorityPhase] = useState<OperatorAuthorityPhase>("HELD_CONFIRMED");
@@ -231,6 +234,7 @@ export function useAegisTelemetry() {
             bootFreshnessMapRef.current.delete(prevBoot);
             sourceFreshnessRef.current = null;
             pendingChallengeRef.current = null;
+            setChallengeVerified(false);
             setTrail([]);
             setHistory([]);
             issueSyncChallenge(ws, nowMs);
@@ -239,7 +243,10 @@ export function useAegisTelemetry() {
             sourceFreshnessRef.current?.bootSession === data.boot_session
               ? sourceFreshnessRef.current
               : (bootFreshnessMapRef.current.get(data.boot_session) ?? null);
-          if (!prevFreshness?.challengeVerified && !pendingChallengeRef.current) {
+          if (
+            (!prevFreshness || isSyncChallengeExpired(prevFreshness, nowMs)) &&
+            !pendingChallengeRef.current
+          ) {
             issueSyncChallenge(ws, nowMs);
           }
           const nextFreshness = updateSourceFreshness(
@@ -258,6 +265,9 @@ export function useAegisTelemetry() {
           }
           sourceFreshnessRef.current = nextFreshness;
           bootFreshnessMapRef.current.set(data.boot_session, nextFreshness);
+          const challengeIsValidNow =
+            nextFreshness.challengeVerified && !isSyncChallengeExpired(nextFreshness, nowMs);
+          setChallengeVerified(challengeIsValidNow);
           const effectiveAgeMs = computeEffectiveSampleAgeMs(nextFreshness, nowMs);
           setSampleAgeMs(effectiveAgeMs);
           const packetFreshness = classifyFreshness(true, true, effectiveAgeMs);
@@ -510,6 +520,7 @@ export function useAegisTelemetry() {
         }
         pendingChallengeRef.current = null;
         initialSyncPendingRef.current = false;
+        setChallengeVerified(false);
         setWsConnected(false);
         const phase = authorityPhaseRef.current;
         if (phase === "DISARM_PENDING") {
@@ -551,11 +562,20 @@ export function useAegisTelemetry() {
 
     const ageTimer = window.setInterval(() => {
       const nowMs = performance.now();
+      let sf = sourceFreshnessRef.current;
+      if (sf && sf.challengeVerified && isSyncChallengeExpired(sf, nowMs)) {
+        sf = expireChallengeFreshness(sf, nowMs);
+        sourceFreshnessRef.current = sf;
+        if (sf) {
+          bootFreshnessMapRef.current.set(sf.bootSession, sf);
+        }
+        setChallengeVerified(false);
+      }
+
       const ws = wsRef.current;
       if (wsConnectedRef.current && ws && ws.readyState === WebSocket.OPEN) {
-        const sf = sourceFreshnessRef.current;
         const pending = pendingChallengeRef.current;
-        if (!sf?.challengeVerified) {
+        if (!sf || isSyncChallengeExpired(sf, nowMs)) {
           if (!pending || nowMs - pending.sentAtRxMs >= SYNC_CHALLENGE_RETRY_MS) {
             issueSyncChallenge(ws, nowMs);
           }
@@ -576,9 +596,11 @@ export function useAegisTelemetry() {
           nowMs
         );
         setSampleAgeMs(effectiveAgeMs);
+        const challengeExpired = isSyncChallengeExpired(sourceFreshnessRef.current, nowMs);
         if (
           effectiveAgeMs > FRESHNESS_FRESH_MS &&
-          authorityPhaseRef.current === "ACTIVE_CONFIRMED"
+          (authorityPhaseRef.current === "ACTIVE_CONFIRMED" ||
+            (authorityPhaseRef.current === "HELD_CONFIRMED" && challengeExpired))
         ) {
           initialSyncPendingRef.current = false;
           const curBoot = lastBootRef.current || "";
@@ -588,7 +610,11 @@ export function useAegisTelemetry() {
             minEpoch: curEpoch,
             allowSameEpochHeldConfirm: true,
           };
-          setRearmNotice("Telemetry source freshness expired; authority state unconfirmed.");
+          setRearmNotice(
+            challengeExpired
+              ? "Target clock challenge expired; authority state unconfirmed."
+              : "Telemetry source freshness expired; authority state unconfirmed."
+          );
           setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
         }
       }
@@ -726,6 +752,7 @@ export function useAegisTelemetry() {
     freshness,
     getLiveFreshness,
     wsConnected,
+    challengeVerified,
     pendingRearmId,
     rearmNotice,
     authorityPhase,

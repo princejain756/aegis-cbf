@@ -9,17 +9,12 @@ import {
   classifySource,
   formatCheckpointStatus,
   resolveAuthorityPresentation,
+  type ScopedVerificationMilestones,
   verifyBar0Id,
   verifyBar0Liveness,
 } from "../lib/truthContract";
 
-export interface VerificationMilestones {
-  armed: boolean;
-  cbfFiltered: boolean;
-  faultInjected: boolean;
-  recoveredZeroLoss: boolean;
-  secpolDenied: boolean;
-}
+export type VerificationMilestones = ScopedVerificationMilestones;
 
 interface TraceDrawerProps {
   open: boolean;
@@ -260,11 +255,22 @@ export function TraceDrawer({
             {milestones && (
               <div
                 data-testid="judge-checklist"
+                data-boot-session={milestones.bootSession ?? ""}
+                data-milestone-armed={String(milestones.armed)}
+                data-milestone-cbf={String(milestones.cbfFiltered)}
+                data-milestone-crash={String(milestones.faultInjected)}
+                data-milestone-crc={String(milestones.recoveredZeroLoss)}
+                data-milestone-secpol={String(milestones.secpolDenied)}
                 className="rounded border border-[var(--border-line)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[10.5px] flex flex-col gap-1"
               >
-                <span className="text-[10px] font-medium uppercase tracking-[0.04em] text-[var(--text-meta)]">
-                  Test milestones
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium uppercase tracking-[0.04em] text-[var(--text-meta)]">
+                    Test milestones
+                  </span>
+                  <span className="numeral text-[10px] text-[var(--text-meta)] truncate">
+                    {milestones.bootSession ? `Boot ${milestones.bootSession}` : "Unscoped"}
+                  </span>
+                </div>
                 <div className="grid grid-cols-3 gap-x-2 gap-y-1">
                   {[
                     { label: "1. Arm", ok: milestones.armed },

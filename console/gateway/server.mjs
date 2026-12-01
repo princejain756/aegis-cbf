@@ -147,6 +147,11 @@ export const DEFAULT_MAX_WS_BUFFERED_BYTES = 16 * 1024;
 export const DEFAULT_MAX_WS_HARD_BUFFERED_BYTES = 256 * 1024;
 export const DEFAULT_MAX_WS_STALLED_DROPS = 60;
 export const DEFAULT_MAX_QUEUE_AGE_MS = 250;
+export const DEFAULT_MAX_UPSTREAM_BUFFERED_BYTES = 16 * 1024;
+export const DEFAULT_MAX_UPSTREAM_HARD_BYTES = 64 * 1024;
+export const DEFAULT_MAX_UPSTREAM_QUEUE_LEN = 16;
+export const DEFAULT_MAX_UPSTREAM_CMD_AGE_MS = 250;
+export const DEFAULT_MAX_UPSTREAM_STALL_MS = 1000;
 
 export function startGateway(opts = {}) {
   const targetHost = opts.targetHost ?? TARGET_HOST;
@@ -161,6 +166,13 @@ export function startGateway(opts = {}) {
   const maxWsHardBufferedBytes = opts.maxWsHardBufferedBytes ?? DEFAULT_MAX_WS_HARD_BUFFERED_BYTES;
   const maxWsStalledDrops = opts.maxWsStalledDrops ?? DEFAULT_MAX_WS_STALLED_DROPS;
   const maxQueueAgeMs = opts.maxQueueAgeMs ?? DEFAULT_MAX_QUEUE_AGE_MS;
+  const maxUpstreamBufferedBytes =
+    opts.maxUpstreamBufferedBytes ?? DEFAULT_MAX_UPSTREAM_BUFFERED_BYTES;
+  const maxUpstreamHardBytes =
+    opts.maxUpstreamHardBytes ?? DEFAULT_MAX_UPSTREAM_HARD_BYTES;
+  const maxUpstreamQueueLen = opts.maxUpstreamQueueLen ?? DEFAULT_MAX_UPSTREAM_QUEUE_LEN;
+  const maxUpstreamCmdAgeMs = opts.maxUpstreamCmdAgeMs ?? DEFAULT_MAX_UPSTREAM_CMD_AGE_MS;
+  const maxUpstreamStallMs = opts.maxUpstreamStallMs ?? DEFAULT_MAX_UPSTREAM_STALL_MS;
   const nowMs = typeof opts.nowMs === "function" ? opts.nowMs : () => performance.now();
 
   const wss = new WebSocketServer({
@@ -183,6 +195,131 @@ export function startGateway(opts = {}) {
   let reconnectTimer = null;
   let closed = false;
   const clientStates = new Map();
+  let upstreamPaused = false;
+  let upstreamStallTimer = null;
+  let pendingDisarm = null;
+  const pendingControl = [];
+  let pendingTarget = null;
+  let pendingSync = null;
+
+  function clearUpstreamStallTimer() {
+    if (upstreamStallTimer) {
+      clearTimeout(upstreamStallTimer);
+      upstreamStallTimer = null;
+    }
+  }
+
+  function notifyUpstreamError(entry, reason) {
+    if (entry && entry.ws && entry.ws.readyState === 1) {
+      sendBounded(entry.ws, JSON.stringify({ gateway_error: reason, cmd: entry.cmd }), {
+        kind: "control_error",
+      });
+    }
+  }
+
+  function clearUpstreamQueues(reason) {
+    if (pendingDisarm) {
+      notifyUpstreamError(pendingDisarm, reason);
+      pendingDisarm = null;
+    }
+    while (pendingControl.length > 0) {
+      const entry = pendingControl.shift();
+      notifyUpstreamError(entry, reason);
+    }
+    if (pendingTarget) {
+      notifyUpstreamError(pendingTarget, reason);
+      pendingTarget = null;
+    }
+    if (pendingSync) {
+      notifyUpstreamError(pendingSync, reason);
+      pendingSync = null;
+    }
+  }
+
+  function armUpstreamStallTimer(sock) {
+    if (upstreamStallTimer || closed) return;
+    upstreamStallTimer = setTimeout(() => {
+      upstreamStallTimer = null;
+      if (closed || tcpSock !== sock) return;
+      const len = sock.writableLength || 0;
+      const hasPending = Boolean(
+        pendingDisarm || pendingControl.length > 0 || pendingTarget || pendingSync
+      );
+      if (upstreamPaused || len >= maxUpstreamBufferedBytes || hasPending) {
+        clearUpstreamQueues("target_backpressured");
+        upstreamPaused = false;
+        if (!sock.destroyed) {
+          sock.destroy();
+        }
+      }
+    }, maxUpstreamStallMs);
+  }
+
+  function writeUpstreamEntry(sock, entry) {
+    let ok = false;
+    try {
+      ok = sock.write(entry.line + "\n", (err) => {
+        if (err && entry.ws && entry.ws.readyState === 1) {
+          sendBounded(
+            entry.ws,
+            JSON.stringify({ gateway_error: "target_write_failed", cmd: entry.cmd }),
+            { kind: "control_error" }
+          );
+        }
+      });
+    } catch {
+      notifyUpstreamError(entry, "target_write_failed");
+      return false;
+    }
+    if (!ok || (sock.writableLength || 0) >= maxUpstreamBufferedBytes) {
+      upstreamPaused = true;
+      armUpstreamStallTimer(sock);
+      return false;
+    }
+    return true;
+  }
+
+  function drainUpstreamQueue(sock) {
+    if (closed || tcpSock !== sock || sock.destroyed || !sock.writable) return;
+    clearUpstreamStallTimer();
+    upstreamPaused = false;
+    const isExpired = (entry) => nowMs() - entry.queuedAtMs > maxUpstreamCmdAgeMs;
+
+    if (pendingDisarm) {
+      const entry = pendingDisarm;
+      pendingDisarm = null;
+      if (!writeUpstreamEntry(sock, entry)) return;
+    }
+
+    while (pendingControl.length > 0) {
+      const entry = pendingControl.shift();
+      if (isExpired(entry)) {
+        notifyUpstreamError(entry, "command_expired");
+        continue;
+      }
+      if (!writeUpstreamEntry(sock, entry)) return;
+    }
+
+    if (pendingTarget) {
+      const entry = pendingTarget;
+      pendingTarget = null;
+      if (isExpired(entry)) {
+        notifyUpstreamError(entry, "command_expired");
+      } else if (!writeUpstreamEntry(sock, entry)) {
+        return;
+      }
+    }
+
+    if (pendingSync) {
+      const entry = pendingSync;
+      pendingSync = null;
+      if (isExpired(entry)) {
+        notifyUpstreamError(entry, "command_expired");
+      } else if (!writeUpstreamEntry(sock, entry)) {
+        return;
+      }
+    }
+  }
 
   function clearClientState(ws) {
     const st = clientStates.get(ws);
@@ -324,7 +461,12 @@ export function startGateway(opts = {}) {
 
     const cleanup = () => {
       tcpBuf = "";
-      if (tcpSock === sock) tcpSock = null;
+      if (tcpSock === sock) {
+        tcpSock = null;
+        clearUpstreamStallTimer();
+        clearUpstreamQueues("target_unavailable");
+        upstreamPaused = false;
+      }
       if (!closed && !reconnectTimer) {
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
@@ -333,6 +475,11 @@ export function startGateway(opts = {}) {
       }
     };
 
+    sock.on("drain", () => {
+      if (tcpSock === sock) {
+        drainUpstreamQueue(sock);
+      }
+    });
     sock.on("error", cleanup);
     sock.on("close", cleanup);
   }
@@ -362,18 +509,60 @@ export function startGateway(opts = {}) {
         });
         return;
       }
-      tcpSock.write(res.line + "\n", (err) => {
-        if (err && ws.readyState === 1) {
-          sendBounded(ws, JSON.stringify({ gateway_error: "target_write_failed", cmd: cmdName }), {
-            kind: "control_error",
-          });
+
+      const entry = {
+        ws,
+        line: res.line,
+        cmd: cmdName,
+        queuedAtMs: nowMs(),
+      };
+      const upstreamLen = tcpSock.writableLength || 0;
+
+      if (cmdName === "disarm") {
+        // Emergency disarm always preempts noncritical traffic; queue only above hard socket cap.
+        if (upstreamLen <= maxUpstreamHardBytes) {
+          writeUpstreamEntry(tcpSock, entry);
+        } else {
+          pendingTarget = null;
+          pendingSync = null;
+          pendingDisarm = entry;
+          upstreamPaused = true;
+          armUpstreamStallTimer(tcpSock);
         }
-      });
+        return;
+      }
+
+      const hasQueued = Boolean(
+        pendingDisarm || pendingControl.length > 0 || pendingTarget || pendingSync
+      );
+      if (!upstreamPaused && !hasQueued && upstreamLen < maxUpstreamBufferedBytes) {
+        writeUpstreamEntry(tcpSock, entry);
+        return;
+      }
+
+      upstreamPaused = true;
+      armUpstreamStallTimer(tcpSock);
+      if (cmdName === "sync_clock") {
+        pendingSync = entry;
+        return;
+      }
+      if (cmdName === "set_target") {
+        pendingTarget = entry;
+        return;
+      }
+      if (pendingControl.length >= maxUpstreamQueueLen) {
+        notifyUpstreamError(entry, "target_backpressured");
+        return;
+      }
+      pendingControl.push(entry);
     });
   });
 
   wss.shutdown = async () => {
     closed = true;
+    clearUpstreamStallTimer();
+    clearUpstreamQueues("target_unavailable");
+    upstreamPaused = false;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

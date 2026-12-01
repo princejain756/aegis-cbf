@@ -526,11 +526,197 @@ test("startGateway queue ageing uses monotonic nowMs invariant under Date.now wa
     monoMs += 300;
     fakeBuffered = 0;
     await new Promise((r) => setTimeout(r, 90));
+    // Backward Date.now jump must not keep stale monotonic frame alive.
     assert.deepEqual(received.map((m) => m.seq), [1], "Backward Date.now jump must not keep stale monotonic frame alive");
 
     client.close();
   } finally {
     Date.now = origDateNow;
+    await wss.shutdown();
+  }
+});
+
+test("startGateway bounds upstream TCP buffering, coalesces noncritical writes, expires stale commands, and prioritizes disarm (P1-V27-02)", async () => {
+  const upstreamWrites = [];
+  let sockWritableLen = 0;
+  let allowUpstreamDrain = false;
+
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  Object.defineProperty(stubSock, "writableLength", {
+    configurable: true,
+    get: () => sockWritableLen,
+  });
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+    stubSock.emit("close");
+  };
+  stubSock.write = (data, cb) => {
+    const str = String(data).trim();
+    upstreamWrites.push(str);
+    sockWritableLen += Buffer.byteLength(String(data), "utf8");
+    if (cb) queueMicrotask(() => cb(null));
+    return allowUpstreamDrain;
+  };
+
+  let monoMs = 50000;
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    maxUpstreamBufferedBytes: 64,
+    maxUpstreamHardBytes: 4096,
+    maxUpstreamQueueLen: 2,
+    maxUpstreamCmdAgeMs: 250,
+    maxUpstreamStallMs: 5000,
+    nowMs: () => monoMs,
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const client = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+    await new Promise((resolve, reject) => {
+      client.once("open", resolve);
+      client.once("error", reject);
+    });
+
+    const received = [];
+    client.on("message", (b) => received.push(JSON.parse(b.toString("utf8"))));
+
+    // 1) Initial write triggers upstream backpressure (write returns false and exceeds 64-byte cap).
+    client.send(JSON.stringify({ cmd: "sync_clock", nonce: "n0" }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(upstreamWrites.length, 1);
+
+    // 2) Flood sync_clock, set_target, and 4 discrete control commands while congested.
+    //    Discrete queue cap is 2 -> 3rd & 4th must be rejected with target_backpressured.
+    //    sync_clock and set_target must coalesce without growing TCP buffer.
+    client.send(JSON.stringify({ cmd: "sync_clock", nonce: "n1" }));
+    client.send(JSON.stringify({ cmd: "sync_clock", nonce: "n2" }));
+    client.send(JSON.stringify({ cmd: "set_target", x: 1, y: 2, z: 3 }));
+    client.send(JSON.stringify({ cmd: "set_target", x: 4, y: 5, z: 6 }));
+    client.send(JSON.stringify({ cmd: "set_planner_mode", mode: "mlp_resection" }));
+    client.send(JSON.stringify({ cmd: "freeze_planner" }));
+    client.send(JSON.stringify({ cmd: "resume_planner" }));
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(upstreamWrites.length, 1, "Noncritical writes must NOT flood paused TCP socket");
+    assert.ok(
+      received.some((m) => m.gateway_error === "target_backpressured" && m.cmd === "resume_planner"),
+      "Expected target_backpressured when discrete upstream queue is full"
+    );
+
+    // 3) Disarm arriving under congestion MUST dispatch immediately ahead of queued noncritical commands!
+    client.send(JSON.stringify({ cmd: "disarm" }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(upstreamWrites.length, 2);
+    assert.equal(JSON.parse(upstreamWrites[1]).cmd, "disarm");
+
+    // 4) Advance monotonic clock past maxUpstreamCmdAgeMs (250 ms) and drain upstream.
+    //    Queued stale commands expire with command_expired and are NOT written upstream.
+    monoMs += 300;
+    sockWritableLen = 0;
+    allowUpstreamDrain = true;
+    stubSock.emit("drain");
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(upstreamWrites.length, 2, "Expired queued commands must not reach upstream after 300 ms");
+    assert.ok(
+      received.some((m) => m.gateway_error === "command_expired" && m.cmd === "freeze_planner"),
+      "Expected command_expired notice for stale queued discrete control"
+    );
+
+    // 5) Fresh noncritical commands after drain succeed cleanly with latest coalesced values.
+    client.send(JSON.stringify({ cmd: "set_target", x: 7, y: 8, z: 9 }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(upstreamWrites.length, 3);
+    assert.deepEqual(JSON.parse(upstreamWrites[2]), { cmd: "set_target", x: 7, y: 8, z: 9 });
+
+    client.close();
+  } finally {
+    await wss.shutdown();
+  }
+});
+
+test("startGateway fails closed and destroys upstream socket on sustained upstream stall (P1-V27-02)", async () => {
+  let destroyCount = 0;
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  stubSock.writableLength = 4096;
+  stubSock.destroy = () => {
+    destroyCount += 1;
+    stubSock.destroyed = true;
+    stubSock.writable = false;
+    stubSock.emit("close");
+  };
+  stubSock.write = (_data, cb) => {
+    if (cb) queueMicrotask(() => cb(null));
+    return false;
+  };
+
+  const wss = startGateway({
+    targetHost: "127.0.0.1",
+    targetPort: 1,
+    wsPort: 0,
+    readOnly: false,
+    allowEmptyOrigin: true,
+    operatorToken: "",
+    maxUpstreamBufferedBytes: 64,
+    maxUpstreamHardBytes: 128,
+    maxUpstreamStallMs: 80,
+    createConnection: () => {
+      queueMicrotask(() => stubSock.emit("connect"));
+      return stubSock;
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const client = new WebSocket(`ws://127.0.0.1:${wsPort}`, {
+      headers: { Origin: "http://127.0.0.1:4173" },
+    });
+    await new Promise((resolve, reject) => {
+      client.once("open", resolve);
+      client.once("error", reject);
+    });
+
+    const received = [];
+    client.on("message", (b) => received.push(JSON.parse(b.toString("utf8"))));
+
+    // Above maxUpstreamHardBytes (4096 > 128): disarm is queued then stall timeout triggers fail-closed destroy.
+    client.send(JSON.stringify({ cmd: "disarm" }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.equal(destroyCount, 1, "Sustained upstream stall must destroy wedged TCP socket");
+    assert.ok(
+      received.some((m) => m.gateway_error === "target_backpressured" && m.cmd === "disarm"),
+      "Expected fail-closed target_backpressured error on sustained upstream stall"
+    );
+
+    client.close();
+  } finally {
     await wss.shutdown();
   }
 });
