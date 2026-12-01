@@ -144,7 +144,7 @@ export function TraceDrawer({
               {snapshot && snapshot.revoked_epoch > 0 && (
                 <div className="rounded border border-[var(--border-line)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] numeral flex flex-col gap-0.5">
                   <span className="text-[var(--text-meta)] uppercase text-[10px]">Epoch chain</span>
-                  <span className="font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
+                  <span data-testid="drawer-epoch-chain" className="font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
                     {isInhibited
                       ? `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} held`
                       : snapshot.receipt?.prev_epoch && snapshot.receipt.prev_epoch > snapshot.revoked_epoch
@@ -169,7 +169,7 @@ export function TraceDrawer({
               </div>
               <div>
                 <div className="text-[10.5px] text-[var(--text-meta)]">Fault-revoked</div>
-                <div className="numeral text-[11.5px] text-[var(--text-muted)] whitespace-nowrap">
+                <div data-testid="drawer-revoked-epoch" className="numeral text-[11.5px] text-[var(--text-muted)] whitespace-nowrap">
                   {snapshot?.revoked_epoch ? `Epoch ${snapshot.revoked_epoch}` : "None"}
                 </div>
               </div>
@@ -186,13 +186,13 @@ export function TraceDrawer({
             <div className="recessed-well rounded-md px-2.5 py-2 grid grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
               <div className="flex flex-col gap-0.5 border-r border-[var(--border-line)] pr-3 min-w-0">
                 <span className="text-[var(--text-meta)] uppercase text-[10px]">Boot session</span>
-                <span className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
+                <span data-testid="drawer-boot-session" className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
                   {snapshot?.boot_session || "offline"}
                 </span>
               </div>
               <div className="flex flex-col gap-0.5 min-w-0">
-                <span className="text-[var(--text-meta)] uppercase text-[10px]">Plan → Act seq</span>
-                <span className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap">
+                <span className="text-[10px] uppercase text-[var(--text-meta)]">Plan → Act seq</span>
+                <span data-testid="drawer-plan-act-seq" className="numeral font-semibold text-[var(--text-ink)] whitespace-nowrap">
                   {snapshot ? `#${snapshot.last_planner_seq} → #${snapshot.last_actuated_seq}` : "N/A"}
                 </span>
               </div>

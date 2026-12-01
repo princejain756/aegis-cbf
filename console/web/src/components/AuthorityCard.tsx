@@ -583,7 +583,7 @@ export function AuthorityCard({
             <div className="text-[11px] text-[var(--text-meta)]">
               Clearance d(x){freshness !== "fresh" && snapshot ? " (stale)" : ""}
             </div>
-            <div className="numeral-optical text-[17px] leading-[21px] font-semibold text-[var(--text-ink)]">
+            <div data-testid="clearance-dx-value" className="numeral-optical text-[17px] leading-[21px] font-semibold text-[var(--text-ink)]">
               {formatClearanceMm(dMm)}
             </div>
             <div className="text-[11px] text-[var(--text-muted)] numeral-optical">
@@ -754,6 +754,7 @@ export function AuthorityCard({
             QNX Authority Chain
           </span>
           <span
+            data-testid="secpol-badge"
             title="Kernel-enforced secpol EPERM and safety_arbiter role boundary rejections"
             className={`inline-flex items-center gap-1 text-[10.5px] font-medium numeral whitespace-nowrap ${
               secpolCount > 0 || arbiterDenials > 0
@@ -833,7 +834,7 @@ export function AuthorityCard({
               <span className="font-semibold text-[var(--text-ink)]">3. PCI</span>
               <span className="text-[10px] uppercase text-[var(--text-meta)]">Prio 72</span>
             </div>
-            <span className="numeral-optical font-medium text-[var(--text-muted)]">
+            <span data-testid="pci-driver-pid" className="numeral-optical font-medium text-[var(--text-muted)]">
               {!snapshot
                 ? "N/A"
                 : !snapshot.driver_online
@@ -841,6 +842,7 @@ export function AuthorityCard({
                   : `PID ${snapshot.driver_pid}`}
             </span>
             <span
+              data-testid="pci-driver-status"
               className={`font-medium numeral-optical text-right whitespace-nowrap ${
                 !snapshot?.driver_online ? "text-[#991B1B] dark:text-[#FCA5A5]" : "text-[var(--text-ink)]"
               }`}
@@ -877,7 +879,7 @@ export function AuthorityCard({
           </div>
           <div className="px-2 min-w-0">
             <div className="text-[10px] uppercase tracking-[0.04em] text-[var(--text-meta)]">Cmd loopback</div>
-            <div className="mt-0.5 font-semibold numeral text-[var(--text-ink)] truncate">
+            <div data-testid="cmd-loopback-value" className="mt-0.5 font-semibold numeral text-[var(--text-ink)] truncate">
               {!snapshot
                 ? "N/A"
                 : freshness !== "fresh" || snapshot.actuator_output_confirmed !== true

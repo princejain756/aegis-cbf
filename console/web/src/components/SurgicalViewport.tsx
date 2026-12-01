@@ -240,6 +240,7 @@ export function SurgicalViewport({
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, rect.vw, rect.vh);
+    canvas.dataset.witnessLabel = "";
 
     const intentColor = isDark ? "#79BCC8" : "#0E6E86";
     const shellColor = isDark ? "#38BDF8" : "#0284C7";
@@ -508,6 +509,7 @@ export function SurgicalViewport({
       ctx.fillStyle = isDark ? "#F3F5F7" : "#111318";
       ctx.textBaseline = "middle";
       ctx.fillText(labelText, pillX + 7, pillY + pillH / 2);
+      canvas.dataset.witnessLabel = labelText;
       ctx.restore();
     }
 
@@ -832,6 +834,7 @@ export function SurgicalViewport({
       {/* Synchronized HiDPI CBF Boundary, Caliper, Vector & Target Canvas */}
       <canvas
         ref={canvasRef}
+        data-testid="viewport-canvas"
         className="pointer-events-none absolute inset-0 w-full h-full"
       />
 

@@ -7,10 +7,11 @@ SERIAL_PORT=22223
 TELEMETRY_PORT=28080
 REUSE_SESSION=0
 SKIP_EVIDENCE=0
+JSON_OUT=""
 
 usage() {
   cat <<'EOF'
-Usage: scripts/verify-gates.sh [--mode host|qnx] [--serial-port 22223] [--telemetry-port 28080] [--reuse-session] [--skip-evidence]
+Usage: scripts/verify-gates.sh [--mode host|qnx] [--serial-port 22223] [--telemetry-port 28080] [--reuse-session] [--skip-evidence] [--json-out <path>]
 
 Runs AEGIS-CBF functional safety verification gates.
 
@@ -41,6 +42,10 @@ while [[ $# -gt 0 ]]; do
     --skip-evidence)
       SKIP_EVIDENCE=1
       shift
+      ;;
+    --json-out)
+      JSON_OUT="${2:-}"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -165,8 +170,9 @@ fi
 
 if [[ "$MODE" == "qnx" ]]; then
   echo "[verify-gates] Running live QNX 8.0 QEMU Gates 1 to 5b (serial :$SERIAL_PORT, telemetry :$TELEMETRY_PORT, reuse_session=$REUSE_SESSION)..."
-  python3 - "$SERIAL_PORT" "$TELEMETRY_PORT" "$REUSE_SESSION" <<'PY'
+  python3 - "$SERIAL_PORT" "$TELEMETRY_PORT" "$REUSE_SESSION" "$JSON_OUT" <<'PY'
 import json
+import os
 import re
 import socket
 import sys
@@ -175,6 +181,7 @@ import time
 serial_port = int(sys.argv[1])
 telem_port = int(sys.argv[2])
 reuse_session = bool(int(sys.argv[3]))
+json_out = sys.argv[4]
 
 ser = None
 for _ in range(45):
@@ -245,11 +252,17 @@ if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_sna
             boot_snap = cand
             break
 boot_session = boot_snap["boot_session"]
+assert "invalid_mode_rejections" in boot_snap and type(boot_snap["invalid_mode_rejections"]) is int, (
+    f"Missing integer invalid_mode_rejections in boot_snap: {boot_snap.get('invalid_mode_rejections')!r}"
+)
 
 def read_qnx_snap():
     obj = json.loads(stream.readline())
     assert obj.get("boot_session") == boot_session, (
         f"boot_session drifted mid-run: expected={boot_session}, got={obj.get('boot_session')}"
+    )
+    assert "invalid_mode_rejections" in obj and type(obj["invalid_mode_rejections"]) is int, (
+        f"Missing or non-int invalid_mode_rejections in QNX packet: {obj.get('invalid_mode_rejections')!r}"
     )
     return obj
 assert boot_snap["motion_mode"] == "MOTION_INHIBITED", "Expected MOTION_INHIBITED baseline before Gate 4"
@@ -328,6 +341,9 @@ assert adv_snap is not None and m1_ack_frame_seq is not None, (
     f"(switch_ev={m1_switch_ev_seq}, ack_seq={m1_ack_frame_seq}, post_ack_m1_proj={post_ack_m1_proj})"
 )
 delta_m1_proj = adv_snap["mode_cbf_projections"][1] - post_ack_m1_proj
+assert "invalid_mode_rejections" in adv_snap and type(adv_snap["invalid_mode_rejections"]) is int and adv_snap["invalid_mode_rejections"] == 0, (
+    f"Gate 4 unexpected invalid_mode_rejections after mode=1: {adv_snap.get('invalid_mode_rejections')!r}"
+)
 
 pre_m3_ev_seq = adv_snap["event_seq"]
 m3_switch_ev_seq = None
@@ -375,6 +391,9 @@ assert stale_snap is not None and rej_seq is not None, (
     f"(switch_ev={m3_switch_ev_seq}, rej_seq={rej_seq}, post_ack_m3_stale={post_ack_m3_stale})"
 )
 delta_m3_stale = stale_snap["mode_stale_rejections"][3] - post_ack_m3_stale
+assert "invalid_mode_rejections" in stale_snap and type(stale_snap["invalid_mode_rejections"]) is int and stale_snap["invalid_mode_rejections"] == 0, (
+    f"Gate 4 unexpected invalid_mode_rejections after mode=3: {stale_snap.get('invalid_mode_rejections')!r}"
+)
 post_g4_act_seq = stale_snap["last_actuated_seq"]
 post_g4_epoch = stale_snap["authority_epoch"]
 sock.sendall(b'{"cmd":"set_planner_mode","mode":"mlp_resection"}\n')
@@ -472,7 +491,9 @@ try:
             and snap["applied_laser_mw"] == 0
             and snap.get("actuator_output_confirmed") is True
             and snap["last_actuated_seq"] == final_pre_freeze_act_seq
-            and snap.get("invalid_mode_rejections", 0) == 0
+            and "invalid_mode_rejections" in snap
+            and type(snap["invalid_mode_rejections"]) is int
+            and snap["invalid_mode_rejections"] == 0
             and matched_ev is not None
         ):
             lease_snap = snap
@@ -500,6 +521,9 @@ for _ in range(120):
     assert snap["authority_label"] == "Hold: Lease Expired", f"Gate 4b unexpected authority_label={snap.get('authority_label')}"
     assert snap["last_actuated_seq"] == final_pre_freeze_act_seq, (
         f"Gate 4b actuated seq advanced while held after SIGCONT: {final_pre_freeze_act_seq} -> {snap['last_actuated_seq']}"
+    )
+    assert "invalid_mode_rejections" in snap and type(snap["invalid_mode_rejections"]) is int and snap["invalid_mode_rejections"] == 0, (
+        f"Gate 4b post-SIGCONT unexpected invalid_mode_rejections: {snap.get('invalid_mode_rejections')!r}"
     )
     cur_m0_stale = snap["mode_stale_rejections"][0]
     if cur_m0_stale > post_cont_m0_stale:
@@ -590,6 +614,44 @@ for _ in range(60):
         break
 assert post_wdog_ok, "Gate 5b failed: arbiter did not confirm 0 mW inhibit after SIGCONT"
 print(f"[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid={drv_pid_new}) inhibited {pre_mw} mW -> 0 mW while safety_arbiter pid={arb_pid} was SIGSTOPped")
+
+if json_out:
+    out_dir = os.path.dirname(os.path.abspath(json_out))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    report = {
+        "schema": 1,
+        "boot_session": boot_session,
+        "reuse_session": reuse_session,
+        "gates_passed": ["Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 4b", "Gate 5", "Gate 5b"],
+        "pci_edu_bar0_id": boot_snap["edu_bar0_id"],
+        "pci_edu_liveness": boot_snap["edu_bar0_liveness"],
+        "msi_irq_vector": boot_snap["edu_irq_vector"],
+        "gate4_mode1_frame_seq": m1_ack_frame_seq,
+        "gate4_mode1_post_ack_projections": delta_m1_proj,
+        "gate4_mode3_rejected_seq": rej_seq,
+        "gate4_mode3_post_ack_rejections": delta_m3_stale,
+        "gate4_last_actuated_seq_frozen": frozen_act_seq,
+        "gate4b_pre_freeze_act_seq": pre_freeze_act_seq,
+        "gate4b_final_pre_freeze_act_seq": final_pre_freeze_act_seq,
+        "gate4b_pre_freeze_lease_ms": pre_freeze_lease_ms,
+        "gate4b_lease_expired_delta_ms": lease_elapsed_delta_ms,
+        "gate4b_revoked_epoch": lease_snap["revoked_epoch"],
+        "gate4b_post_sigcont_mode0_rejections": delta_post_cont_m0,
+        "gate4b_planner_sigstop_pid": planner_pid,
+        "gate4b_invalid_mode_rejections": lease_snap["invalid_mode_rejections"],
+        "gate5_driver_pid_before": drv_pid_initial,
+        "gate5_driver_pid_after": held_snap["driver_pid"],
+        "lost_encoder_steps": held_snap["lost_encoder_steps"],
+        "gate5b_driver_pid": drv_pid_new,
+        "gate5b_arbiter_pid": arb_pid,
+        "gate5b_pre_laser_mw": pre_mw,
+        "gate5b_post_laser_mw": 0,
+        "all_gates_passed": True,
+    }
+    with open(json_out, "w", encoding="utf-8") as jf:
+        json.dump(report, jf, indent=2)
+        jf.write("\n")
 
 sock.close()
 ser.close()

@@ -1,0 +1,530 @@
+#!/usr/bin/env node
+/**
+ * Atomic UI + QNX WebSocket telemetry evidence capture for AEGIS-CBF.
+ * Intended to execute via `$HOME/.local/bin/ego-lock ego-browser nodejs < scripts/capture-evidence.mjs`.
+ * Freezes browser WS packet delivery briefly during each PNG screenshot and asserts
+ * pre-screenshot DOM === post-screenshot DOM === delivered QNX telemetry packet.
+ */
+
+const fs = await import("node:fs/promises");
+const net = await import("node:net");
+const path = await import("node:path");
+
+let fileCfg = {};
+try {
+  fileCfg = JSON.parse(await fs.readFile("/tmp/aegis_capture_config.json", "utf8"));
+} catch {
+  fileCfg = {};
+}
+
+const REPO_ROOT = fileCfg.repoRoot || process.env.AEGIS_OUT_DIR || process.cwd();
+const WEB_URL = fileCfg.webUrl || process.env.AEGIS_WEB_URL || "http://127.0.0.1:4173";
+const WS_URL = fileCfg.wsUrl || process.env.AEGIS_WS_URL || "ws://127.0.0.1:8081";
+const SERIAL_HOST = fileCfg.serialHost || process.env.AEGIS_SERIAL_HOST || "127.0.0.1";
+const SERIAL_PORT = Number(fileCfg.serialPort || process.env.AEGIS_SERIAL_PORT || 22223);
+const WS_MODULE_URL = `file://${path.join(REPO_ROOT, "console/gateway/node_modules/ws/wrapper.mjs")}`;
+
+const { WebSocket } = await import(WS_MODULE_URL);
+
+const WS_INTERCEPTOR_SOURCE = `(() => {
+  if (window.__aegisCaptureBridge) return;
+  const OrigWS = window.WebSocket;
+  window.__aegisCaptureBridge = true;
+  window.__aegisHold = false;
+  window.__aegisQueued = [];
+  window.__aegisLastPacket = null;
+  window.__aegisLastPacketMs = 0;
+
+  window.WebSocket = function(url, protocols) {
+    const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+    let userOnMessage = null;
+    Object.defineProperty(ws, "onmessage", {
+      configurable: true,
+      enumerable: true,
+      get() { return userOnMessage; },
+      set(fn) {
+        userOnMessage = typeof fn === "function" ? fn : null;
+      },
+    });
+    ws.addEventListener("message", (ev) => {
+      if (window.__aegisHold) {
+        window.__aegisQueued.push({ ws, ev, fn: userOnMessage });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(String(ev.data));
+        if (parsed && parsed.schema === 2) {
+          window.__aegisLastPacket = parsed;
+          window.__aegisLastPacketMs = performance.now();
+        }
+      } catch {}
+      if (userOnMessage) userOnMessage.call(ws, ev);
+    });
+    return ws;
+  };
+  window.WebSocket.prototype = OrigWS.prototype;
+  Object.assign(window.WebSocket, OrigWS);
+
+  window.__aegisSetHold = (flag) => {
+    window.__aegisHold = Boolean(flag);
+    if (!window.__aegisHold && window.__aegisQueued.length > 0) {
+      const queued = window.__aegisQueued.splice(0);
+      for (const item of queued) {
+        try {
+          const parsed = JSON.parse(String(item.ev.data));
+          if (parsed && parsed.schema === 2) {
+            window.__aegisLastPacket = parsed;
+            window.__aegisLastPacketMs = performance.now();
+          }
+        } catch {}
+        if (item.fn) item.fn.call(item.ws, item.ev);
+      }
+    }
+  };
+})();`;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function formatClearanceMm(d) {
+  const n = Number(d);
+  if (!Number.isFinite(n)) return "Not sampled";
+  const formatted = Math.abs(n - 2.0) < 0.05 ? n.toFixed(3) : n.toFixed(2);
+  return `${formatted} mm`;
+}
+
+function formatMarginMm(h) {
+  const n = Number(h);
+  if (!Number.isFinite(n)) return "Not sampled";
+  if (n === 0) return "+0.00 mm";
+  const absVal = Math.abs(n);
+  const formatted = absVal < 0.05 ? absVal.toFixed(3) : absVal.toFixed(2);
+  return `${n < 0 ? "-" : "+"}${formatted} mm`;
+}
+
+function expectedWitnessPill(pkt) {
+  const shaftCloser =
+    Number.isFinite(pkt.shaft_clearance_mm) &&
+    Number.isFinite(pkt.tip_clearance_mm) &&
+    pkt.shaft_clearance_mm + 0.005 < pkt.tip_clearance_mm;
+  return `${shaftCloser ? "Shaft d" : "Tip d"}(x): ${formatClearanceMm(pkt.signed_dist_mm)}`;
+}
+
+function expectedHeaderEpoch(pkt) {
+  if (pkt.motion_mode === "MOTION_INHIBITED") {
+    return pkt.revoked_epoch > 0
+      ? `E${pkt.authority_epoch} HELD · E${pkt.revoked_epoch} REVOKED`
+      : `E${pkt.authority_epoch} HELD`;
+  }
+  return `EPOCH ${pkt.authority_epoch} ACTIVE`;
+}
+
+async function runQnxSerialCmd(cmd, maxWaitMs = 6000) {
+  return await new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host: SERIAL_HOST, port: SERIAL_PORT });
+    let buf = "";
+    let capture = false;
+    let done = false;
+    let timer = null;
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      sock.destroy();
+      if (err) reject(err);
+      else {
+        console.log(`[capture-evidence] serial> ${cmd} => ${buf.replace(/\s+/g, " ").trim().slice(0, 140)}`);
+        resolve(buf);
+      }
+    };
+    timer = setTimeout(() => finish(new Error(`Serial command timed out (${cmd}) buf=${buf.slice(-120)}`)), maxWaitMs + 3000);
+    sock.on("data", (chunk) => {
+      if (!capture) return;
+      buf += chunk.toString("utf8");
+      if (/\r?\n#\s*$/.test(buf)) {
+        finish(null);
+      }
+    });
+    sock.on("error", (err) => {
+      finish(err);
+    });
+    sock.on("connect", async () => {
+      try {
+        sock.write("\n");
+        await sleep(350);
+        capture = true;
+        sock.write(`${cmd}\n`);
+      } catch (err) {
+        finish(err);
+      }
+    });
+  });
+}
+
+async function openCommandWs() {
+  return await new Promise((resolve, reject) => {
+    const state = {
+      ws: null,
+      latest: null,
+      packets: 0,
+      send(obj) {
+        if (!state.ws || state.ws.readyState !== 1) {
+          throw new Error("Command WebSocket is not open");
+        }
+        state.ws.send(JSON.stringify(obj));
+      },
+      close() {
+        if (state.ws) state.ws.close();
+      },
+    };
+    const ws = new WebSocket(WS_URL, { headers: { Origin: WEB_URL } });
+    state.ws = ws;
+    const timer = setTimeout(() => reject(new Error("Timed out connecting command WS")), 10000);
+    ws.on("open", () => {
+      clearTimeout(timer);
+      resolve(state);
+    });
+    ws.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    ws.on("message", (raw) => {
+      try {
+        const pkt = JSON.parse(String(raw));
+        if (pkt && pkt.schema === 2) {
+          state.latest = pkt;
+          state.packets += 1;
+        }
+      } catch {}
+    });
+  });
+}
+
+async function waitForWsCondition(state, pred, desc, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (state.latest && pred(state.latest)) return state.latest;
+    await sleep(40);
+  }
+  throw new Error(
+    `Timed out waiting for WS condition (${desc}); latest=${JSON.stringify(
+      state.latest && {
+        seq: state.latest.last_actuated_seq,
+        mode: state.latest.motion_mode,
+        epoch: state.latest.authority_epoch,
+        drv: state.latest.driver_pid,
+        secpol: state.latest.secpol_denials_count,
+      }
+    )}`
+  );
+}
+
+async function ensureDark(page, wantDark) {
+  const isDark = await page.evaluate(() => document.documentElement.classList.contains("dark"));
+  if (isDark !== wantDark) {
+    await page.click('[data-testid="theme-toggle"]', {
+      label: wantDark ? "Switch to Dark room theme" : "Switch to Daylight theme",
+    });
+    await page.waitForFunction(
+      (expected) => document.documentElement.classList.contains("dark") === expected,
+      wantDark,
+      { timeout: 4000 }
+    );
+    await sleep(200);
+  }
+}
+
+async function readDomSnapshot(page) {
+  return await page.evaluate(() => {
+    const q = (sel) => document.querySelector(sel);
+    const txt = (sel) => {
+      const el = q(sel);
+      return el ? el.textContent.trim() : null;
+    };
+    const asideTxt = txt('[data-testid="authority-card"]') || "";
+    const canvas = q('[data-testid="viewport-canvas"]');
+    const drawer = q('[data-testid="trace-drawer"]');
+    return {
+      source_badge: txt('[data-testid="source-badge"]'),
+      header_epoch_badge: txt('[data-testid="header-epoch-badge"]'),
+      margin_hx_text: txt('[data-testid="hero-margin-value"]'),
+      clearance_dx_text: txt('[data-testid="clearance-dx-value"]'),
+      witness_pill: canvas ? canvas.dataset.witnessLabel || "" : "",
+      cmd_loopback_text: txt('[data-testid="cmd-loopback-value"]'),
+      pci_driver_pid_text: txt('[data-testid="pci-driver-pid"]'),
+      pci_driver_status_text: txt('[data-testid="pci-driver-status"]'),
+      secpol_badge_text: txt('[data-testid="secpol-badge"]'),
+      drawer_open: Boolean(drawer),
+      drawer_boot_session: txt('[data-testid="drawer-boot-session"]'),
+      drawer_revoked_epoch: txt('[data-testid="drawer-revoked-epoch"]'),
+      drawer_epoch_chain: txt('[data-testid="drawer-epoch-chain"]'),
+      drawer_plan_act_seq: txt('[data-testid="drawer-plan-act-seq"]'),
+      theme: document.documentElement.classList.contains("dark") ? "dark_room" : "daylight",
+      viewport_width: window.innerWidth,
+      viewport_height: window.innerHeight,
+      overflow_x: document.documentElement.scrollWidth > window.innerWidth,
+      overflow_y: document.documentElement.scrollHeight > window.innerHeight,
+      feed_live:
+        asideTxt.includes("Feed live") && !asideTxt.includes("Feed stale") && !asideTxt.includes("Feed offline"),
+    };
+  });
+}
+
+async function captureAtomicFrame(page, pngRel, label, predCfg) {
+  const pngAbs = path.join(REPO_ROOT, pngRel);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    // Wait until packet matches predicate and just arrived (< 70 ms old) so hold + screenshot stays under 250 ms freshness budget.
+    await page.waitForFunction(
+      (cfg) => {
+        const pkt = window.__aegisLastPacket;
+        if (!pkt || !window.__aegisCaptureBridge) return false;
+        const age = performance.now() - (window.__aegisLastPacketMs || 0);
+        if (age > 70) return false;
+        if (cfg.kind === "shot1") {
+          return (
+            pkt.motion_mode === "MOTION_LIMITED" &&
+            pkt.cbf_active === true &&
+            pkt.authority_epoch === 1 &&
+            pkt.signed_dist_mm < 2.6
+          );
+        }
+        if (cfg.kind === "shot2") {
+          return (
+            pkt.driver_online === true &&
+            pkt.driver_pid !== pkt.prev_driver_pid &&
+            pkt.motion_mode === "MOTION_INHIBITED" &&
+            pkt.revoked_epoch === 1 &&
+            pkt.actuator_output_confirmed === true
+          );
+        }
+        if (cfg.kind === "shot3") {
+          return (
+            pkt.motion_mode === "MOTION_LIMITED" &&
+            pkt.cbf_active === true &&
+            pkt.authority_epoch === 3 &&
+            pkt.secpol_denials_count >= 1 &&
+            pkt.revoked_epoch === 1
+          );
+        }
+        return false;
+      },
+      predCfg,
+      { timeout: 12000 }
+    );
+
+    await page.evaluate(() => {
+      window.__aegisSetHold(true);
+    });
+    try {
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const domBefore = await readDomSnapshot(page);
+      await page.screenshot({ path: pngAbs });
+      const domAfter = await readDomSnapshot(page);
+      const packet = await page.evaluate(() => window.__aegisLastPacket);
+
+      const domEqual = JSON.stringify(domBefore) === JSON.stringify(domAfter);
+      if (!domEqual) {
+        lastErr = new Error(`${label} attempt ${attempt}: DOM mutated during screenshot hold`);
+        continue;
+      }
+      if (!domBefore.feed_live) {
+        lastErr = new Error(`${label} attempt ${attempt}: feed not live in DOM`);
+        continue;
+      }
+      if (domBefore.overflow_x || domBefore.overflow_y) {
+        throw new Error(
+          `${label}: viewport overflow detected (x=${domBefore.overflow_x}, y=${domBefore.overflow_y})`
+        );
+      }
+
+      const expEpoch = expectedHeaderEpoch(packet);
+      const expDx = formatClearanceMm(packet.signed_dist_mm);
+      const expHx = formatMarginMm(packet.cbf_h_mm);
+      const expWitness = expectedWitnessPill(packet);
+      const expLoopback =
+        packet.motion_mode === "MOTION_INHIBITED"
+          ? `#${packet.last_actuated_seq} Held`
+          : `#${packet.last_actuated_seq} OK`;
+      const expDrvPid = `PID ${packet.driver_pid}`;
+      const expSecpol = `secpol ${packet.secpol_denials_count} EPERM · role ${packet.arbiter_role_denials_count}`;
+
+      if (
+        domBefore.header_epoch_badge !== expEpoch ||
+        domBefore.clearance_dx_text !== expDx ||
+        domBefore.margin_hx_text !== expHx ||
+        domBefore.witness_pill !== expWitness ||
+        domBefore.cmd_loopback_text !== expLoopback ||
+        domBefore.pci_driver_pid_text !== expDrvPid ||
+        domBefore.secpol_badge_text !== expSecpol
+      ) {
+        lastErr = new Error(
+          `${label} attempt ${attempt}: DOM-to-packet mismatch: ` +
+            JSON.stringify({ domBefore, expEpoch, expDx, expHx, expWitness, expLoopback, expDrvPid, expSecpol })
+        );
+        continue;
+      }
+
+      domBefore.atomic_dom_match = true;
+      return { packet, dom: domBefore };
+    } finally {
+      await page.evaluate(() => {
+        window.__aegisSetHold(false);
+      });
+    }
+  }
+  throw lastErr || new Error(`${label}: exhausted atomic capture retries`);
+}
+
+let task = null;
+let wsCmd = null;
+try {
+  wsCmd = await openCommandWs();
+  const bootPkt = await waitForWsCondition(
+    wsCmd,
+    (p) => p.source === "qnx_8_0_qemu_target",
+    "qnx boot telemetry",
+    15000
+  );
+  const bootSession = bootPkt.boot_session;
+  console.log(`[capture-evidence] Connected QNX boot_session=${bootSession} initial drv_pid=${bootPkt.driver_pid}`);
+
+  if (bootPkt.motion_mode !== "MOTION_INHIBITED" || bootPkt.planner_mode !== 0) {
+    wsCmd.send({ cmd: "disarm" });
+    wsCmd.send({ cmd: "set_planner_mode", mode: "mlp_resection" });
+    await waitForWsCondition(
+      wsCmd,
+      (p) => p.motion_mode === "MOTION_INHIBITED" && p.planner_mode === 0,
+      "clean disarmed baseline",
+      8000
+    );
+  }
+
+  task = await taskSpace("aegis-v19-capture");
+  const page = task.page("p1");
+  await page.cdp("Page.enable");
+  await page.cdp("Emulation.setDeviceMetricsOverride", {
+    width: 1440,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await page.cdp("Page.addScriptToEvaluateOnNewDocument", {
+    source: WS_INTERCEPTOR_SOURCE,
+  });
+
+  await page.goto(WEB_URL);
+  await page.waitForSelector('[data-testid="authority-card"]', { timeout: 15000 });
+  const hasBridge = await page.evaluate(() => Boolean(window.__aegisCaptureBridge));
+  if (!hasBridge) {
+    await page.reload();
+    await page.waitForSelector('[data-testid="authority-card"]', { timeout: 15000 });
+  }
+  await page.waitForFunction(() => Boolean(window.__aegisLastPacket), undefined, { timeout: 12000 });
+
+  // Shot 1: Swiss Ceramic Daylight - armed active CBF projection.
+  await ensureDark(page, false);
+  wsCmd.send({ cmd: "rearm_begin", request_id: "v19-cap-1" });
+  await sleep(1050);
+  wsCmd.send({ cmd: "rearm", request_id: "v19-cap-1" });
+  await waitForWsCondition(
+    wsCmd,
+    (p) =>
+      p.motion_mode === "MOTION_LIMITED" &&
+      p.cbf_active === true &&
+      p.authority_epoch === 1 &&
+      p.cbf_projections_count >= 12 &&
+      p.last_actuated_seq >= 10,
+    "Shot 1 armed CBF filtering",
+    15000
+  );
+  const cap01 = await captureAtomicFrame(page, "mockups/live_flagship_01_daylight.png", "01_daylight", {
+    kind: "shot1",
+  });
+  const drvPid1 = cap01.packet.driver_pid;
+  console.log(
+    `[capture-evidence] Shot 01_daylight atomic capture seq=${cap01.packet.last_actuated_seq} d(x)=${cap01.packet.signed_dist_mm} drv=${drvPid1}`
+  );
+
+  // Shot 2: Clinical Dark-Room - live SIGSEGV fault recovery hold with zero lost steps.
+  await ensureDark(page, true);
+  await runQnxSerialCmd(`kill -11 ${drvPid1}`, 1800);
+  await waitForWsCondition(
+    wsCmd,
+    (p) =>
+      p.driver_online === true &&
+      p.driver_pid !== drvPid1 &&
+      p.prev_driver_pid === drvPid1 &&
+      p.motion_mode === "MOTION_INHIBITED" &&
+      p.revoked_epoch === 1 &&
+      p.actuator_output_confirmed === true &&
+      p.lost_encoder_steps === 0 &&
+      p.ckpt_crc_valid === true,
+    "Shot 2 driver SIGSEGV recovery hold",
+    15000
+  );
+  const cap02 = await captureAtomicFrame(page, "mockups/live_flagship_02_dark_fault.png", "02_dark_fault", {
+    kind: "shot2",
+  });
+  const drvPid2 = cap02.packet.driver_pid;
+  console.log(
+    `[capture-evidence] Shot 02_dark_fault atomic capture seq=${cap02.packet.last_actuated_seq} drv=${drvPid2} prev=${cap02.packet.prev_driver_pid}`
+  );
+
+  // Shot 3: Daylight - live confined secpol + arbiter EPERM exploit probe + explicit re-arm + Diagnostics drawer open.
+  await ensureDark(page, false);
+  wsCmd.send({ cmd: "run_secpol_exploit" });
+  await waitForWsCondition(
+    wsCmd,
+    (p) => p.secpol_denials_count >= 1 && p.arbiter_role_denials_count >= 2,
+    "Shot 3 secpol + arbiter EPERM counters",
+    10000
+  );
+  wsCmd.send({ cmd: "rearm_begin", request_id: "v19-cap-2" });
+  await sleep(1050);
+  wsCmd.send({ cmd: "rearm", request_id: "v19-cap-2" });
+  await waitForWsCondition(
+    wsCmd,
+    (p) =>
+      p.receipt?.request_id === "v19-cap-2" &&
+      p.motion_mode === "MOTION_LIMITED" &&
+      p.cbf_active === true &&
+      p.authority_epoch === 3 &&
+      p.secpol_denials_count >= 1,
+    "Shot 3 re-arm epoch 3 active",
+    15000
+  );
+  await page.click('[data-testid="inspect-trace-btn"]', { label: "Open Diagnostics drawer" });
+  await page.waitForSelector('[data-testid="drawer-boot-session"]', { timeout: 5000 });
+  const cap03 = await captureAtomicFrame(page, "mockups/live_flagship_03_rearm.png", "03_rearm", {
+    kind: "shot3",
+  });
+  if (!cap03.dom.drawer_open || !cap03.dom.drawer_boot_session) {
+    throw new Error(`Shot 3 Diagnostics drawer DOM missing: ${JSON.stringify(cap03.dom)}`);
+  }
+  console.log(
+    `[capture-evidence] Shot 03_rearm atomic capture seq=${cap03.packet.last_actuated_seq} secpol=${cap03.packet.secpol_denials_count} drv=${cap03.packet.driver_pid}`
+  );
+
+  const outObj = {
+    boot_session: bootSession,
+    captured_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    "01_daylight": cap01.packet,
+    "02_dark_fault": cap02.packet,
+    "03_rearm": cap03.packet,
+    dom_captures: {
+      "01_daylight": cap01.dom,
+      "02_dark_fault": cap02.dom,
+      "03_rearm": cap03.dom,
+    },
+  };
+  const outPath = path.join(REPO_ROOT, "docs/evidence/unified-telemetry-snapshots.json");
+  await fs.writeFile(outPath, JSON.stringify(outObj, null, 2) + "\n", "utf8");
+  console.log(`[capture-evidence] Wrote atomic snapshots + dom_captures to ${outPath}`);
+} finally {
+  if (wsCmd) wsCmd.close();
+  if (task) {
+    try {
+      await task.finish({ keep: [] });
+    } catch {}
+  }
+}

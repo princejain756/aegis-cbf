@@ -133,6 +133,7 @@ export function App() {
 
         <div className="justify-self-end flex items-center gap-2.5 shrink-0">
           <span
+            data-testid="header-epoch-badge"
             className={`hidden lg:inline-flex items-center rounded border px-2 py-0.5 numeral text-[12px] font-medium whitespace-nowrap ${
               freshness !== "fresh" || !snapshot
                 ? "border-[var(--border-line)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
