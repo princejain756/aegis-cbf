@@ -57,6 +57,8 @@ function makePacket(st) {
     source: "qnx_8_0_qemu_target",
     boot_session: st.bootSession || "0x1A2B3C4D5E6F",
     arbiter_incarnation: st.arbiterIncarnation || "0x00010000000A3615",
+    arbiter_restarts_count: st.arbiterRestartsCount ?? 0,
+    session_witness_persisted: st.sessionWitnessPersisted ?? true,
     elapsed_ms: st.elapsedMs,
     authority_epoch: st.epoch,
     revoked_epoch: st.revokedEpoch,
@@ -129,6 +131,12 @@ function makePacket(st) {
     sync: {
       nonce: st.syncNonce || "",
       elapsed_ms: st.syncNonce ? (st.syncElapsedMs ?? st.elapsedMs) : 0,
+    },
+    disarm_ack: {
+      request_id: st.disarmReqId || "",
+      epoch: st.disarmEpoch ?? 0,
+      elapsed_ms: st.disarmElapsedMs ?? 0,
+      operator_id: st.disarmOpId || "",
     },
     receipt: {
       request_id: st.reqId,
@@ -214,6 +222,10 @@ test("Disarm stays enabled immediately on re-arm while suppressing originating r
           state.epoch = state.epoch + 1;
           state.inhibited = true;
           state.heldSeq = state.seq;
+          state.disarmReqId = parsed.request_id || "";
+          state.disarmEpoch = state.epoch;
+          state.disarmElapsedMs = state.elapsedMs;
+          state.disarmOpId = "ui";
           push();
         }
       });
@@ -393,6 +405,10 @@ test("Disarm stays available and dispatches immediately during delayed re-arm ac
           state.epoch = state.epoch + 1;
           state.inhibited = true;
           state.heldSeq = state.seq;
+          state.disarmReqId = parsed.request_id || "";
+          state.disarmEpoch = state.epoch;
+          state.disarmElapsedMs = state.elapsedMs;
+          state.disarmOpId = "ui";
           push();
         }
       });
@@ -542,6 +558,10 @@ test("Unresolved authority phases persist across re-arm timeout, withheld disarm
           state.epoch = 1;
           state.inhibited = true;
           state.heldSeq = state.seq;
+          state.disarmReqId = parsed.request_id || "";
+          state.disarmEpoch = state.epoch;
+          state.disarmElapsedMs = state.elapsedMs;
+          state.disarmOpId = "ui";
           push();
         }
       });
@@ -997,6 +1017,10 @@ test("Viewport, Diagnostics drawer, header badge, and AuthorityCard stay coheren
             state.inhibited = true;
             state.heldSeq = state.seq;
             state.reqId = state.reqId || "prior-grant";
+            state.disarmReqId = parsed.request_id || "";
+            state.disarmEpoch = state.epoch;
+            state.disarmElapsedMs = state.elapsedMs;
+            state.disarmOpId = "ui";
             state.eventSeq += 1;
             pushFn();
           }, 420);
@@ -1191,6 +1215,10 @@ test("Stale held telemetry preserves best-effort Disarm over connected WebSocket
             state.epoch += 1;
             state.inhibited = true;
             state.heldSeq = state.seq;
+            state.disarmReqId = parsed.request_id || "";
+            state.disarmEpoch = state.epoch;
+            state.disarmElapsedMs = state.elapsedMs;
+            state.disarmOpId = "ui";
             state.eventSeq += 1;
             pausedTelemetry = false;
             pushFn();
@@ -2104,6 +2132,109 @@ test("Connected browser accepts restarted safety_arbiter stream under same boot_
         card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED" &&
         badge === "E2 HELD · E1 REVOKED"
       );
+    }, undefined, { timeout: 4000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("DISARM_PENDING rejects uncorrelated disarm_ack snapshots and confirms only on matching request_id + epoch advance (P1-V33-01)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    bootSession: "0x1A2B3C4D5E6F",
+    arbiterIncarnation: "0x00010000000A3615",
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 1,
+    prevEpoch: 0,
+    revokedEpoch: 0,
+    eventSeq: 5,
+    elapsedMs: 3000,
+    ticks: 100,
+    seq: 80,
+    heldSeq: 50,
+    reqId: "init-rearm",
+    appliedLaserMw: 850,
+    disarmReqId: "stale-old-disarm",
+    disarmEpoch: 1,
+    disarmElapsedMs: 1200,
+    disarmOpId: "old_op",
+  };
+  let capturedDisarmReqId = "";
+  let pushRef = null;
+  let timer = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      pushRef = push;
+      push();
+      timer = setInterval(push, 40);
+      ws.onMessage((raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (handleSyncClock(state, parsed, push)) return;
+          if (parsed.cmd === "disarm") {
+            capturedDisarmReqId = parsed.request_id || "";
+            // Intentionally emit an uncorrelated held snapshot (wrong disarm_ack.request_id!)
+            state.prevEpoch = 1;
+            state.revokedEpoch = 1;
+            state.epoch = 2;
+            state.inhibited = true;
+            state.motionMode = "MOTION_INHIBITED";
+            state.appliedLaserMw = 0;
+            state.disarmReqId = "wrong-uncorrelated-id";
+            state.disarmEpoch = 2;
+            state.disarmElapsedMs = state.elapsedMs;
+            push();
+          }
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED";
+    }, undefined, { timeout: 5000 });
+
+    await page.click('[data-testid="disarm-button"]');
+    await page.waitForTimeout(250);
+
+    // Must remain DISARM_PENDING despite epoch=2 MOTION_INHIBITED snapshot because disarm_ack.request_id mismatched!
+    const phaseMismatch = await page.evaluate(() =>
+      document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase")
+    );
+    assert.equal(phaseMismatch, "DISARM_PENDING");
+    assert.ok(capturedDisarmReqId.length > 0, "UI must stamp request_id on disarm command");
+
+    // Emit matching disarm_ack.request_id -> must transition cleanly to HELD_CONFIRMED
+    state.disarmReqId = capturedDisarmReqId;
+    state.disarmEpoch = 2;
+    state.disarmElapsedMs = state.elapsedMs;
+    if (pushRef) pushRef();
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED";
     }, undefined, { timeout: 4000 });
   } finally {
     if (timer) clearInterval(timer);

@@ -739,7 +739,9 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
     (obj.edu_irq_raised_count !== undefined && !isNonNegInt(obj.edu_irq_raised_count)) ||
     (obj.edu_irq_handled_count !== undefined && !isNonNegInt(obj.edu_irq_handled_count)) ||
     (obj.last_actuated_frame_epoch !== undefined && !isNonNegInt(obj.last_actuated_frame_epoch)) ||
-    (obj.invalid_mode_rejections !== undefined && !isNonNegInt(obj.invalid_mode_rejections))
+    (obj.invalid_mode_rejections !== undefined && !isNonNegInt(obj.invalid_mode_rejections)) ||
+    (obj.arbiter_restarts_count !== undefined && !isNonNegInt(obj.arbiter_restarts_count)) ||
+    (obj.session_witness_persisted !== undefined && typeof obj.session_witness_persisted !== "boolean")
   ) {
     return false;
   }
@@ -784,6 +786,26 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
       return false;
     }
     if (sy.nonce.length === 0 && (sy.elapsed_ms as number) !== 0) {
+      return false;
+    }
+  }
+  if (obj.disarm_ack !== undefined) {
+    if (!obj.disarm_ack || typeof obj.disarm_ack !== "object" || Array.isArray(obj.disarm_ack)) {
+      return false;
+    }
+    const da = obj.disarm_ack as Record<string, unknown>;
+    if (
+      typeof da.request_id !== "string" ||
+      !isNonNegInt(da.epoch) ||
+      !isNonNegInt(da.elapsed_ms) ||
+      typeof da.operator_id !== "string"
+    ) {
+      return false;
+    }
+    if ((da.elapsed_ms as number) > (obj.elapsed_ms as number)) {
+      return false;
+    }
+    if ((da.epoch as number) > (obj.authority_epoch as number)) {
       return false;
     }
   }

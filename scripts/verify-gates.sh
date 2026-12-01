@@ -117,7 +117,14 @@ try:
     sock.sendall(b'{"cmd":"rearm","request_id":"bypass-unfenced"}\n')
     sock.sendall(b'{"cmd":"set_target","x":9.0,"y":1.0,"z":1.0,"expected_epoch":0}\n')
     sock.sendall(
-        f'{{"cmd":"rearm","request_id":"bypass-attempt","expected_epoch":{d0["authority_epoch"]},"expected_boot_session":"{d0["boot_session"]}"}}\n'.encode("utf-8")
+        json.dumps({
+            "cmd": "rearm",
+            "request_id": "bypass-attempt",
+            "operator_id": "verify_host_op",
+            "expected_epoch": d0["authority_epoch"],
+            "expected_boot_session": d0["boot_session"],
+            "expected_incarnation": d0["arbiter_incarnation"],
+        }).encode("utf-8") + b"\n"
     )
     time.sleep(0.25)
     bypass_snap = json.loads(stream.readline())
@@ -132,11 +139,33 @@ try:
 
     host_sess = d0["boot_session"]
     host_ep = d0["authority_epoch"]
-    sock.sendall(f'{{"cmd":"rearm_begin","request_id":"verify-rearm","expected_epoch":{host_ep},"expected_boot_session":"{host_sess}"}}\n'.encode("utf-8"))
+    host_inc = d0["arbiter_incarnation"]
+    sock.sendall(json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-rearm",
+        "operator_id": "verify_host_op",
+        "expected_epoch": host_ep,
+        "expected_boot_session": host_sess,
+        "expected_incarnation": host_inc,
+    }).encode("utf-8") + b"\n")
     time.sleep(1.05)
-    sock.sendall(f'{{"cmd":"rearm","request_id":"verify-rearm","expected_epoch":{host_ep},"expected_boot_session":"{host_sess}"}}\n'.encode("utf-8"))
+    sock.sendall(json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-rearm",
+        "operator_id": "verify_host_op",
+        "expected_epoch": host_ep,
+        "expected_boot_session": host_sess,
+        "expected_incarnation": host_inc,
+    }).encode("utf-8") + b"\n")
     time.sleep(0.2)
-    sock.sendall(f'{{"cmd":"set_planner_mode","mode":"adversarial_shortcut","expected_epoch":{host_ep + 1},"expected_boot_session":"{host_sess}"}}\n'.encode("utf-8"))
+    sock.sendall(json.dumps({
+        "cmd": "set_planner_mode",
+        "mode": "adversarial_shortcut",
+        "operator_id": "verify_host_op",
+        "expected_epoch": host_ep + 1,
+        "expected_boot_session": host_sess,
+        "expected_incarnation": host_inc,
+    }).encode("utf-8") + b"\n")
 
     armed_ok = False
     adv_ok = False
@@ -152,7 +181,7 @@ try:
     check(armed_ok and adv_ok, f"arm={armed_ok} adv={adv_ok} mode={latest.get('motion_mode')} inf={latest.get('infeasible_hold')}")
     check(latest["boundary_breaches_count"] == 0, "Zero breaches invariant failed")
 
-    sock.sendall(b'{"cmd":"disarm"}\n')
+    sock.sendall(b'{"cmd":"disarm","request_id":"verify-host-disarm","operator_id":"verify_host_op"}\n')
     disarmed_ok = False
     for _ in range(30):
         latest = json.loads(stream.readline())
@@ -292,7 +321,7 @@ last_op_hb = [0.0]
 def send_op_heartbeat(force=False):
     now_m = time.monotonic()
     if force or (now_m - last_op_hb[0]) >= 0.45:
-        sock.sendall(b'{"cmd":"operator_heartbeat"}\n')
+        sock.sendall(b'{"cmd":"operator_heartbeat","operator_id":"verify_qnx_op"}\n')
         last_op_hb[0] = now_m
 
 def read_qnx_snap(keep_op_alive=True):
@@ -317,7 +346,7 @@ def read_qnx_snap(keep_op_alive=True):
 
 if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_snap["planner_mode"] != 0):
     if boot_snap["motion_mode"] != "MOTION_INHIBITED":
-        sock.sendall(b'{"cmd":"disarm"}\n')
+        sock.sendall(b'{"cmd":"disarm","request_id":"verify-qnx-init-disarm","operator_id":"verify_qnx_op"}\n')
         disarm_base = None
         for _ in range(45):
             cand = read_qnx_snap()
@@ -330,8 +359,10 @@ if reuse_session and (boot_snap["motion_mode"] != "MOTION_INHIBITED" or boot_sna
         norm_cmd = {
             "cmd": "set_planner_mode",
             "mode": "mlp_resection",
+            "operator_id": "verify_qnx_op",
             "expected_epoch": boot_snap["authority_epoch"],
             "expected_boot_session": boot_session,
+            "expected_incarnation": boot_snap["arbiter_incarnation"],
         }
         sock.sendall((json.dumps(norm_cmd) + "\n").encode("utf-8"))
         normalized_ok = False
@@ -353,14 +384,17 @@ print("[PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FI
 drv_pid_initial = boot_snap["driver_pid"]
 secpol_pre = boot_snap["secpol_denials_count"]
 pre_bypass_epoch = boot_snap["authority_epoch"]
+pre_bypass_inc = boot_snap["arbiter_incarnation"]
 pre_rearm_rej = boot_snap.get("rearm_rejections_count", 0)
 
 sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "qnx-bypass-test",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": pre_bypass_epoch,
         "expected_boot_session": boot_session,
+        "expected_incarnation": pre_bypass_inc,
     }).encode("utf-8") + b"\n"
 )
 time.sleep(0.25)
@@ -377,8 +411,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-1",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": pre_bypass_epoch,
         "expected_boot_session": boot_session,
+        "expected_incarnation": pre_bypass_inc,
     }).encode("utf-8") + b"\n"
 )
 time.sleep(1.05)
@@ -386,8 +422,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-1",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": pre_bypass_epoch,
         "expected_boot_session": boot_session,
+        "expected_incarnation": pre_bypass_inc,
     }).encode("utf-8") + b"\n"
 )
 armed_pre = None
@@ -410,8 +448,10 @@ sock.sendall(
     json.dumps({
         "cmd": "set_planner_mode",
         "mode": "adversarial_shortcut",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": armed_pre["authority_epoch"],
         "expected_boot_session": boot_session,
+        "expected_incarnation": armed_pre["arbiter_incarnation"],
     }).encode("utf-8") + b"\n"
 )
 for _ in range(150):
@@ -464,8 +504,10 @@ sock.sendall(
     json.dumps({
         "cmd": "set_planner_mode",
         "mode": "stale_epoch_replay",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": adv_snap["authority_epoch"],
         "expected_boot_session": boot_session,
+        "expected_incarnation": adv_snap["arbiter_incarnation"],
     }).encode("utf-8") + b"\n"
 )
 for _ in range(120):
@@ -514,8 +556,10 @@ sock.sendall(
     json.dumps({
         "cmd": "set_planner_mode",
         "mode": "mlp_resection",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": post_g4_epoch,
         "expected_boot_session": boot_session,
+        "expected_incarnation": stale_snap["arbiter_incarnation"],
     }).encode("utf-8") + b"\n"
 )
 print(
@@ -543,12 +587,15 @@ for _ in range(45):
 if pre_freeze_snap is None:
     cur_4b_pre = read_qnx_snap()
     cur_4b_pre_ep = cur_4b_pre["authority_epoch"]
+    cur_4b_pre_inc = cur_4b_pre["arbiter_incarnation"]
     sock.sendall(
         json.dumps({
             "cmd": "rearm_begin",
             "request_id": "verify-qnx-1a",
+            "operator_id": "verify_qnx_op",
             "expected_epoch": cur_4b_pre_ep,
             "expected_boot_session": boot_session,
+            "expected_incarnation": cur_4b_pre_inc,
         }).encode("utf-8") + b"\n"
     )
     time.sleep(1.05)
@@ -556,8 +603,10 @@ if pre_freeze_snap is None:
         json.dumps({
             "cmd": "rearm",
             "request_id": "verify-qnx-1a",
+            "operator_id": "verify_qnx_op",
             "expected_epoch": cur_4b_pre_ep,
             "expected_boot_session": boot_session,
+            "expected_incarnation": cur_4b_pre_inc,
         }).encode("utf-8") + b"\n"
     )
     rearm_1a_snap = None
@@ -680,12 +729,15 @@ print(
 )
 
 cur_4b_ep = lease_snap["authority_epoch"]
+cur_4b_inc = lease_snap["arbiter_incarnation"]
 sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-1b",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": cur_4b_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": cur_4b_inc,
     }).encode("utf-8") + b"\n"
 )
 time.sleep(1.05)
@@ -693,8 +745,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-1b",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": cur_4b_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": cur_4b_inc,
     }).encode("utf-8") + b"\n"
 )
 post_4b_rearm = None
@@ -727,22 +781,27 @@ check(held_snap["applied_laser_mw"] == 0 and held_snap["laser_latched_off"] is T
 check(held_snap["lost_encoder_steps"] == 0 and held_snap["ckpt_crc_valid"], "Gate 5 checkpoint integrity failed")
 
 g5_ep = held_snap["authority_epoch"]
+g5_inc = held_snap["arbiter_incarnation"]
 sock.sendall(
     json.dumps({
         "cmd": "set_target",
         "x": 0,
         "y": 6.5,
         "z": 0,
+        "operator_id": "verify_qnx_op",
         "expected_epoch": g5_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": g5_inc,
     }).encode("utf-8") + b"\n"
 )
 sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-2",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": g5_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": g5_inc,
     }).encode("utf-8") + b"\n"
 )
 time.sleep(1.05)
@@ -750,8 +809,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-2",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": g5_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": g5_inc,
     }).encode("utf-8") + b"\n"
 )
 rearm_ok = False
@@ -872,12 +933,15 @@ print(
 # Probe 0: live_qnx_operator_lease (active 30 Hz DCMD_AEGIS_SNAPSHOT polling with ZERO operator_heartbeat expires >1.5s OP_LINK_LOST hold)
 op_lease_pre = read_qnx_snap(keep_op_alive=False)
 cur_op_ep = int(op_lease_pre["authority_epoch"])
+cur_op_inc = str(op_lease_pre["arbiter_incarnation"])
 sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-op-lease",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": cur_op_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": cur_op_inc,
     }).encode("utf-8") + b"\n"
 )
 time.sleep(1.05)
@@ -885,8 +949,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-op-lease",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": cur_op_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": cur_op_inc,
     }).encode("utf-8") + b"\n"
 )
 op_armed_snap = None
@@ -941,8 +1007,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-conn-replace",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": int(op_hold_snap["authority_epoch"]),
         "expected_boot_session": boot_session,
+        "expected_incarnation": str(op_hold_snap["arbiter_incarnation"]),
     }).encode("utf-8") + b"\n"
 )
 time.sleep(0.15)
@@ -959,8 +1027,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-conn-replace",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": rep_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": str(pre_rep_snap["arbiter_incarnation"]),
     }).encode("utf-8") + b"\n"
 )
 rep_post_snap = None
@@ -993,8 +1063,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-arb-pre",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": int(rep_post_snap["authority_epoch"]),
         "expected_boot_session": boot_session,
+        "expected_incarnation": str(rep_post_snap["arbiter_incarnation"]),
     }).encode("utf-8") + b"\n"
 )
 time.sleep(1.05)
@@ -1002,8 +1074,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-arb-pre",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": int(rep_post_snap["authority_epoch"]),
         "expected_boot_session": boot_session,
+        "expected_incarnation": str(rep_post_snap["arbiter_incarnation"]),
     }).encode("utf-8") + b"\n"
 )
 arb_pre_snap = None
@@ -1052,8 +1126,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-arb-stale",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": pre_arb_epoch,
         "expected_boot_session": boot_session,
+        "expected_incarnation": pre_inc,
     }).encode("utf-8") + b"\n"
 )
 arb_stale_snap = None
@@ -1067,8 +1143,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-arb-post",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": restored_epoch,
         "expected_boot_session": boot_session,
+        "expected_incarnation": restored_inc,
     }).encode("utf-8") + b"\n"
 )
 time.sleep(1.05)
@@ -1076,8 +1154,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-arb-post",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": restored_epoch,
         "expected_boot_session": boot_session,
+        "expected_incarnation": restored_inc,
     }).encode("utf-8") + b"\n"
 )
 resumed_snap = None
@@ -1114,7 +1194,7 @@ print(
 pre_reset_min_h = float(resumed_snap["min_cbf_h_mm"])
 pre_reset_min_clr = float(resumed_snap["min_clearance_mm"])
 pre_reset_ev_seq = int(resumed_snap["event_seq"])
-sock.sendall(b'{"cmd":"reset_demo"}\n')
+sock.sendall(b'{"cmd":"reset_demo","operator_id":"verify_qnx_op"}\n')
 reset_snap = None
 for _ in range(45):
     snap = read_qnx_snap(keep_op_alive=False)
@@ -1152,6 +1232,7 @@ print(
 )
 
 pre_fence_ep = int(reset_snap["authority_epoch"])
+pre_fence_inc = str(reset_snap["arbiter_incarnation"])
 pre_fence_rej = int(reset_snap.get("rearm_rejections_count", 0))
 pre_fence_tgt = [float(v) for v in reset_snap["intent_target_mm"]]
 check(pre_fence_ep > 0, f"Expected positive post-reset authority_epoch before fence check, got {pre_fence_ep}")
@@ -1176,8 +1257,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "qnx-fence-missing",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": pre_fence_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": pre_fence_inc,
     }).encode("utf-8") + b"\n"
 )
 miss_followup_snap = None
@@ -1214,8 +1297,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "qnx-fence-partial",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": pre_fence_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": pre_fence_inc,
     }).encode("utf-8") + b"\n"
 )
 part_followup_snap = None
@@ -1229,7 +1314,7 @@ part_rej_after = int(part_followup_snap["rearm_rejections_count"])
 
 # Probe 3: stale_epoch (full fence format with stale expected_epoch=0)
 sock.sendall(
-    f'{{ "cmd" : "rearm_begin" , "request_id" : "qnx-fence-stale-ep" , "expected_epoch" : 0 , "expected_boot_session" : "{boot_session}" }}\n'.encode("utf-8")
+    f'{{ "cmd" : "rearm_begin" , "request_id" : "qnx-fence-stale-ep" , "operator_id" : "verify_qnx_op" , "expected_epoch" : 0 , "expected_boot_session" : "{boot_session}" , "expected_incarnation" : "{pre_fence_inc}" }}\n'.encode("utf-8")
 )
 stale_ep_snap = None
 stale_ev_seq = 0
@@ -1251,8 +1336,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "qnx-fence-wrong-sess",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": pre_fence_ep,
         "expected_boot_session": wrong_sess,
+        "expected_incarnation": pre_fence_inc,
     }).encode("utf-8") + b"\n"
 )
 wrong_sess_snap = None
@@ -1423,12 +1510,15 @@ def resolve_gw_pid_excluding(excluded_pids, timeout_s=6.0):
 # Probe 0d: live_qnx_gw_restart_rearm (killing telemetry_gw revokes armed authority on /dev/aegis/operator close + blocks cross-restart rearm completion)
 gw_base_snap = read_qnx_snap(keep_op_alive=False)
 gw_arm_ep = int(gw_base_snap["authority_epoch"])
+gw_arm_inc = str(gw_base_snap["arbiter_incarnation"])
 sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-gw-arm",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": gw_arm_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": gw_arm_inc,
     }).encode("utf-8") + b"\n"
 )
 time.sleep(1.05)
@@ -1436,8 +1526,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-gw-arm",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": gw_arm_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": gw_arm_inc,
     }).encode("utf-8") + b"\n"
 )
 gw_armed_snap = None
@@ -1479,8 +1571,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm_begin",
         "request_id": "verify-qnx-gw-restart",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": close_rev_ep,
         "expected_boot_session": boot_session,
+        "expected_incarnation": str(close_revoke_snap["arbiter_incarnation"]),
     }).encode("utf-8") + b"\n"
 )
 time.sleep(0.15)
@@ -1496,8 +1590,10 @@ sock.sendall(
     json.dumps({
         "cmd": "rearm",
         "request_id": "verify-qnx-gw-restart",
+        "operator_id": "verify_qnx_op",
         "expected_epoch": gw_cross_ep_before,
         "expected_boot_session": boot_session,
+        "expected_incarnation": str(pre_cross_snap["arbiter_incarnation"]),
     }).encode("utf-8") + b"\n"
 )
 gw_cross_snap = None
@@ -1570,12 +1666,50 @@ sim_arb_after = int(sim_post["arbiter_pid"])
 sim_drv_after = int(sim_post["driver_pid"])
 sim_inc_after = str(sim_post["arbiter_incarnation"])
 sim_ep_after = int(sim_post["authority_epoch"])
-fds_out = run_cmd(f"pidin -p {sim_drv_after} fds", 1.0)
-check(len(fds_out.strip()) > 0, f"live_qnx_simultaneous_restart pidin fds returned empty for pid={sim_drv_after}")
+
+fd_forbid = {
+    "supervisor_d": ("/dev/aegis/operator", "/dev/aegis/stage_hw", "/dev/aegis/intent", "/dev/aegis/telemetry"),
+    "drv_pci_stage": ("/dev/aegis/operator", "/dev/aegis/intent", "/dev/aegis/telemetry", ":8080"),
+    "safety_arbiter": (":8080",),
+    "ai_planner": ("/dev/aegis/operator", "/dev/aegis/stage_hw", "/dev/aegis/telemetry", ":8080"),
+    "telemetry_gw": ("/dev/aegis/stage_hw", "/dev/aegis/intent"),
+}
+fd_audit_procs = []
 drv_fd_leaks = 0
-if "/dev/aegis/operator" in fds_out or "/dev/aegis/intent" in fds_out:
-    drv_fd_leaks += 1
-check(drv_fd_leaks == 0, f"live_qnx_simultaneous_restart detected leaked arbiter FDs on drv pid={sim_drv_after}:\n{fds_out}")
+total_fd_leaks = 0
+for proc_name in ("supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner", "telemetry_gw"):
+    p_out = run_cmd(f"pidin -F '%a %N' | grep {proc_name}", 0.7)
+    p_matches = [int(m.group(1)) for m in re.finditer(rf"(?m)^\s*(\d+)\b.*\b(?:[^\s/]*/)?{proc_name}\b", p_out)]
+    check(len(p_matches) >= 1, f"live_qnx_5proc_fd_audit: could not resolve PID for {proc_name}:\n{p_out}")
+    p_pid = p_matches[-1]
+    fds_raw = run_cmd(f"pidin -p {p_pid} fds; echo PIDIN_FDS_RC=$?", 1.0)
+    check("PIDIN_FDS_RC=0" in fds_raw, f"live_qnx_5proc_fd_audit: pidin -p {p_pid} fds failed for {proc_name}:\n{fds_raw}")
+    fd_lines = [
+        ln for ln in fds_raw.splitlines()
+        if ln.strip()
+        and "PIDIN_FDS_RC=" not in ln
+        and "pidin -p" not in ln
+        and not re.match(r"^\s*pid\s+tid\b", ln, re.I)
+        and ln.strip() != "#"
+    ]
+    check(len(fd_lines) >= 3, f"live_qnx_5proc_fd_audit: expected >=3 FD entries for {proc_name} pid={p_pid}, got:\n{fds_raw}")
+    p_leaks = 0
+    for forbidden in fd_forbid[proc_name]:
+        if any(forbidden in ln for ln in fd_lines):
+            p_leaks += 1
+    if proc_name == "drv_pci_stage":
+        drv_fd_leaks = p_leaks
+    total_fd_leaks += p_leaks
+    check(p_leaks == 0, f"live_qnx_5proc_fd_audit: forbidden FD(s) found on {proc_name} pid={p_pid}:\n{fds_raw}")
+    fd_audit_procs.append({
+        "process": proc_name,
+        "pid": p_pid,
+        "rc": 0,
+        "entries": len(fd_lines),
+        "leaks": p_leaks,
+    })
+
+fd_audit_details = ",".join(f"{p['process']}:{p['pid']}:{p['entries']}" for p in fd_audit_procs)
 simultaneous_restart_probe = {
     "arbiter_pid_before": sim_arb_before,
     "arbiter_pid_after": sim_arb_after,
@@ -1586,12 +1720,357 @@ simultaneous_restart_probe = {
     "epoch_before": sim_ep_before,
     "epoch_after": sim_ep_after,
     "drv_fd_leaks": drv_fd_leaks,
+    "fd_audit": {
+        "processes": fd_audit_procs,
+        "total_leaks": total_fd_leaks,
+    },
     "breaches": 0,
 }
 print(
     f"[PASS] live_qnx_simultaneous_restart: arb_pid={sim_arb_before}->{sim_arb_after} "
     f"drv_pid={sim_drv_before}->{sim_drv_after} epoch={sim_ep_before}->{sim_ep_after} "
     f"inc_changed=true drv_fd_leaks=0 breaches=0"
+)
+print(f"[PASS] live_qnx_5proc_fd_audit: processes=5 total_leaks=0 details={fd_audit_details}")
+
+# Probe 0f: live_qnx_owner_immutability (rogue operator_id blocked while armed; owner disarm_ack correlates request_id + epoch)
+own_pre = reconnect_qnx_sock(timeout_s=4.0)
+own_pre_ep = int(own_pre["authority_epoch"])
+own_pre_inc = str(own_pre["arbiter_incarnation"])
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-owner-arm",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": own_pre_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": own_pre_inc,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(1.05)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-owner-arm",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": own_pre_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": own_pre_inc,
+    }).encode("utf-8") + b"\n"
+)
+own_armed = None
+for _ in range(120):
+    snap = read_qnx_snap(keep_op_alive=True)
+    if (
+        snap["receipt"].get("request_id") == "verify-qnx-owner-arm"
+        and snap["motion_mode"] != "MOTION_INHIBITED"
+    ):
+        own_armed = snap
+        break
+check(own_armed is not None, "live_qnx_owner_immutability: failed to arm verify_qnx_op")
+own_ep = int(own_armed["authority_epoch"])
+own_inc = str(own_armed["arbiter_incarnation"])
+own_tgt = [float(v) for v in own_armed["intent_target_mm"]]
+own_mode = int(own_armed["planner_mode"])
+own_denials_before = int(own_armed["arbiter_role_denials_count"])
+own_ev_seq = int(own_armed["event_seq"])
+
+for rogue_payload in (
+    {
+        "cmd": "set_target",
+        "x": 11.0,
+        "y": -7.0,
+        "z": 4.0,
+        "operator_id": "rogue_op_2",
+        "expected_epoch": own_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": own_inc,
+    },
+    {
+        "cmd": "set_planner_mode",
+        "mode": "adversarial_shortcut",
+        "operator_id": "rogue_op_2",
+        "expected_epoch": own_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": own_inc,
+    },
+    {
+        "cmd": "freeze_planner",
+        "operator_id": "rogue_op_2",
+    },
+):
+    sock.sendall((json.dumps(rogue_payload) + "\n").encode("utf-8"))
+
+own_after = None
+own_denied_cnt = 0
+for _ in range(90):
+    snap = read_qnx_snap(keep_op_alive=True)
+    denied_evs = [
+        ev for ev in snap.get("events", [])
+        if int(ev.get("seq", 0)) > own_ev_seq and ev.get("event") == "OP_OWNER_DENIED"
+    ]
+    if int(snap.get("arbiter_role_denials_count", 0)) >= own_denials_before + 3 and len(denied_evs) >= 3:
+        own_after = snap
+        own_denied_cnt = len(denied_evs)
+        break
+check(own_after is not None, "live_qnx_owner_immutability: expected >=3 OP_OWNER_DENIED rejections for rogue_op_2")
+check(int(own_after["authority_epoch"]) == own_ep, "live_qnx_owner_immutability: rogue commands mutated authority_epoch")
+check(own_after["motion_mode"] != "MOTION_INHIBITED", "live_qnx_owner_immutability: rogue commands disrupted active authority")
+own_after_tgt = [float(v) for v in own_after["intent_target_mm"]]
+check(all(abs(own_after_tgt[i] - own_tgt[i]) < 1e-6 for i in range(3)), f"live_qnx_owner_immutability: target mutated {own_tgt} -> {own_after_tgt}")
+check(int(own_after["planner_mode"]) == own_mode, f"live_qnx_owner_immutability: planner_mode mutated {own_mode} -> {own_after['planner_mode']}")
+check(own_after.get("planner_frozen") is False, "live_qnx_owner_immutability: rogue freeze_planner froze planner")
+
+sock.sendall(b'{"cmd":"disarm","request_id":"verify-qnx-owner-disarm","operator_id":"verify_qnx_op"}\n')
+own_disarm_snap = None
+for _ in range(60):
+    snap = read_qnx_snap(keep_op_alive=False)
+    dack = snap.get("disarm_ack") or {}
+    if (
+        snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap["applied_laser_mw"]) == 0
+        and snap.get("actuator_output_confirmed") is True
+        and dack.get("request_id") == "verify-qnx-owner-disarm"
+        and dack.get("operator_id") == "verify_qnx_op"
+        and int(dack.get("epoch", 0)) == own_ep + 1
+    ):
+        own_disarm_snap = snap
+        break
+check(own_disarm_snap is not None, "live_qnx_owner_immutability: disarm did not return matching disarm_ack")
+own_denials_after = int(own_after["arbiter_role_denials_count"])
+owner_immutability_probe = {
+    "owner_id": "verify_qnx_op",
+    "rogue_id": "rogue_op_2",
+    "epoch": own_ep,
+    "denials_before": own_denials_before,
+    "denials_after": own_denials_after,
+    "op_owner_denied_events": own_denied_cnt,
+    "target_unchanged": True,
+    "mode_unchanged": True,
+    "freeze_blocked": True,
+    "disarm_ack_request_id": "verify-qnx-owner-disarm",
+    "disarm_ack_operator_id": "verify_qnx_op",
+    "disarm_ack_epoch": int(own_disarm_snap["disarm_ack"]["epoch"]),
+}
+print(
+    f"[PASS] live_qnx_owner_immutability: owner=verify_qnx_op rogue=rogue_op_2 epoch={own_ep} "
+    f"denials={own_denials_before}->{own_denials_after} "
+    f"disarm_ack_req=verify-qnx-owner-disarm disarm_ack_ep={own_disarm_snap['disarm_ack']['epoch']}"
+)
+
+# Probe 0g: live_qnx_planner_restart (kill -9 ai_planner while armed -> PLANNER_RESTARTED hold + seq reset + non-starvation rearm)
+pl_arm_ep = int(own_disarm_snap["authority_epoch"])
+pl_arm_inc = str(own_disarm_snap["arbiter_incarnation"])
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-pl-arm",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": pl_arm_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": pl_arm_inc,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(1.05)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-pl-arm",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": pl_arm_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": pl_arm_inc,
+    }).encode("utf-8") + b"\n"
+)
+pl_pre_snap = None
+for _ in range(120):
+    snap = read_qnx_snap(keep_op_alive=True)
+    if (
+        snap["receipt"].get("request_id") == "verify-qnx-pl-arm"
+        and snap["motion_mode"] != "MOTION_INHIBITED"
+        and int(snap.get("last_actuated_seq", 0)) >= 2
+    ):
+        pl_pre_snap = snap
+        break
+check(pl_pre_snap is not None, "live_qnx_planner_restart: failed to arm and observe last_actuated_seq >= 2")
+pl_pid_before = int(pl_pre_snap["planner_pid"])
+pl_ep_before = int(pl_pre_snap["authority_epoch"])
+pl_seq_before = int(pl_pre_snap["last_actuated_seq"])
+pl_ev_seq = int(pl_pre_snap["event_seq"])
+kill_pl_out = run_cmd(f"kill -9 {pl_pid_before}; echo KILL_PL_RC=$?", 0.6)
+check("KILL_PL_RC=0" in kill_pl_out, f"live_qnx_planner_restart kill -9 failed:\n{kill_pl_out}")
+
+pl_hold_snap = None
+for _ in range(120):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if (
+        int(snap.get("planner_pid", 0)) > 0
+        and int(snap["planner_pid"]) != pl_pid_before
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap["applied_laser_mw"]) == 0
+        and int(snap["authority_epoch"]) >= pl_ep_before + 1
+        and int(snap.get("revoked_epoch", 0)) == pl_ep_before
+        and int(snap["last_actuated_seq"]) == 0
+        and any(ev.get("event") == "PLANNER_RESTARTED" and int(ev.get("seq", 0)) > pl_ev_seq for ev in snap.get("events", []))
+    ):
+        pl_hold_snap = snap
+        break
+check(pl_hold_snap is not None, "live_qnx_planner_restart: respawned ai_planner did not trigger PLANNER_RESTARTED hold with last_actuated_seq=0")
+pl_pid_after = int(pl_hold_snap["planner_pid"])
+pl_hold_ep = int(pl_hold_snap["authority_epoch"])
+pl_hold_inc = str(pl_hold_snap["arbiter_incarnation"])
+
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-pl-post",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": pl_hold_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": pl_hold_inc,
+    }).encode("utf-8") + b"\n"
+)
+time.sleep(1.05)
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm",
+        "request_id": "verify-qnx-pl-post",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": pl_hold_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": pl_hold_inc,
+    }).encode("utf-8") + b"\n"
+)
+pl_resumed_snap = None
+for _ in range(120):
+    snap = read_qnx_snap(keep_op_alive=True)
+    if (
+        snap["receipt"].get("request_id") == "verify-qnx-pl-post"
+        and snap["motion_mode"] != "MOTION_INHIBITED"
+        and int(snap.get("last_actuated_seq", 0)) >= 1
+    ):
+        pl_resumed_snap = snap
+        break
+check(pl_resumed_snap is not None and int(pl_resumed_snap["boundary_breaches_count"]) == 0, "live_qnx_planner_restart: post-respawn rearm starved or breached")
+planner_restart_probe = {
+    "planner_pid_before": pl_pid_before,
+    "planner_pid_after": pl_pid_after,
+    "epoch_before": pl_ep_before,
+    "revoked_hold_epoch": pl_hold_ep,
+    "resumed_epoch": int(pl_resumed_snap["authority_epoch"]),
+    "pre_seq": pl_seq_before,
+    "held_seq": int(pl_hold_snap["last_actuated_seq"]),
+    "resumed_seq": int(pl_resumed_snap["last_actuated_seq"]),
+    "event": "PLANNER_RESTARTED",
+    "breaches": int(pl_resumed_snap["boundary_breaches_count"]),
+}
+print(
+    f"[PASS] live_qnx_planner_restart: planner_pid={pl_pid_before}->{pl_pid_after} "
+    f"epoch={pl_ep_before}->{pl_hold_ep}->{pl_resumed_snap['authority_epoch']} "
+    f"pre_seq={pl_seq_before} held_seq=0 resumed_seq={pl_resumed_snap['last_actuated_seq']} breaches=0"
+)
+
+# Probe 0h: live_qnx_compounded_epoch_hwm (/aegis_arbiter_shm persists compounded HWM epoch across offline disarms & arbiter restart)
+check(pl_resumed_snap.get("session_witness_persisted") is True, "live_qnx_compounded_epoch_hwm: expected session_witness_persisted=true")
+hwm_restarts_before = int(pl_resumed_snap["arbiter_restarts_count"])
+hwm_min_clr_before = float(pl_resumed_snap["min_clearance_mm"])
+hwm_min_h_before = float(pl_resumed_snap["min_cbf_h_mm"])
+sock.sendall(b'{"cmd":"disarm","request_id":"verify-qnx-hwm-d1","operator_id":"verify_qnx_op"}\n')
+hwm_d1_snap = None
+for _ in range(60):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if (
+        snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap["applied_laser_mw"]) == 0
+        and (snap.get("disarm_ack") or {}).get("request_id") == "verify-qnx-hwm-d1"
+    ):
+        hwm_d1_snap = snap
+        break
+check(hwm_d1_snap is not None, "live_qnx_compounded_epoch_hwm: disarm #1 ack missing")
+hwm_d1_ep = int(hwm_d1_snap["authority_epoch"])
+
+sock.sendall(b'{"cmd":"disarm","request_id":"verify-qnx-hwm-d2","operator_id":"verify_qnx_op"}\n')
+hwm_d2_snap = None
+for _ in range(60):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if (
+        snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap["applied_laser_mw"]) == 0
+        and int(snap["authority_epoch"]) >= hwm_d1_ep + 1
+        and (snap.get("disarm_ack") or {}).get("request_id") == "verify-qnx-hwm-d2"
+    ):
+        hwm_d2_snap = snap
+        break
+check(hwm_d2_snap is not None, "live_qnx_compounded_epoch_hwm: disarm #2 offline epoch advance missing")
+hwm_d2_ep = int(hwm_d2_snap["authority_epoch"])
+hwm_arb_before = int(hwm_d2_snap["arbiter_pid"])
+hwm_inc_before = str(hwm_d2_snap["arbiter_incarnation"])
+
+kill_hwm_out = run_cmd(f"kill -9 {hwm_arb_before}; echo KILL_HWM_RC=$?", 0.6)
+check("KILL_HWM_RC=0" in kill_hwm_out, f"live_qnx_compounded_epoch_hwm kill -9 failed:\n{kill_hwm_out}")
+hwm_post_snap = None
+for _ in range(120):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if (
+        int(snap["arbiter_pid"]) != hwm_arb_before
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap["applied_laser_mw"]) == 0
+        and snap.get("actuator_output_confirmed") is True
+        and snap.get("session_witness_persisted") is True
+        and str(snap.get("arbiter_incarnation", "")) != hwm_inc_before
+        and any(ev.get("event") == "ARBITER_RESTORED" for ev in snap.get("events", []))
+    ):
+        hwm_post_snap = snap
+        break
+check(hwm_post_snap is not None, "live_qnx_compounded_epoch_hwm: respawned arbiter did not publish ARBITER_RESTORED with session_witness_persisted=true")
+hwm_arb_after = int(hwm_post_snap["arbiter_pid"])
+hwm_restarts_after = int(hwm_post_snap["arbiter_restarts_count"])
+hwm_restored_ep = int(hwm_post_snap["authority_epoch"])
+check(hwm_restarts_after >= hwm_restarts_before + 1, f"live_qnx_compounded_epoch_hwm: arbiter_restarts_count did not increment {hwm_restarts_before}->{hwm_restarts_after}")
+check(hwm_restored_ep >= hwm_d2_ep + 1, f"live_qnx_compounded_epoch_hwm: compounded HWM epoch rolled back {hwm_d2_ep}->{hwm_restored_ep}")
+check(float(hwm_post_snap["min_clearance_mm"]) <= hwm_min_clr_before + 1e-6, "live_qnx_compounded_epoch_hwm: min_clearance_mm erased across arbiter restart")
+check(float(hwm_post_snap["min_cbf_h_mm"]) <= hwm_min_h_before + 1e-6, "live_qnx_compounded_epoch_hwm: min_cbf_h_mm erased across arbiter restart")
+check(int(hwm_post_snap["boundary_breaches_count"]) == 0, f"live_qnx_compounded_epoch_hwm: breach={hwm_post_snap['boundary_breaches_count']}")
+
+hwm_stale_rej_pre = int(hwm_post_snap.get("rearm_rejections_count", 0))
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-hwm-stale",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": hwm_d2_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": hwm_inc_before,
+    }).encode("utf-8") + b"\n"
+)
+hwm_stale_snap = None
+for _ in range(45):
+    snap = read_qnx_snap(keep_op_alive=False)
+    if int(snap.get("rearm_rejections_count", 0)) > hwm_stale_rej_pre:
+        hwm_stale_snap = snap
+        break
+check(hwm_stale_snap is not None and hwm_stale_snap["motion_mode"] == "MOTION_INHIBITED", "live_qnx_compounded_epoch_hwm: pre-crash fence was not rejected")
+
+compounded_epoch_hwm_probe = {
+    "arbiter_pid_before": hwm_arb_before,
+    "arbiter_pid_after": hwm_arb_after,
+    "restarts_before": hwm_restarts_before,
+    "restarts_after": hwm_restarts_after,
+    "disarm1_epoch": hwm_d1_ep,
+    "disarm2_epoch": hwm_d2_ep,
+    "restored_epoch": hwm_restored_ep,
+    "session_witness_persisted": True,
+    "incarnation_changed": True,
+    "stale_fence_rejected": True,
+    "min_clearance_preserved": True,
+    "min_cbf_h_preserved": True,
+    "breaches": 0,
+}
+print(
+    f"[PASS] live_qnx_compounded_epoch_hwm: arb_pid={hwm_arb_before}->{hwm_arb_after} "
+    f"restarts={hwm_restarts_before}->{hwm_restarts_after} "
+    f"epoch={hwm_d1_ep}->{hwm_d2_ep}->{hwm_restored_ep} "
+    f"witness_persisted=true stale_rejected=true breaches=0"
 )
 
 if json_out:
@@ -1649,6 +2128,9 @@ if json_out:
         "gw_restart_probe": gw_restart_probe,
         "simultaneous_restart_probe": simultaneous_restart_probe,
         "authority_fence_probes": authority_fence_probes,
+        "owner_immutability_probe": owner_immutability_probe,
+        "planner_restart_probe": planner_restart_probe,
+        "compounded_epoch_hwm_probe": compounded_epoch_hwm_probe,
         "gate7b_probes": [probe_standard, probe_reserved],
         "all_gates_passed": True,
     }

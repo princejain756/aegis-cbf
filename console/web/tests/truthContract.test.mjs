@@ -903,4 +903,73 @@ test("buildTelemetryStreamKey and updateSourceFreshness reset clock anchor and c
   );
   assert.equal(sf.challengeVerified, true);
   assert.equal(sf.sourceSynced, true);
+
+  // Validate V34 disarm_ack & persistent witness contract checks
+  const baseValidPkt = {
+    schema: 2,
+    boot_session: "0x1A2B",
+    arbiter_incarnation: "0x00020000000A3615",
+    arbiter_restarts_count: 1,
+    session_witness_persisted: true,
+    elapsed_ms: 500,
+    authority_epoch: 2,
+    revoked_epoch: 1,
+    event_seq: 4,
+    total_control_ticks: 20,
+    lease_remaining_ms: 0,
+    boundary_breaches_count: 0,
+    cbf_projections_count: 3,
+    driver_recoveries_count: 0,
+    secpol_denials_count: 0,
+    rearm_rejections_count: 0,
+    lost_encoder_steps: 0,
+    last_planner_seq: 1,
+    last_actuated_seq: 1,
+    ckpt_generation: 2,
+    applied_laser_mw: 0,
+    carotid_radius_mm: 3.1,
+    signed_dist_mm: 3.2,
+    tip_clearance_mm: 3.2,
+    shaft_clearance_mm: 3.5,
+    cbf_h_mm: 1.2,
+    min_cbf_h_mm: 1.1,
+    cbf_psi: 0.4,
+    tip_pos_mm: [0, 5, 0],
+    wall_witness_mm: [0, 2, 0],
+    intent_target_mm: [1, 1, 0],
+    raw_vel_mm_s: [0, 0, 0],
+    safe_vel_mm_s: [0, 0, 0],
+    motion_mode: "MOTION_INHIBITED",
+    driver_online: true,
+    actuator_output_confirmed: true,
+    laser_latched_off: true,
+    rearm_eligible: true,
+    cbf_active: false,
+    infeasible_hold: false,
+    planner_frozen: false,
+    ckpt_crc_valid: true,
+    edu_irq_attached: true,
+    receipt: { request_id: "", prev_epoch: 0, new_epoch: 0, elapsed_ms: 0 },
+    disarm_ack: { request_id: "disarm-v34", epoch: 2, elapsed_ms: 480, operator_id: "op_1" },
+    events: [],
+  };
+  assert.equal(tc.isValidTelemetryPacket(baseValidPkt), true);
+  assert.equal(
+    tc.isValidTelemetryPacket({
+      ...baseValidPkt,
+      disarm_ack: { ...baseValidPkt.disarm_ack, elapsed_ms: 999 },
+    }),
+    false
+  );
+  assert.equal(
+    tc.isValidTelemetryPacket({
+      ...baseValidPkt,
+      disarm_ack: { ...baseValidPkt.disarm_ack, epoch: 99 },
+    }),
+    false
+  );
+  assert.equal(
+    tc.isValidTelemetryPacket({ ...baseValidPkt, session_witness_persisted: "yes" }),
+    false
+  );
 });

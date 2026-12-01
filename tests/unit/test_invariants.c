@@ -556,68 +556,76 @@ static void test_continuous_swept_clearance_dense_audit(void) {
 static void test_canonical_command_parser_differential(void) {
     aegis_parsed_cmd_t a, b;
 
-    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\"}", false, &a));
-    assert(aegis_parse_operator_cmd_json(" { \t\"cmd\"\n : \"disarm\"\r } ", false, &b));
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"operator_id\":\"op_1\"}", false, &a));
+    assert(aegis_parse_operator_cmd_json(" { \"operator_id\" : \"op_1\" , \t\"cmd\"\n : \"disarm\"\r } ", false, &b));
     assert(a.kind == AEGIS_CMD_DISARM && memcmp(&a, &b, sizeof(a)) == 0);
     assert(aegis_validate_parsed_cmd(&a, false));
     assert(!aegis_validate_parsed_cmd(&a, true));
 
-    assert(aegis_parse_operator_cmd_json(
-        "{\"cmd\":\"set_target\",\"x\":1.5,\"y\":-2.25,\"z\":0.5,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
-        false, &a));
-    assert(aegis_parse_operator_cmd_json(
-        " { \"expected_boot_session\" : \"0x1AC4D78F6EF27\" , \"z\" : 5.0e-1 , \"cmd\" : \"set_target\" , \"y\" : -2.25 , \"expected_epoch\" : 4 , \"x\" : 1.5 } ",
-        false, &b));
-    assert(a.kind == AEGIS_CMD_SET_TARGET && memcmp(&a, &b, sizeof(a)) == 0);
-    assert(aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u));
-    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 5u));
-    assert(!aegis_cmd_matches_fence(&a, 0x2ULL, 4u));
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"request_id\":\"disarm-op-9\",\"operator_id\":\"op_1\"}", false, &a));
+    assert(a.kind == AEGIS_CMD_DISARM && strcmp(a.request_id, "disarm-op-9") == 0);
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"request_id\":\"bad req;id\",\"operator_id\":\"op_1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\"}", false, &a));
 
     assert(aegis_parse_operator_cmd_json(
-        "{\"cmd\":\"rearm\",\"request_id\":\"op-12\",\"expected_epoch\":2,\"expected_boot_session\":\"0xABCDEF\"}",
+        "{\"cmd\":\"set_target\",\"x\":1.5,\"y\":-2.25,\"z\":0.5,\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}",
         false, &a));
     assert(aegis_parse_operator_cmd_json(
-        "\t{\"request_id\"\t:\t\"op-12\",\n\"expected_epoch\" : 2 , \"cmd\" : \"rearm\" , \"expected_boot_session\" : \"0xABCDEF\"}\n",
+        " { \"expected_incarnation\" : \"0xA3615\" , \"expected_boot_session\" : \"0x1AC4D78F6EF27\" , \"z\" : 5.0e-1 , \"cmd\" : \"set_target\" , \"operator_id\" : \"op_1\" , \"y\" : -2.25 , \"expected_epoch\" : 4 , \"x\" : 1.5 } ",
+        false, &b));
+    assert(a.kind == AEGIS_CMD_SET_TARGET && memcmp(&a, &b, sizeof(a)) == 0);
+    assert(aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u, 0xA3615ULL));
+    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 5u, 0xA3615ULL));
+    assert(!aegis_cmd_matches_fence(&a, 0x2ULL, 4u, 0xA3615ULL));
+    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u, 0xB9999ULL));
+
+    assert(aegis_parse_operator_cmd_json(
+        "{\"cmd\":\"rearm\",\"request_id\":\"op-12\",\"operator_id\":\"op_1\",\"expected_epoch\":2,\"expected_boot_session\":\"0xABCDEF\",\"expected_incarnation\":\"0xA3615\"}",
+        false, &a));
+    assert(aegis_parse_operator_cmd_json(
+        "\t{\"request_id\"\t:\t\"op-12\",\n\"expected_epoch\" : 2 , \"cmd\" : \"rearm\" , \"expected_incarnation\" : \"0xA3615\" , \"operator_id\" : \"op_1\" , \"expected_boot_session\" : \"0xABCDEF\"}\n",
         false, &b));
     assert(a.kind == AEGIS_CMD_REARM && memcmp(&a, &b, sizeof(a)) == 0);
 
     assert(aegis_parse_operator_cmd_json(
-        "{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
+        "{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}",
         false, &a));
     assert(aegis_parse_operator_cmd_json(
-        "{\"mode\":\"adversarial_shortcut\",\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"mode_id\":1,\"cmd\":\"set_planner_mode\",\"expected_epoch\":4}",
+        "{\"mode\":\"adversarial_shortcut\",\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\",\"operator_id\":\"op_1\",\"mode_id\":1,\"cmd\":\"set_planner_mode\",\"expected_epoch\":4}",
         false, &b));
     assert(a.kind == AEGIS_CMD_SET_PLANNER_MODE && memcmp(&a, &b, sizeof(a)) == 0);
-    assert(aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u));
-    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 5u));
+    assert(aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u, 0xA3615ULL));
+    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 5u, 0xA3615ULL));
+    assert(!aegis_cmd_matches_fence(&a, 0x1AC4D78F6EF27ULL, 4u, 0x1ULL));
 
     assert(aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"drop_telemetry\"}", true, &a));
     assert(aegis_parse_operator_cmd_json(" { \"nonce\" : \"drop_telemetry\" , \"cmd\" : \"sync_clock\" } ", true, &b));
     assert(a.kind == AEGIS_CMD_SYNC_CLOCK && memcmp(&a, &b, sizeof(a)) == 0);
 
     /* Fail-closed negative cases */
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\"} trailing", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"cmd\":\"disarm\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"expected_epoch\":0,\"expected_boot_session\":\"0x1\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":4}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":true,\"z\":0,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":-1,\"expected_boot_session\":\"0x1\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1.5,\"expected_boot_session\":\"0x1\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1,\"expected_boot_session\":\"1234\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"expected_epoch\":1,\"expected_boot_session\":\"0x0\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_mode\",\"mode\":\"mlp_resection\",\"expected_epoch\":0,\"expected_boot_session\":\"0x1\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"expected_epoch\":4}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"expected_boot_session\":\"0x1\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"mode_id\":1,\"expected_epoch\":0,\"expected_boot_session\":\"0x1\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"expected_epoch\":2,\"expected_boot_session\":\"0xABCDEF\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"request_id\":\"op-12\"}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"request_id\":\"op-12\",\"expected_epoch\":2}", false, &a));
-    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm_begin\",\"request_id\":\"op-12\",\"expected_boot_session\":\"0xABCDEF\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"operator_id\":\"op_1\"} trailing", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"cmd\":\"disarm\",\"operator_id\":\"op_1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"disarm\",\"expected_epoch\":0,\"expected_boot_session\":\"0x1\",\"expected_incarnation\":\"0x1\",\"operator_id\":\"op_1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"operator_id\":\"op_1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0x0\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0,\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":true,\"z\":0,\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"operator_id\":\"op_1\",\"expected_epoch\":-1,\"expected_boot_session\":\"0x1\",\"expected_incarnation\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"operator_id\":\"op_1\",\"expected_epoch\":1.5,\"expected_boot_session\":\"0x1\",\"expected_incarnation\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"operator_id\":\"op_1\",\"expected_epoch\":1,\"expected_boot_session\":\"1234\",\"expected_incarnation\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_target\",\"x\":1,\"y\":2,\"z\":3,\"operator_id\":\"op_1\",\"expected_epoch\":1,\"expected_boot_session\":\"0x0\",\"expected_incarnation\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_mode\",\"mode\":\"mlp_resection\",\"operator_id\":\"op_1\",\"expected_epoch\":0,\"expected_boot_session\":\"0x1\",\"expected_incarnation\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"operator_id\":\"op_1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"adversarial_shortcut\",\"operator_id\":\"op_1\",\"expected_epoch\":4,\"expected_boot_session\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"mode_id\":1,\"operator_id\":\"op_1\",\"expected_epoch\":0,\"expected_boot_session\":\"0x1\",\"expected_incarnation\":\"0x1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"operator_id\":\"op_1\",\"expected_epoch\":2,\"expected_boot_session\":\"0xABCDEF\",\"expected_incarnation\":\"0xA3615\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"request_id\":\"op-12\",\"operator_id\":\"op_1\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm\",\"request_id\":\"op-12\",\"expected_epoch\":2,\"expected_boot_session\":\"0xABCDEF\",\"expected_incarnation\":\"0xA3615\"}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"rearm_begin\",\"request_id\":\"op-12\",\"operator_id\":\"op_1\",\"expected_boot_session\":\"0xABCDEF\",\"expected_epoch\":2}", false, &a));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"freeze_planner\"}", false, &a));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"n1\",\"expected_epoch\":0}", true, &a));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"sync_clock\",\"nonce\":\"n1\",\"extra\":1}", true, &a));
 
@@ -625,15 +633,18 @@ static void test_canonical_command_parser_differential(void) {
     aegis_parsed_cmd_t raw_unfenced;
     memset(&raw_unfenced, 0, sizeof(raw_unfenced));
     raw_unfenced.kind = AEGIS_CMD_SET_TARGET;
-    assert(!aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u));
+    assert(!aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u, 0xA3615ULL));
     raw_unfenced.has_expected_epoch = true;
     raw_unfenced.expected_epoch = 4u;
-    assert(!aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u));
+    assert(!aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u, 0xA3615ULL));
     raw_unfenced.has_expected_boot_session = true;
     raw_unfenced.expected_boot_session = 0x1AC4D78F6EF27ULL;
-    assert(aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u));
+    assert(!aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u, 0xA3615ULL));
+    raw_unfenced.has_expected_incarnation = true;
+    raw_unfenced.expected_incarnation = 0xA3615ULL;
+    assert(aegis_cmd_matches_fence(&raw_unfenced, 0x1AC4D78F6EF27ULL, 4u, 0xA3615ULL));
 
-    printf("[PASS] test_canonical_command_parser_differential: compact_vs_spaced=OK fences=OK negative_24=OK\n");
+    printf("[PASS] test_canonical_command_parser_differential: compact_vs_spaced=OK fences_3tuple=OK operator_id_req=OK negative=OK\n");
 }
 
 /* Suite 14: Centralized lease expiry cleanup across planner IPC and epoch-bound rearm handshake */
@@ -662,20 +673,22 @@ static void test_lease_expiry_and_pending_rearm_epoch_binding(void) {
     assert(rej == AEGIS_REJECT_STALE_EPOCH);
     assert(auth.state == AEGIS_AUTH_HOLD_LEASE_EXPIRED);
     assert(auth.authority_epoch == ep1 + 1u);
+    assert(auth.last_sequence == 0u);
     assert(auth.lease_expiries == 1u);
 
-    /* Ensure fence matching binds strictly to post-expiry epoch ep1 + 1, rejecting old ep1 */
+    /* Ensure fence matching binds strictly to post-expiry epoch ep1 + 1 and incarnation, rejecting old ep1 */
     aegis_parsed_cmd_t old_rearm, new_rearm;
     assert(aegis_parse_operator_cmd_json(
-        "{\"cmd\":\"rearm\",\"request_id\":\"r1\",\"expected_epoch\":1,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
+        "{\"cmd\":\"rearm\",\"request_id\":\"r1\",\"operator_id\":\"op_1\",\"expected_epoch\":1,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}",
         false, &old_rearm));
-    assert(!aegis_cmd_matches_fence(&old_rearm, auth.boot_session, auth.authority_epoch));
+    assert(!aegis_cmd_matches_fence(&old_rearm, auth.boot_session, auth.authority_epoch, 0xA3615ULL));
     assert(aegis_parse_operator_cmd_json(
-        "{\"cmd\":\"rearm\",\"request_id\":\"r1\",\"expected_epoch\":2,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}",
+        "{\"cmd\":\"rearm\",\"request_id\":\"r1\",\"operator_id\":\"op_1\",\"expected_epoch\":2,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0xA3615\"}",
         false, &new_rearm));
-    assert(aegis_cmd_matches_fence(&new_rearm, auth.boot_session, auth.authority_epoch));
+    assert(aegis_cmd_matches_fence(&new_rearm, auth.boot_session, auth.authority_epoch, 0xA3615ULL));
+    assert(!aegis_cmd_matches_fence(&new_rearm, auth.boot_session, auth.authority_epoch, 0xBEEFULL));
 
-    printf("[PASS] test_lease_expiry_and_pending_rearm_epoch_binding: ipc_expiry=OK epoch_bump=1->2 fence_isolation=OK\n");
+    printf("[PASS] test_lease_expiry_and_pending_rearm_epoch_binding: ipc_expiry=OK epoch_bump=1->2 seq_reset=0 fence_isolation=OK\n");
 }
 
 /* Suite 15: Operator heartbeat + operator_id parsing and real fork/waitpid secpol probe integration */
@@ -701,6 +714,7 @@ static void test_v32_operator_heartbeat_and_errno_encoding(void) {
     assert(hb.has_operator_id == 1u && strcmp(hb.operator_id, "op_ab12") == 0);
     assert(aegis_validate_parsed_cmd(&hb, false));
     assert(!aegis_validate_parsed_cmd(&hb, true));
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\"}", false, &hb));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\"}", true, &hb));
     assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"operator_heartbeat\",\"expected_epoch\":1,\"expected_boot_session\":\"0x1\"}", false, &hb));
 
@@ -725,7 +739,7 @@ static void test_v32_operator_heartbeat_and_errno_encoding(void) {
     printf("[PASS] test_v32_operator_heartbeat_and_errno_encoding: fork_waitpid=OK operator_id=OK secpol_decode=OK\n");
 }
 
-/* Suite 16: Delayed driver attachment and post-restart epoch reconciliation (P1-V32-03) */
+/* Suite 16: Delayed driver attachment and post-restart epoch reconciliation (P1-V32-03, P2-V33-03) */
 static void test_v33_delayed_driver_epoch_reconciliation(void) {
     /* Case A: Fresh cold boot -> epoch 0, stays disarmed/idle, not restored */
     authority_ctx_t cold;
@@ -733,7 +747,7 @@ static void test_v33_delayed_driver_epoch_reconciliation(void) {
     uint64_t revoked = 0u;
     bool reconciled = false;
     bool restored = false;
-    assert(aegis_reconcile_driver_epoch(&cold, &revoked, &reconciled, 0u, 0u, 0u, 0, 500, &restored));
+    assert(aegis_reconcile_driver_epoch(&cold, &revoked, &reconciled, 0u, 0u, 0u, 0, 500, 0u, &restored));
     assert(reconciled && !restored);
     assert(cold.authority_epoch == 0u && revoked == 0u && cold.state == AEGIS_AUTH_DISARMED);
 
@@ -743,19 +757,129 @@ static void test_v33_delayed_driver_epoch_reconciliation(void) {
     revoked = 0u;
     reconciled = false;
     restored = false;
-    assert(aegis_reconcile_driver_epoch(&restart, &revoked, &reconciled, 4u, 900u, 320u, 412, 599, &restored));
+    assert(aegis_reconcile_driver_epoch(&restart, &revoked, &reconciled, 4u, 900u, 320u, 412, 599, 0u, &restored));
     assert(reconciled && restored);
     assert(restart.authority_epoch == 5u);
     assert(revoked == 4u);
-    assert(restart.last_sequence == 900u);
+    assert(restart.last_sequence == 0u);
     assert(restart.state == AEGIS_AUTH_HOLD_OPERATOR);
 
     /* Case C: Driver already connected crashes cleanly and returns later without spurious epoch bump */
-    assert(aegis_reconcile_driver_epoch(&restart, &revoked, &reconciled, 4u, 905u, 325u, 599, 599, &restored));
+    assert(aegis_reconcile_driver_epoch(&restart, &revoked, &reconciled, 4u, 905u, 325u, 599, 599, 0u, &restored));
     assert(reconciled && !restored);
     assert(restart.authority_epoch == 5u);
 
-    printf("[PASS] test_v33_delayed_driver_epoch_reconciliation: cold=0 delayed_restore=4->5 steady=5\n");
+    printf("[PASS] test_v33_delayed_driver_epoch_reconciliation: cold=0 delayed_restore=4->5 seq_reset=0 steady=5\n");
+}
+
+/* Suite 17: Compounded epoch HWM, immutable armed ownership, and confirmation-gated recovery (P1-V33-02/03, P2-V33-02) */
+static void test_v34_compounded_epoch_hwm_and_owner_immutability(void) {
+    /* Case A: Driver stayed at epoch 2 while offline disarms reached persisted_hwm=5 -> must restore >= 6, never roll back */
+    authority_ctx_t comp;
+    aegis_authority_init(&comp, 0x202u);
+    uint64_t revoked = 0u;
+    bool reconciled = false;
+    bool restored = false;
+    assert(aegis_reconcile_driver_epoch(&comp, &revoked, &reconciled, 2u, 444u, 110u, 701, 702, 5u, &restored));
+    assert(reconciled && restored);
+    assert(comp.authority_epoch == 6u);
+    assert(revoked == 5u);
+    assert(comp.last_sequence == 0u);
+    assert(comp.state == AEGIS_AUTH_HOLD_OPERATOR);
+
+    /* Case B: Strict non-zero armed owner matching */
+    assert(aegis_owner_matches_armed(11u, "op_alpha", 11u, "op_alpha"));
+    assert(!aegis_owner_matches_armed(0u, "op_alpha", 0u, "op_alpha"));
+    assert(!aegis_owner_matches_armed(11u, "", 11u, ""));
+    assert(!aegis_owner_matches_armed(11u, "op_alpha", 12u, "op_alpha"));
+    assert(!aegis_owner_matches_armed(11u, "op_alpha", 11u, "op_beta"));
+    assert(!aegis_owner_matches_armed(11u, "op_alpha", 11u, ""));
+
+    /* Case C: Recovery verification rejects any unconfirmed or non-zero-mW actuator state */
+    assert(aegis_recovery_event_is_verified(true, true, true, 0u));
+    assert(!aegis_recovery_event_is_verified(false, true, true, 0u));
+    assert(!aegis_recovery_event_is_verified(true, false, true, 0u));
+    assert(!aegis_recovery_event_is_verified(true, true, false, 0u));
+    assert(!aegis_recovery_event_is_verified(true, true, true, 1u));
+
+    printf("[PASS] test_v34_compounded_epoch_hwm_and_owner_immutability: drv2_hwm5->6=OK owner=OK verified_gate=OK\n");
+}
+
+/* Suite 18: Double-buffered arbiter SHM CRC32 witness recovery & epoch-scoped sequence continuity (P2-V33-03/04) */
+static void test_v34_arbiter_shm_witness_crc_and_epoch_seq(void) {
+    aegis_arb_ckpt_t shm;
+    memset(&shm, 0, sizeof(shm));
+
+    aegis_arb_ckpt_slot_t s1, s2, rec;
+    memset(&s1, 0, sizeof(s1));
+    s1.boot_session = 0x998877665544ULL;
+    s1.generation = 10u;
+    s1.hwm_authority_epoch = 4u;
+    s1.revoked_epoch = 3u;
+    s1.arbiter_restarts_count = 1u;
+    s1.last_arbiter_pid = 1001;
+    s1.planner_mode = AEGIS_MODE_ADVERSARIAL_SHORTCUT;
+    s1.cbf_projections_count = 250u;
+    s1.total_control_ticks = 1200u;
+    s1.boundary_breaches_count = 0u;
+    s1.min_clearance_mm = 2.041;
+    s1.min_cbf_h_mm = 0.041;
+    s1.last_secpol_errno = EPERM;
+    aegis_arb_ckpt_commit(&shm, 1u, &s1); /* lands in slot 0 */
+
+    s2 = s1;
+    s2.generation = 11u;
+    s2.hwm_authority_epoch = 6u;
+    s2.revoked_epoch = 5u;
+    s2.cbf_projections_count = 305u;
+    s2.total_control_ticks = 1500u;
+    s2.min_clearance_mm = 2.012;
+    s2.min_cbf_h_mm = 0.012;
+    aegis_arb_ckpt_commit(&shm, 0u, &s2); /* lands in slot 1 */
+
+    uint32_t active_idx = 0u;
+    assert(aegis_arb_ckpt_recover(&shm, 0x998877665544ULL, &rec, &active_idx));
+    assert(active_idx == 1u && rec.generation == 11u && rec.hwm_authority_epoch == 6u);
+    assert(rec.cbf_projections_count == 305u && rec.total_control_ticks == 1500u);
+    assert(fabs(rec.min_clearance_mm - 2.012) < 1e-9 && fabs(rec.min_cbf_h_mm - 0.012) < 1e-9);
+
+    /* Corrupt newest slot (slot 1) -> must recover prior valid slot 0 cleanly */
+    shm.slots[1].hwm_authority_epoch ^= 0x1u;
+    assert(aegis_arb_ckpt_recover(&shm, 0x998877665544ULL, &rec, &active_idx));
+    assert(active_idx == 0u && rec.generation == 10u && rec.hwm_authority_epoch == 4u);
+
+    /* Wrong boot_session must fail closed */
+    assert(!aegis_arb_ckpt_recover(&shm, 0x12345ULL, &rec, &active_idx));
+
+    /* Clean slot recovery rejects non-finite min_clearance_mm even if CRC recomputed */
+    s2.min_clearance_mm = NAN;
+    aegis_arb_ckpt_commit(&shm, 0u, &s2);
+    assert(aegis_arb_ckpt_recover(&shm, 0x998877665544ULL, &rec, &active_idx) && active_idx == 0u);
+
+    /* Epoch-scoped disarm resets last_sequence so restarted planner starting at seq=1 works after rearm */
+    authority_ctx_t ep_ctx;
+    aegis_authority_init(&ep_ctx, 0x998877665544ULL);
+    uint64_t e1 = aegis_authority_rearm(&ep_ctx, 1000LL, AEGIS_MAX_LEASE_NS);
+    motion_frame_t pf;
+    memset(&pf, 0, sizeof(pf));
+    pf.magic = AEGIS_PROTO_MAGIC;
+    pf.version = AEGIS_PROTO_VERSION;
+    pf.boot_session = ep_ctx.boot_session;
+    pf.authority_epoch = e1;
+    pf.sequence = 500u;
+    pf.valid_until_ns = 1000LL + 150000000LL;
+    assert(aegis_authority_validate_frame(&ep_ctx, &pf, 1050LL) == AEGIS_REJECT_NONE);
+    assert(ep_ctx.last_sequence == 500u);
+    aegis_authority_disarm(&ep_ctx);
+    assert(ep_ctx.last_sequence == 0u);
+    uint64_t e2 = aegis_authority_rearm(&ep_ctx, 2000LL, AEGIS_MAX_LEASE_NS);
+    assert(e2 > e1 && ep_ctx.last_sequence == 0u);
+    pf.authority_epoch = e2;
+    pf.sequence = 1u;
+    pf.valid_until_ns = 2000LL + 150000000LL;
+    assert(aegis_authority_validate_frame(&ep_ctx, &pf, 2050LL) == AEGIS_REJECT_NONE);
+
+    printf("[PASS] test_v34_arbiter_shm_witness_crc_and_epoch_seq: crc_fallback=OK witness=OK seq1_after_rearm=OK\n");
 }
 
 int main(void) {
@@ -775,6 +899,8 @@ int main(void) {
     test_lease_expiry_and_pending_rearm_epoch_binding();
     test_v32_operator_heartbeat_and_errno_encoding();
     test_v33_delayed_driver_epoch_reconciliation();
+    test_v34_compounded_epoch_hwm_and_owner_immutability();
+    test_v34_arbiter_shm_witness_crc_and_epoch_seq();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

@@ -37,6 +37,7 @@ uint64_t aegis_authority_rearm(authority_ctx_t *ctx, int64_t now_ns, int64_t ini
 void aegis_authority_disarm(authority_ctx_t *ctx) {
     if (!ctx) return;
     ctx->authority_epoch += 1u;
+    ctx->last_sequence = 0u;
     ctx->lease_deadline_ns = 0LL;
     ctx->state = AEGIS_AUTH_HOLD_OPERATOR;
 }
@@ -46,6 +47,7 @@ bool aegis_authority_tick(authority_ctx_t *ctx, int64_t now_ns) {
     if (ctx->state == AEGIS_AUTH_ARMED && now_ns > ctx->lease_deadline_ns) {
         ctx->state = AEGIS_AUTH_HOLD_LEASE_EXPIRED;
         ctx->authority_epoch += 1u;
+        ctx->last_sequence = 0u;
         ctx->lease_expiries += 1u;
         ctx->last_reject_reason = AEGIS_REJECT_LEASE_EXPIRED;
         return true;
@@ -56,6 +58,7 @@ bool aegis_authority_tick(authority_ctx_t *ctx, int64_t now_ns) {
 void aegis_authority_on_fault(authority_ctx_t *ctx, authority_state_t fault_state) {
     if (!ctx) return;
     ctx->authority_epoch += 1u;
+    ctx->last_sequence = 0u;
     ctx->lease_deadline_ns = 0LL;
     ctx->state = fault_state;
     if (fault_state == AEGIS_AUTH_HOLD_DRIVER_RECOVERY) {
@@ -256,6 +259,92 @@ void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt
     ckpt->slots[target_idx] = tmp;
 }
 
+uint32_t aegis_arb_ckpt_slot_crc(const aegis_arb_ckpt_slot_t *slot) {
+    if (!slot) return 0u;
+    return aegis_crc32(slot, offsetof(aegis_arb_ckpt_slot_t, crc32));
+}
+
+bool aegis_arb_ckpt_recover(
+    const aegis_arb_ckpt_t *ckpt,
+    uint64_t expected_boot_session,
+    aegis_arb_ckpt_slot_t *out_slot,
+    uint32_t *out_active_idx
+) {
+    if (!ckpt || !out_slot) return false;
+    bool found = false;
+    uint32_t best_idx = 0u;
+    uint64_t best_gen = 0u;
+    aegis_arb_ckpt_slot_t best;
+    memset(&best, 0, sizeof(best));
+
+    for (uint32_t i = 0u; i < 2u; i++) {
+        aegis_arb_ckpt_slot_t cand = ckpt->slots[i];
+        if (cand.magic != AEGIS_ARB_CKPT_MAGIC ||
+            cand.version != AEGIS_PROTO_VERSION ||
+            cand.boot_session != expected_boot_session) {
+            continue;
+        }
+        if (!aegis_double_is_finite(cand.min_clearance_mm) ||
+            !aegis_double_is_finite(cand.min_cbf_h_mm)) {
+            continue;
+        }
+        if (aegis_arb_ckpt_slot_crc(&cand) != cand.crc32) {
+            continue;
+        }
+        if (!found || cand.generation > best_gen) {
+            best = cand;
+            best_gen = cand.generation;
+            best_idx = i;
+            found = true;
+        }
+    }
+    if (found) {
+        *out_slot = best;
+        if (out_active_idx) *out_active_idx = best_idx;
+    }
+    return found;
+}
+
+void aegis_arb_ckpt_commit(
+    aegis_arb_ckpt_t *ckpt,
+    uint32_t active_idx,
+    const aegis_arb_ckpt_slot_t *next_state
+) {
+    if (!ckpt || !next_state) return;
+    uint32_t target_idx = (active_idx == 0u) ? 1u : 0u;
+    aegis_arb_ckpt_slot_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp = *next_state;
+    tmp.magic = AEGIS_ARB_CKPT_MAGIC;
+    tmp.version = AEGIS_PROTO_VERSION;
+    tmp.crc32 = aegis_arb_ckpt_slot_crc(&tmp);
+    ckpt->slots[target_idx] = tmp;
+}
+
+bool aegis_recovery_event_is_verified(
+    bool driver_attached,
+    bool inhibit_ok,
+    bool driver_inhibited,
+    uint32_t applied_laser_mw
+) {
+    return driver_attached && inhibit_ok && driver_inhibited && (applied_laser_mw == 0u);
+}
+
+bool aegis_owner_matches_armed(
+    uint64_t active_conn_gen,
+    const char *active_op_id,
+    uint64_t cmd_conn_gen,
+    const char *cmd_op_id
+) {
+    if (active_conn_gen == 0u || cmd_conn_gen == 0u || cmd_conn_gen != active_conn_gen) {
+        return false;
+    }
+    if (!active_op_id || active_op_id[0] == '\0' || !cmd_op_id || cmd_op_id[0] == '\0') {
+        return false;
+    }
+    return strcmp(active_op_id, cmd_op_id) == 0;
+}
+
 int aegis_encode_probe_errno_exit(int err) {
     if (err == 0) return 0;
     return (err > 0 && err <= 125) ? (100 + err) : 1;
@@ -281,6 +370,7 @@ bool aegis_reconcile_driver_epoch(
     uint64_t drv_encoder_steps,
     int32_t prev_arbiter_pid,
     int32_t cur_arbiter_pid,
+    uint64_t persisted_hwm_epoch,
     bool *out_restored_from_prior
 ) {
     if (out_restored_from_prior) *out_restored_from_prior = false;
@@ -291,15 +381,16 @@ bool aegis_reconcile_driver_epoch(
             drv_last_ack_epoch > 0u ||
             drv_encoder_steps > 0u ||
             drv_last_ack_seq > 0u ||
+            persisted_hwm_epoch > 0u ||
             (prev_arbiter_pid > 0 && prev_arbiter_pid != cur_arbiter_pid)
         );
         *epoch_reconciled_io = true;
         if (has_prior || ctx->authority_epoch > 0u) {
-            uint64_t hwm = (drv_last_ack_epoch > ctx->authority_epoch)
-                ? drv_last_ack_epoch
-                : ctx->authority_epoch;
+            uint64_t hwm = drv_last_ack_epoch;
+            if (ctx->authority_epoch > hwm) hwm = ctx->authority_epoch;
+            if (persisted_hwm_epoch > hwm) hwm = persisted_hwm_epoch;
             ctx->authority_epoch = hwm + 1u;
-            ctx->last_sequence = drv_last_ack_seq;
+            ctx->last_sequence = 0u;
             ctx->lease_deadline_ns = 0LL;
             ctx->state = AEGIS_AUTH_HOLD_OPERATOR;
             *revoked_epoch_io = hwm;
@@ -310,15 +401,15 @@ bool aegis_reconcile_driver_epoch(
         return true;
     }
 
-    if (drv_last_ack_epoch >= ctx->authority_epoch) {
-        uint64_t hwm = drv_last_ack_epoch;
-        ctx->authority_epoch = hwm + 1u;
-        if (drv_last_ack_seq > ctx->last_sequence) {
-            ctx->last_sequence = drv_last_ack_seq;
-        }
+    uint64_t seen_hwm = (drv_last_ack_epoch > persisted_hwm_epoch)
+        ? drv_last_ack_epoch
+        : persisted_hwm_epoch;
+    if (seen_hwm >= ctx->authority_epoch) {
+        ctx->authority_epoch = seen_hwm + 1u;
+        ctx->last_sequence = 0u;
         ctx->lease_deadline_ns = 0LL;
         ctx->state = AEGIS_AUTH_HOLD_OPERATOR;
-        *revoked_epoch_io = hwm;
+        *revoked_epoch_io = seen_hwm;
     }
     return true;
 }

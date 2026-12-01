@@ -109,6 +109,10 @@ typedef struct {
     char active_op_operator_id[40];
 
     uint64_t revoked_epoch;
+    char last_disarm_req_id[64];
+    uint64_t last_disarm_epoch;
+    int64_t last_disarm_elapsed_ms;
+    char last_disarm_operator_id[40];
     char last_receipt_req_id[64];
     uint64_t last_receipt_prev_epoch;
     uint64_t last_receipt_new_epoch;
@@ -246,7 +250,8 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
 
     switch ((aegis_cmd_kind_t)cmd.kind) {
         case AEGIS_CMD_SET_TARGET: {
-            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch)) {
+            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch, g_sim.arbiter_incarnation)) {
+                g_sim.arbiter_role_denials_count += 1u;
                 char d[140];
                 snprintf(d, sizeof(d),
                          "Rejected stale set_target fence (expected_epoch=%llu cur=%llu)",
@@ -255,8 +260,19 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                 push_event(now, "safety_arbiter", "CMD_EPOCH_REJECTED", "Denied", d);
                 return;
             }
-            g_sim.last_operator_liveness_ns = now;
-            if (op_conn_gen > 0u) g_sim.active_op_conn_gen = op_conn_gen;
+            if (g_sim.auth.state == AEGIS_AUTH_ARMED &&
+                !aegis_owner_matches_armed(
+                    g_sim.active_op_conn_gen, g_sim.active_op_operator_id,
+                    op_conn_gen, cmd.operator_id
+                )) {
+                g_sim.arbiter_role_denials_count += 1u;
+                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
+                           "Blocked set_target from non-owner operator while armed");
+                return;
+            }
+            if (g_sim.auth.state == AEGIS_AUTH_ARMED) {
+                g_sim.last_operator_liveness_ns = now;
+            }
             double x = cmd.x;
             double y = cmd.y;
             double z = cmd.z;
@@ -273,7 +289,8 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             break;
         }
         case AEGIS_CMD_SET_PLANNER_MODE: {
-            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch)) {
+            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch, g_sim.arbiter_incarnation)) {
+                g_sim.arbiter_role_denials_count += 1u;
                 char d[140];
                 snprintf(d, sizeof(d),
                          "Rejected stale set_planner_mode fence (expected_epoch=%llu cur=%llu)",
@@ -282,8 +299,19 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                 push_event(now, "safety_arbiter", "CMD_EPOCH_REJECTED", "Denied", d);
                 return;
             }
-            g_sim.last_operator_liveness_ns = now;
-            if (op_conn_gen > 0u) g_sim.active_op_conn_gen = op_conn_gen;
+            if (g_sim.auth.state == AEGIS_AUTH_ARMED &&
+                !aegis_owner_matches_armed(
+                    g_sim.active_op_conn_gen, g_sim.active_op_operator_id,
+                    op_conn_gen, cmd.operator_id
+                )) {
+                g_sim.arbiter_role_denials_count += 1u;
+                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
+                           "Blocked set_planner_mode from non-owner operator while armed");
+                return;
+            }
+            if (g_sim.auth.state == AEGIS_AUTH_ARMED) {
+                g_sim.last_operator_liveness_ns = now;
+            }
             g_sim.planner_mode = (aegis_planner_mode_t)cmd.planner_mode;
             char d[140];
             snprintf(d, sizeof(d), "AI planner mode set to %s", aegis_planner_mode_label(g_sim.planner_mode));
@@ -335,11 +363,16 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             g_sim.revoked_epoch = prev;
             aegis_authority_disarm(&g_sim.auth);
             clear_pending_rearm();
+            memset(g_sim.active_op_operator_id, 0, sizeof(g_sim.active_op_operator_id));
             g_sim.safe_vel_mm_s[0] = g_sim.safe_vel_mm_s[1] = g_sim.safe_vel_mm_s[2] = 0.0;
             g_sim.laser_latched_off = true;
             g_sim.applied_laser_mw = 0u;
             g_sim.driver_actuated_tick = false;
             g_sim.cbf_active = false;
+            snprintf(g_sim.last_disarm_req_id, sizeof(g_sim.last_disarm_req_id), "%s", cmd.request_id);
+            g_sim.last_disarm_epoch = g_sim.auth.authority_epoch;
+            g_sim.last_disarm_elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
+            snprintf(g_sim.last_disarm_operator_id, sizeof(g_sim.last_disarm_operator_id), "%s", cmd.operator_id);
             char d[140];
             snprintf(d, sizeof(d),
                      g_sim.actuator_output_confirmed
@@ -357,11 +390,11 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                            "Trusted arbiter rejected rearm_begin: already armed");
                 return;
             }
-            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch)) {
+            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch, g_sim.arbiter_incarnation)) {
                 clear_pending_rearm();
                 g_sim.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
-                           "Trusted arbiter rejected rearm_begin: stale expected_epoch or boot_session");
+                           "Trusted arbiter rejected rearm_begin: stale expected_epoch, incarnation, or boot_session");
                 return;
             }
             snprintf(g_sim.pending_rearm_id, sizeof(g_sim.pending_rearm_id), "%s", cmd.request_id);
@@ -369,14 +402,7 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             g_sim.pending_rearm_epoch = g_sim.auth.authority_epoch;
             g_sim.pending_rearm_boot_session = g_sim.auth.boot_session;
             g_sim.pending_rearm_conn_gen = op_conn_gen;
-            if (cmd.operator_id[0] != '\0') {
-                snprintf(g_sim.pending_rearm_operator_id, sizeof(g_sim.pending_rearm_operator_id), "%s", cmd.operator_id);
-                snprintf(g_sim.active_op_operator_id, sizeof(g_sim.active_op_operator_id), "%s", cmd.operator_id);
-            } else {
-                memset(g_sim.pending_rearm_operator_id, 0, sizeof(g_sim.pending_rearm_operator_id));
-            }
-            g_sim.last_operator_liveness_ns = now;
-            if (op_conn_gen > 0u) g_sim.active_op_conn_gen = op_conn_gen;
+            snprintf(g_sim.pending_rearm_operator_id, sizeof(g_sim.pending_rearm_operator_id), "%s", cmd.operator_id);
             break;
         }
         case AEGIS_CMD_REARM: {
@@ -387,11 +413,11 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                            "Trusted arbiter rejected rearm: already armed");
                 return;
             }
-            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch)) {
+            if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch, g_sim.arbiter_incarnation)) {
                 clear_pending_rearm();
                 g_sim.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
-                           "Trusted arbiter rejected rearm: stale expected_epoch or boot_session");
+                           "Trusted arbiter rejected rearm: stale expected_epoch, incarnation, or boot_session");
                 return;
             }
             if (!g_sim.planner_frozen && g_sim.planner_online && g_sim.driver_online) {
@@ -418,12 +444,9 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
                 uint64_t next = aegis_authority_rearm(&g_sim.auth, now, AEGIS_MAX_LEASE_NS);
                 g_sim.last_operator_liveness_ns = now;
                 g_sim.active_op_conn_gen = op_conn_gen;
-                if (cmd.operator_id[0] != '\0') {
-                    snprintf(g_sim.active_op_operator_id, sizeof(g_sim.active_op_operator_id), "%s", cmd.operator_id);
-                } else {
-                    memset(g_sim.active_op_operator_id, 0, sizeof(g_sim.active_op_operator_id));
-                }
+                snprintf(g_sim.active_op_operator_id, sizeof(g_sim.active_op_operator_id), "%s", cmd.operator_id);
                 g_sim.planner_seq = 0u;
+                g_sim.actuated_seq = 0u;
                 g_sim.last_receipt_prev_epoch = prev;
                 g_sim.last_receipt_new_epoch = next;
                 g_sim.last_receipt_elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
@@ -443,6 +466,9 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             g_sim.revoked_epoch = g_sim.auth.authority_epoch;
             aegis_authority_disarm(&g_sim.auth);
             clear_pending_rearm();
+            memset(g_sim.active_op_operator_id, 0, sizeof(g_sim.active_op_operator_id));
+            g_sim.planner_seq = 0u;
+            g_sim.actuated_seq = 0u;
             g_sim.tip_pos_mm = (aegis_vec3_t){ AEGIS_INIT_TIP_X_MM, AEGIS_INIT_TIP_Y_MM, AEGIS_INIT_TIP_Z_MM };
             g_sim.intent_target_mm = (aegis_vec3_t){ AEGIS_INIT_TARGET_X_MM, AEGIS_INIT_TARGET_Y_MM, AEGIS_INIT_TARGET_Z_MM };
             g_sim.raw_vel_mm_s[0] = g_sim.raw_vel_mm_s[1] = g_sim.raw_vel_mm_s[2] = 0.0;
@@ -467,9 +493,11 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             break;
         }
         case AEGIS_CMD_OPERATOR_HEARTBEAT: {
-            bool gen_ok = (op_conn_gen == 0u || g_sim.active_op_conn_gen == 0u || op_conn_gen == g_sim.active_op_conn_gen);
-            bool op_ok = (strcmp(g_sim.active_op_operator_id, cmd.operator_id) == 0);
-            if (gen_ok && op_ok) {
+            if (g_sim.auth.state == AEGIS_AUTH_ARMED &&
+                aegis_owner_matches_armed(
+                    g_sim.active_op_conn_gen, g_sim.active_op_operator_id,
+                    op_conn_gen, cmd.operator_id
+                )) {
                 g_sim.last_operator_liveness_ns = now;
             }
             break;
@@ -614,6 +642,8 @@ static const char *rearm_block_reason(void) {
     return "";
 }
 
+static const char *motion_mode_string(void);
+
 static int send_snapshot(int client_fd, int64_t now) {
     if (client_fd < 0 || now < g_sim.telemetry_drop_until_ns) return 0;
     int64_t elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
@@ -641,11 +671,12 @@ static int send_snapshot(int client_fd, int64_t now) {
     snprintf(events_json + off, sizeof(events_json) - off, "]");
 
     const aegis_capsule_t *act_cap = (g_sim.active_branch == 1) ? &g_sim.carotid_bif.branch : &g_sim.carotid_bif.trunk;
-    char buf[6144];
+    char buf[8192];
     int n = snprintf(
         buf, sizeof(buf),
         "{\"schema\":%u,\"source\":\"host_c11_reference\",\"boot_session\":\"0x%012llX\","
         "\"arbiter_incarnation\":\"0x%016llX\","
+        "\"arbiter_restarts_count\":0,\"session_witness_persisted\":false,"
         "\"elapsed_ms\":%lld,\"authority_epoch\":%llu,\"revoked_epoch\":%llu,\"event_seq\":%llu,"
         "\"planner_pid\":%d,\"prev_planner_pid\":%d,\"arbiter_pid\":%d,"
         "\"driver_pid\":%d,\"prev_driver_pid\":%d,"
@@ -672,6 +703,7 @@ static int send_snapshot(int client_fd, int64_t now) {
         "\"edu_irq_vector\":-1,\"edu_irq_attached\":false,"
         "\"ckpt_generation\":%llu,\"ckpt_crc_valid\":true,"
         "\"sync\":{\"nonce\":\"%s\",\"elapsed_ms\":%lld},"
+        "\"disarm_ack\":{\"request_id\":\"%s\",\"epoch\":%llu,\"elapsed_ms\":%lld,\"operator_id\":\"%s\"},"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         AEGIS_PROTO_VERSION,
@@ -731,6 +763,10 @@ static int send_snapshot(int client_fd, int64_t now) {
         (unsigned long long)g_sim.ckpt_gen,
         g_sim.sync_nonce,
         (long long)g_sim.sync_elapsed_ms,
+        g_sim.last_disarm_req_id,
+        (unsigned long long)g_sim.last_disarm_epoch,
+        (long long)g_sim.last_disarm_elapsed_ms,
+        g_sim.last_disarm_operator_id,
         g_sim.last_receipt_req_id,
         (unsigned long long)g_sim.last_receipt_prev_epoch,
         (unsigned long long)g_sim.last_receipt_new_epoch,
@@ -809,10 +845,10 @@ static int run_authority_lifecycle_selftest(void) {
     g_sim.pending_rearm_boot_session = g_sim.auth.boot_session;
 
     /* 2) rearm_begin while ARMED rejects fail-closed and clears pending handshake */
-    char cmd_buf[256];
+    char cmd_buf[320];
     snprintf(cmd_buf, sizeof(cmd_buf),
-             "{\"cmd\":\"rearm_begin\",\"request_id\":\"armed-begin\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
-             (unsigned long long)ep1, (unsigned long long)g_sim.auth.boot_session);
+             "{\"cmd\":\"rearm_begin\",\"request_id\":\"armed-begin\",\"operator_id\":\"op_1\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\",\"expected_incarnation\":\"0x%016llX\"}",
+             (unsigned long long)ep1, (unsigned long long)g_sim.auth.boot_session, (unsigned long long)g_sim.arbiter_incarnation);
     handle_command(cmd_buf, 1u, t0 + 10000000LL);
     if (g_sim.rearm_rejections_count != 1u || g_sim.pending_rearm_id[0] != '\0') {
         fprintf(stderr, "[FAIL] authority_lifecycle: rearm_begin while armed did not reject\n");
@@ -851,13 +887,13 @@ static int run_authority_lifecycle_selftest(void) {
     /* 4) Cross-epoch & cross-connection pending_rearm handshakes are rejected */
     uint64_t held_ep = g_sim.auth.authority_epoch;
     snprintf(cmd_buf, sizeof(cmd_buf),
-             "{\"cmd\":\"rearm_begin\",\"request_id\":\"cross-ep\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
-             (unsigned long long)held_ep, (unsigned long long)g_sim.auth.boot_session);
+             "{\"cmd\":\"rearm_begin\",\"request_id\":\"cross-ep\",\"operator_id\":\"op_1\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\",\"expected_incarnation\":\"0x%016llX\"}",
+             (unsigned long long)held_ep, (unsigned long long)g_sim.auth.boot_session, (unsigned long long)g_sim.arbiter_incarnation);
     handle_command(cmd_buf, 1u, t_exp + 50000000LL);
     aegis_authority_disarm(&g_sim.auth); /* bumps epoch to held_ep + 1 */
     snprintf(cmd_buf, sizeof(cmd_buf),
-             "{\"cmd\":\"rearm\",\"request_id\":\"cross-ep\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
-             (unsigned long long)g_sim.auth.authority_epoch, (unsigned long long)g_sim.auth.boot_session);
+             "{\"cmd\":\"rearm\",\"request_id\":\"cross-ep\",\"operator_id\":\"op_1\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\",\"expected_incarnation\":\"0x%016llX\"}",
+             (unsigned long long)g_sim.auth.authority_epoch, (unsigned long long)g_sim.auth.boot_session, (unsigned long long)g_sim.arbiter_incarnation);
     handle_command(cmd_buf, 1u, t_exp + 950000000LL);
     if (g_sim.auth.state == AEGIS_AUTH_ARMED || g_sim.rearm_rejections_count < 2u) {
         fprintf(stderr, "[FAIL] authority_lifecycle: cross-epoch pending rearm succeeded unexpectedly\n");
@@ -867,13 +903,13 @@ static int run_authority_lifecycle_selftest(void) {
     /* 4b) Connection replacement while HELD clears pending_rearm and blocks cross-connection completion */
     uint64_t hold_ep2 = g_sim.auth.authority_epoch;
     snprintf(cmd_buf, sizeof(cmd_buf),
-             "{\"cmd\":\"rearm_begin\",\"request_id\":\"conn-split\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
-             (unsigned long long)hold_ep2, (unsigned long long)g_sim.auth.boot_session);
+             "{\"cmd\":\"rearm_begin\",\"request_id\":\"conn-split\",\"operator_id\":\"op_1\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\",\"expected_incarnation\":\"0x%016llX\"}",
+             (unsigned long long)hold_ep2, (unsigned long long)g_sim.auth.boot_session, (unsigned long long)g_sim.arbiter_incarnation);
     handle_command(cmd_buf, 2u, t_exp + 1000000000LL);
     revoke_on_operator_link_lost(t_exp + 1100000000LL, "Operator TCP client replaced", 3u);
     snprintf(cmd_buf, sizeof(cmd_buf),
-             "{\"cmd\":\"rearm\",\"request_id\":\"conn-split\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\"}",
-             (unsigned long long)g_sim.auth.authority_epoch, (unsigned long long)g_sim.auth.boot_session);
+             "{\"cmd\":\"rearm\",\"request_id\":\"conn-split\",\"operator_id\":\"op_1\",\"expected_epoch\":%llu,\"expected_boot_session\":\"0x%012llX\",\"expected_incarnation\":\"0x%016llX\"}",
+             (unsigned long long)g_sim.auth.authority_epoch, (unsigned long long)g_sim.auth.boot_session, (unsigned long long)g_sim.arbiter_incarnation);
     handle_command(cmd_buf, 3u, t_exp + 1900000000LL);
     if (g_sim.auth.state == AEGIS_AUTH_ARMED || g_sim.rearm_rejections_count < 3u) {
         fprintf(stderr, "[FAIL] authority_lifecycle: cross-connection rearm succeeded after link replacement\n");
@@ -884,6 +920,7 @@ static int run_authority_lifecycle_selftest(void) {
     int64_t t_arm = t_exp + 2200000000LL;
     uint64_t ep_op = aegis_authority_rearm(&g_sim.auth, t_arm, AEGIS_MAX_LEASE_NS);
     g_sim.active_op_conn_gen = 3u;
+    snprintf(g_sim.active_op_operator_id, sizeof(g_sim.active_op_operator_id), "op_1");
     g_sim.applied_laser_mw = 850u;
     g_sim.laser_latched_off = false;
     g_sim.actuator_output_confirmed = false;
@@ -898,7 +935,7 @@ static int run_authority_lifecycle_selftest(void) {
         return 1;
     }
     g_sim.auth.lease_deadline_ns = t_mid + 200000000LL; /* planner lease healthy! */
-    handle_command("{\"cmd\":\"operator_heartbeat\"}", 3u, t_mid);
+    handle_command("{\"cmd\":\"operator_heartbeat\",\"operator_id\":\"op_1\"}", 3u, t_mid);
     if (g_sim.auth.state != AEGIS_AUTH_HOLD_OPERATOR ||
         g_sim.revoked_epoch != ep_op ||
         g_sim.applied_laser_mw != 0u ||

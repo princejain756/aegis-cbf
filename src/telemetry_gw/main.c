@@ -57,7 +57,7 @@ static void gw_set_cloexec(int fd) {
 }
 
 typedef struct {
-    char   buf[6144];
+    char   buf[8192];
     size_t len;
     size_t sent;
     int    stalled_ticks;
@@ -329,7 +329,10 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
         "\"mode_cbf_projections\":[%llu,%llu,%llu,%llu],"
         "\"mode_stale_rejections\":[%llu,%llu,%llu,%llu],"
         "\"invalid_mode_rejections\":%llu,"
+        "\"arbiter_restarts_count\":%llu,"
+        "\"session_witness_persisted\":%s,"
         "\"sync\":{\"nonce\":\"%s\",\"elapsed_ms\":%lld},"
+        "\"disarm_ack\":{\"request_id\":\"%s\",\"epoch\":%llu,\"elapsed_ms\":%lld,\"operator_id\":\"%s\"},"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         s->base.schema_version,
@@ -407,8 +410,14 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
         (unsigned long long)s->mode_stale_rejections[2],
         (unsigned long long)s->mode_stale_rejections[3],
         (unsigned long long)s->invalid_mode_rejections,
+        (unsigned long long)s->arbiter_restarts_count,
+        s->session_witness_persisted ? "true" : "false",
         s->sync_nonce,
         (long long)s->sync_elapsed_ms,
+        s->disarm_ack_request_id,
+        (unsigned long long)s->disarm_ack_epoch,
+        (long long)s->disarm_ack_elapsed_ms,
+        s->disarm_ack_operator_id,
         s->receipt_req_id,
         (unsigned long long)s->receipt_prev_epoch,
         (unsigned long long)s->receipt_new_epoch,
@@ -784,7 +793,7 @@ static int run_poll_lifecycle_selftest(void) {
         close(peer2); if (client_fd >= 0) close(client_fd); close(srv); return 1;
     }
 
-    const char *cmd2 = "{\"cmd\":\"disarm\"}\n";
+    const char *cmd2 = "{\"cmd\":\"disarm\",\"operator_id\":\"op_self_1\"}\n";
     if (send(peer2, cmd2, strlen(cmd2), 0) != (ssize_t)strlen(cmd2)) {
         fprintf(stderr, "[FAIL] failed sending command from replacement peer2\n");
         close(peer2); close(client_fd); close(srv); return 1;
@@ -797,7 +806,7 @@ static int run_poll_lifecycle_selftest(void) {
         close(peer2); close(client_fd); close(srv); return 1;
     }
     gw_handle_poll_events(srv, pfds, 2, &client_fd, rx_buf, sizeof(rx_buf), &rx_len, &tx, host_on_cmd, &cap, &conn_gen, &link_reason);
-    if (client_fd < 0 || cap.count != 1 || strcmp(cap.last_cmd, "{\"cmd\":\"disarm\"}") != 0) {
+    if (client_fd < 0 || cap.count != 1 || strcmp(cap.last_cmd, "{\"cmd\":\"disarm\",\"operator_id\":\"op_self_1\"}") != 0) {
         fprintf(stderr, "[FAIL] replacement client command handling failed (fd=%d count=%d cmd=%s)\n",
                 client_fd, cap.count, cap.last_cmd);
         close(peer2); if (client_fd >= 0) close(client_fd); close(srv); return 1;
@@ -868,20 +877,24 @@ static int run_poll_lifecycle_selftest(void) {
         gw_classify_cmd("{\"cmd\":\"drop_telemetry\"}", false, NULL) != GW_CMD_DROP_TELEMETRY ||
         gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"ok\",\"extra\":\"drop_telemetry\"}", true, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"ok\",\"cmd\":\"drop_telemetry\"}", true, NULL) != GW_CMD_REJECT ||
-        gw_classify_cmd("{\"note\":\"\\\"cmd\\\":\\\"drop_telemetry\\\"\",\"cmd\":\"disarm\"}", false, NULL) != GW_CMD_FORWARD_ARBITER ||
-        gw_classify_cmd("{ \"cmd\" : \"disarm\" }", false, &p_spaced) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\"note\":\"\\\"cmd\\\":\\\"drop_telemetry\\\"\",\"cmd\":\"disarm\",\"operator_id\":\"op_self_1\"}", false, NULL) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{ \"cmd\" : \"disarm\" , \"operator_id\" : \"op_self_1\" }", false, &p_spaced) != GW_CMD_FORWARD_ARBITER ||
         p_spaced.kind != AEGIS_CMD_DISARM ||
-        gw_classify_cmd("{\"note\":\"\\\"cmd\\\":\\\"drop_telemetry\\\"\",\"cmd\":\"disarm\"}", true, NULL) != GW_CMD_REJECT ||
-        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":-2.25,\"z\":0.5,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, &p_compact) != GW_CMD_FORWARD_ARBITER ||
-        gw_classify_cmd("{\t\"z\" : 0.5 , \"expected_boot_session\" : \"0x1AC4D78F6EF27\" , \"cmd\" : \"set_target\" , \"x\" : 1.5 , \"y\" : -2.25 , \"expected_epoch\" : 3 }", false, &p_spaced) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\"cmd\":\"disarm\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"note\":\"\\\"cmd\\\":\\\"drop_telemetry\\\"\",\"cmd\":\"disarm\",\"operator_id\":\"op_self_1\"}", true, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":-2.25,\"z\":0.5,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0x1234\",\"operator_id\":\"op_self_1\"}", false, &p_compact) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\t\"z\" : 0.5 , \"expected_boot_session\" : \"0x1AC4D78F6EF27\" , \"expected_incarnation\" : \"0x1234\" , \"operator_id\" : \"op_self_1\" , \"cmd\" : \"set_target\" , \"x\" : 1.5 , \"y\" : -2.25 , \"expected_epoch\" : 3 }", false, &p_spaced) != GW_CMD_FORWARD_ARBITER ||
         memcmp(&p_compact, &p_spaced, sizeof(p_compact)) != 0 ||
         gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0}", false, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":3}", false, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, NULL) != GW_CMD_REJECT ||
-        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\"}", false, NULL) != GW_CMD_REJECT ||
-        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":-1,\"expected_boot_session\":\"0x1\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"operator_id\":\"op_self_1\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0x1234\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":\"1.5\",\"y\":0,\"z\":0,\"expected_epoch\":3,\"expected_boot_session\":\"0x1AC4D78F6EF27\",\"expected_incarnation\":\"0x1234\",\"operator_id\":\"op_self_1\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_target\",\"x\":1.5,\"y\":0,\"z\":0,\"expected_epoch\":-1,\"expected_boot_session\":\"0x1\",\"expected_incarnation\":\"0x1234\",\"operator_id\":\"op_self_1\"}", false, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\"}", false, NULL) != GW_CMD_REJECT ||
-        gw_classify_cmd("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"expected_epoch\":3,\"expected_boot_session\":\"0x1\"}", false, &p_compact) != GW_CMD_FORWARD_ARBITER ||
+        gw_classify_cmd("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"expected_epoch\":3,\"expected_boot_session\":\"0x1\",\"operator_id\":\"op_self_1\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"set_planner_mode\",\"mode\":\"mlp_resection\",\"expected_epoch\":3,\"expected_boot_session\":\"0x1\",\"expected_incarnation\":\"0x1234\",\"operator_id\":\"op_self_1\"}", false, &p_compact) != GW_CMD_FORWARD_ARBITER ||
         gw_classify_cmd("{\"cmd\":\"set_mode\",\"mode\":\"mlp_resection\"}", false, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"bad nonce!\"}", true, NULL) != GW_CMD_REJECT) {
         fprintf(stderr, "[FAIL] exact JSON command dispatch check failed\n");

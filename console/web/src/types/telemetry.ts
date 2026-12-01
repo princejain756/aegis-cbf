@@ -48,6 +48,14 @@ export interface AegisTelemetrySnapshot {
   source: string;
   boot_session: string;
   arbiter_incarnation?: string;
+  arbiter_restarts_count?: number;
+  session_witness_persisted?: boolean;
+  disarm_ack?: {
+    request_id: string;
+    epoch: number;
+    elapsed_ms: number;
+    operator_id: string;
+  };
   elapsed_ms: number;
   authority_epoch: number;
   revoked_epoch: number;

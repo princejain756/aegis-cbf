@@ -40,7 +40,7 @@ const char *aegis_planner_mode_label(aegis_planner_mode_t mode);
 int aegis_encode_probe_errno_exit(int err);
 int aegis_decode_probe_wait_status(int wstatus, bool *out_is_secpol_denial);
 
-/* Epoch reconciliation against persistent driver high-water mark (cold boot, restart, or delayed attach) */
+/* Epoch reconciliation against persistent driver & arbiter high-water marks (cold boot, restart, or delayed attach) */
 bool aegis_reconcile_driver_epoch(
     authority_ctx_t *ctx,
     uint64_t *revoked_epoch_io,
@@ -50,7 +50,22 @@ bool aegis_reconcile_driver_epoch(
     uint64_t drv_encoder_steps,
     int32_t prev_arbiter_pid,
     int32_t cur_arbiter_pid,
+    uint64_t persisted_hwm_epoch,
     bool *out_restored_from_prior
+);
+
+bool aegis_recovery_event_is_verified(
+    bool driver_attached,
+    bool inhibit_ok,
+    bool driver_inhibited,
+    uint32_t applied_laser_mw
+);
+
+bool aegis_owner_matches_armed(
+    uint64_t active_conn_gen,
+    const char *active_op_id,
+    uint64_t cmd_conn_gen,
+    const char *cmd_op_id
 );
 
 /* Standard IEEE 802.3 CRC32 for SHM double-buffered checkpoint integrity */
@@ -58,6 +73,19 @@ uint32_t aegis_crc32(const void *data, size_t len);
 uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot);
 bool aegis_ckpt_recover(const aegis_ckpt_t *ckpt, uint64_t expected_boot_session, aegis_ckpt_slot_t *out_slot, uint32_t *out_active_idx);
 void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt_slot_t *next_state);
+
+uint32_t aegis_arb_ckpt_slot_crc(const aegis_arb_ckpt_slot_t *slot);
+bool aegis_arb_ckpt_recover(
+    const aegis_arb_ckpt_t *ckpt,
+    uint64_t expected_boot_session,
+    aegis_arb_ckpt_slot_t *out_slot,
+    uint32_t *out_active_idx
+);
+void aegis_arb_ckpt_commit(
+    aegis_arb_ckpt_t *ckpt,
+    uint32_t active_idx,
+    const aegis_arb_ckpt_slot_t *next_state
+);
 
 #ifdef __cplusplus
 }

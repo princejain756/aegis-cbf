@@ -268,8 +268,8 @@ def verify_all(
     check(
         isinstance(hv_meta, dict)
         and isinstance(hv_meta.get("c11_invariant_suites_passed"), int)
-        and hv_meta["c11_invariant_suites_passed"] >= 16,
-        f"Expected host_verification.c11_invariant_suites_passed >= 16, got {hv_meta.get('c11_invariant_suites_passed') if isinstance(hv_meta, dict) else hv_meta!r}",
+        and hv_meta["c11_invariant_suites_passed"] >= 18,
+        f"Expected host_verification.c11_invariant_suites_passed >= 18, got {hv_meta.get('c11_invariant_suites_passed') if isinstance(hv_meta, dict) else hv_meta!r}",
     )
 
     # 2. Exported telemetry snapshots + atomic DOM captures
@@ -543,6 +543,9 @@ def verify_all(
         "lost_encoder_steps",
         "operator_lease_probe",
         "authority_fence_probes",
+        "owner_immutability_probe",
+        "planner_restart_probe",
+        "compounded_epoch_hwm_probe",
         "gate7b_probes",
     ):
         check(
@@ -1028,6 +1031,30 @@ def verify_all(
     sim_probe = gate_res.get("simultaneous_restart_probe")
     check(isinstance(sim_probe, dict), f"Missing simultaneous_restart_probe in result JSON: {sim_probe!r}")
     check(gates_meta.get("simultaneous_restart_probe") == sim_probe, "manifest simultaneous_restart_probe diverges from result JSON")
+    fd_audit = sim_probe.get("fd_audit")
+    expected_fd_procs = ("supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner", "telemetry_gw")
+    check(
+        isinstance(fd_audit, dict)
+        and fd_audit.get("total_leaks") == 0
+        and isinstance(fd_audit.get("processes"), list)
+        and len(fd_audit["processes"]) == 5
+        and [p.get("process") for p in fd_audit["processes"] if isinstance(p, dict)] == list(expected_fd_procs)
+        and all(
+            isinstance(p, dict)
+            and isinstance(p.get("pid"), int) and p["pid"] > 0
+            and p.get("rc") == 0
+            and isinstance(p.get("entries"), int) and p["entries"] >= 3
+            and p.get("leaks") == 0
+            for p in fd_audit["processes"]
+        ),
+        f"simultaneous_restart_probe.fd_audit invalid or incomplete 5-process audit: {fd_audit!r}",
+    )
+    m_fd_audit = re.search(
+        r"^\[PASS\] live_qnx_5proc_fd_audit: processes=5 total_leaks=0 details=([^\r\n]+)$",
+        gate_section,
+        re.M,
+    )
+    check(m_fd_audit is not None, "Missing strict [PASS] live_qnx_5proc_fd_audit line in native-qnx-gates.txt")
     check(
         sim_probe.get("arbiter_pid_before") == int(m_sim_rst.group(1))
         and sim_probe.get("arbiter_pid_after") == int(m_sim_rst.group(2))
@@ -1046,6 +1073,91 @@ def verify_all(
         and sim_probe.get("drv_fd_leaks") == 0
         and sim_probe.get("breaches") == 0,
         f"simultaneous_restart_probe invariant/transcript mismatch: {sim_probe!r}",
+    )
+
+    m_own = re.search(
+        r"^\[PASS\] live_qnx_owner_immutability: owner=verify_qnx_op rogue=rogue_op_2 "
+        r"epoch=(\d+) denials=(\d+)->(\d+) disarm_ack_req=([A-Za-z0-9_-]+) disarm_ack_ep=(\d+)$",
+        gate_section,
+        re.M,
+    )
+    check(m_own is not None, "Missing strict [PASS] live_qnx_owner_immutability line in native-qnx-gates.txt")
+    own_probe = gate_res.get("owner_immutability_probe")
+    check(isinstance(own_probe, dict), f"Missing owner_immutability_probe in result JSON: {own_probe!r}")
+    check(gates_meta.get("owner_immutability_probe") == own_probe, "manifest owner_immutability_probe diverges from result JSON")
+    check(
+        own_probe.get("owner_id") == "verify_qnx_op"
+        and own_probe.get("rogue_id") == "rogue_op_2"
+        and own_probe.get("epoch") == int(m_own.group(1))
+        and own_probe.get("denials_before") == int(m_own.group(2))
+        and own_probe.get("denials_after") == int(m_own.group(3))
+        and own_probe["denials_after"] >= own_probe["denials_before"] + 3
+        and own_probe.get("op_owner_denied_events", 0) >= 3
+        and own_probe.get("target_unchanged") is True
+        and own_probe.get("mode_unchanged") is True
+        and own_probe.get("freeze_blocked") is True
+        and own_probe.get("disarm_ack_request_id") == m_own.group(4)
+        and own_probe.get("disarm_ack_operator_id") == "verify_qnx_op"
+        and own_probe.get("disarm_ack_epoch") == int(m_own.group(5)) == own_probe["epoch"] + 1,
+        f"owner_immutability_probe invariant/transcript mismatch: {own_probe!r}",
+    )
+
+    m_pl_rst = re.search(
+        r"^\[PASS\] live_qnx_planner_restart: planner_pid=(\d+)->(\d+) "
+        r"epoch=(\d+)->(\d+)->(\d+) pre_seq=(\d+) held_seq=0 resumed_seq=(\d+) breaches=0$",
+        gate_section,
+        re.M,
+    )
+    check(m_pl_rst is not None, "Missing strict [PASS] live_qnx_planner_restart line in native-qnx-gates.txt")
+    pl_probe = gate_res.get("planner_restart_probe")
+    check(isinstance(pl_probe, dict), f"Missing planner_restart_probe in result JSON: {pl_probe!r}")
+    check(gates_meta.get("planner_restart_probe") == pl_probe, "manifest planner_restart_probe diverges from result JSON")
+    check(
+        pl_probe.get("planner_pid_before") == int(m_pl_rst.group(1))
+        and pl_probe.get("planner_pid_after") == int(m_pl_rst.group(2))
+        and pl_probe["planner_pid_after"] != pl_probe["planner_pid_before"]
+        and pl_probe.get("epoch_before") == int(m_pl_rst.group(3))
+        and pl_probe.get("revoked_hold_epoch") == int(m_pl_rst.group(4))
+        and pl_probe.get("resumed_epoch") == int(m_pl_rst.group(5))
+        and pl_probe["revoked_hold_epoch"] >= pl_probe["epoch_before"] + 1
+        and pl_probe["resumed_epoch"] == pl_probe["revoked_hold_epoch"] + 1
+        and pl_probe.get("pre_seq") == int(m_pl_rst.group(6)) >= 2
+        and pl_probe.get("held_seq") == 0
+        and pl_probe.get("resumed_seq") == int(m_pl_rst.group(7)) >= 1
+        and pl_probe.get("event") == "PLANNER_RESTARTED"
+        and pl_probe.get("breaches") == 0,
+        f"planner_restart_probe invariant/transcript mismatch: {pl_probe!r}",
+    )
+
+    m_hwm = re.search(
+        r"^\[PASS\] live_qnx_compounded_epoch_hwm: arb_pid=(\d+)->(\d+) "
+        r"restarts=(\d+)->(\d+) epoch=(\d+)->(\d+)->(\d+) witness_persisted=true stale_rejected=true breaches=0$",
+        gate_section,
+        re.M,
+    )
+    check(m_hwm is not None, "Missing strict [PASS] live_qnx_compounded_epoch_hwm line in native-qnx-gates.txt")
+    hwm_probe = gate_res.get("compounded_epoch_hwm_probe")
+    check(isinstance(hwm_probe, dict), f"Missing compounded_epoch_hwm_probe in result JSON: {hwm_probe!r}")
+    check(gates_meta.get("compounded_epoch_hwm_probe") == hwm_probe, "manifest compounded_epoch_hwm_probe diverges from result JSON")
+    check(
+        hwm_probe.get("arbiter_pid_before") == int(m_hwm.group(1))
+        and hwm_probe.get("arbiter_pid_after") == int(m_hwm.group(2))
+        and hwm_probe["arbiter_pid_after"] != hwm_probe["arbiter_pid_before"]
+        and hwm_probe.get("restarts_before") == int(m_hwm.group(3))
+        and hwm_probe.get("restarts_after") == int(m_hwm.group(4))
+        and hwm_probe["restarts_after"] >= hwm_probe["restarts_before"] + 1
+        and hwm_probe.get("disarm1_epoch") == int(m_hwm.group(5))
+        and hwm_probe.get("disarm2_epoch") == int(m_hwm.group(6))
+        and hwm_probe.get("restored_epoch") == int(m_hwm.group(7))
+        and hwm_probe["disarm2_epoch"] >= hwm_probe["disarm1_epoch"] + 1
+        and hwm_probe["restored_epoch"] >= hwm_probe["disarm2_epoch"] + 1
+        and hwm_probe.get("session_witness_persisted") is True
+        and hwm_probe.get("incarnation_changed") is True
+        and hwm_probe.get("stale_fence_rejected") is True
+        and hwm_probe.get("min_clearance_preserved") is True
+        and hwm_probe.get("min_cbf_h_preserved") is True
+        and hwm_probe.get("breaches") == 0,
+        f"compounded_epoch_hwm_probe invariant/transcript mismatch: {hwm_probe!r}",
     )
 
     m_fence = re.search(
@@ -1820,6 +1932,76 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_fd_audit_missing_process(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["simultaneous_restart_probe"]["fd_audit"]["processes"].pop()
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["simultaneous_restart_probe"] = jdata["simultaneous_restart_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_owner_immutability_probe_fail(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["owner_immutability_probe"]["target_unchanged"] = False
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["owner_immutability_probe"] = jdata["owner_immutability_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_planner_restart_starved_seq(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            old_rseq = int(jdata["planner_restart_probe"]["resumed_seq"])
+            jdata["planner_restart_probe"]["resumed_seq"] = 0
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(
+                rf"(live_qnx_planner_restart:[^\n]*resumed_seq=){old_rseq}\b",
+                r"\g<1>0",
+                txt,
+                count=1,
+            )
+            check(n == 1, "Expected live_qnx_planner_restart resumed_seq in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["planner_restart_probe"] = jdata["planner_restart_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_compounded_epoch_hwm_rollback(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            d1 = int(jdata["compounded_epoch_hwm_probe"]["disarm1_epoch"])
+            d2 = int(jdata["compounded_epoch_hwm_probe"]["disarm2_epoch"])
+            old_r = int(jdata["compounded_epoch_hwm_probe"]["restored_epoch"])
+            jdata["compounded_epoch_hwm_probe"]["restored_epoch"] = d2
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            txt = open(tp, "r", encoding="utf-8").read()
+            txt2, n = re.subn(
+                rf"(live_qnx_compounded_epoch_hwm:[^\n]*epoch=){d1}->{d2}->{old_r}\b",
+                rf"\g<1>{d1}->{d2}->{d2}",
+                txt,
+                count=1,
+            )
+            check(n == 1, "Expected live_qnx_compounded_epoch_hwm epoch in transcript")
+            open(tp, "w", encoding="utf-8").write(txt2)
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["compounded_epoch_hwm_probe"] = jdata["compounded_epoch_hwm_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -1860,6 +2042,10 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_38_conn_replace_rearm_accepted", m_conn_replace_rearm_accepted, False),
             ("case_39_gw_restart_rearm_accepted", m_gw_restart_rearm_accepted, False),
             ("case_40_simultaneous_restart_epoch_rollback", m_simultaneous_restart_epoch_rollback, False),
+            ("case_41_fd_audit_missing_process", m_fd_audit_missing_process, False),
+            ("case_42_owner_immutability_probe_fail", m_owner_immutability_probe_fail, False),
+            ("case_43_planner_restart_starved_seq", m_planner_restart_starved_seq, False),
+            ("case_44_compounded_epoch_hwm_rollback", m_compounded_epoch_hwm_rollback, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -1900,13 +2086,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 40-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 44-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 40/40 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 44/44 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

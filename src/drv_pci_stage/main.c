@@ -534,6 +534,7 @@ static int io_devctl_stage(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
                 req.frame.boot_session == g_drv.boot_session &&
                 req.frame.authority_epoch > g_drv.shadow.last_epoch) {
                 g_drv.shadow.last_epoch = req.frame.authority_epoch;
+                g_drv.shadow.last_sequence = 0u;
             }
         }
         g_drv.last_arbiter_pid = (int32_t)ctp->info.pid;

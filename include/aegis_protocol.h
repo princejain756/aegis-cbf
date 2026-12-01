@@ -48,6 +48,8 @@ extern "C" {
 #define AEGIS_DEV_OPERATOR          "/dev/aegis/operator"
 #define AEGIS_DEV_STAGE_HW          "/dev/aegis/stage_hw"
 #define AEGIS_SHM_STAGE_STATE       "/aegis_stage_shm"
+#define AEGIS_SHM_ARBITER_STATE     "/aegis_arbiter_shm"
+#define AEGIS_ARB_CKPT_MAGIC        0x41474138u /* "AGA8" */
 
 /* Stock QEMU PCI edu device (0x1234:0x11e8) registers */
 #define AEGIS_EDU_VENDOR_ID         0x1234u
@@ -273,6 +275,38 @@ typedef union {
 } aegis_hw_devctl_t;
 
 typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t boot_session;
+    uint64_t generation;
+    uint64_t hwm_authority_epoch;
+    uint64_t revoked_epoch;
+    uint64_t arbiter_restarts_count;
+    int32_t  last_arbiter_pid;
+    uint32_t planner_mode;
+    uint64_t cbf_projections_count;
+    uint64_t total_control_ticks;
+    uint64_t boundary_breaches_count;
+    uint64_t secpol_denials_count;
+    uint64_t arbiter_role_denials_count;
+    uint64_t rearm_rejections_count;
+    uint64_t stale_epochs_rejected;
+    uint64_t lease_expiries_count;
+    uint64_t driver_recoveries_count;
+    uint64_t invalid_mode_rejections;
+    uint64_t mode_cbf_projections[4];
+    uint64_t mode_stale_rejections[4];
+    double   min_clearance_mm;
+    double   min_cbf_h_mm;
+    int32_t  last_secpol_errno;
+    uint32_t crc32;
+} aegis_arb_ckpt_slot_t;
+
+typedef struct {
+    aegis_arb_ckpt_slot_t slots[2];
+} aegis_arb_ckpt_t;
+
+typedef struct {
     int32_t        planner_pid;
     motion_frame_t frame;
     uint32_t       secpol_probe_errno;
@@ -328,12 +362,13 @@ typedef struct {
     uint8_t  has_expected_epoch;
     uint8_t  has_expected_boot_session;
     uint8_t  has_operator_id;
-    uint8_t  reserved_flag;
+    uint8_t  has_expected_incarnation;
     double   x;
     double   y;
     double   z;
     uint64_t expected_epoch;
     uint64_t expected_boot_session;
+    uint64_t expected_incarnation;
     char     request_id[64];
     char     nonce[40];
     char     operator_id[40];
@@ -553,6 +588,12 @@ static inline bool aegis_cmd_requires_authority_fence(uint32_t kind) {
            kind == AEGIS_CMD_REARM;
 }
 
+static inline bool aegis_cmd_requires_operator_id(uint32_t kind) {
+    return kind != AEGIS_CMD_INVALID &&
+           kind != AEGIS_CMD_SYNC_CLOCK &&
+           kind != AEGIS_CMD_DROP_TELEMETRY;
+}
+
 static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool read_only) {
     if (!cmd) return false;
     if (cmd->kind < AEGIS_CMD_SET_TARGET || cmd->kind > AEGIS_CMD_OPERATOR_HEARTBEAT) {
@@ -562,22 +603,36 @@ static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool
         return false;
     }
     if (aegis_cmd_requires_authority_fence(cmd->kind)) {
-        if (!cmd->has_expected_boot_session || !cmd->has_expected_epoch) {
+        if (!cmd->has_expected_boot_session ||
+            !cmd->has_expected_epoch ||
+            !cmd->has_expected_incarnation) {
             return false;
         }
-    } else if (cmd->has_expected_epoch || cmd->has_expected_boot_session) {
+    } else if (cmd->has_expected_epoch ||
+               cmd->has_expected_boot_session ||
+               cmd->has_expected_incarnation) {
         return false;
     }
     if (cmd->has_expected_boot_session && cmd->expected_boot_session == 0u) {
         return false;
     }
+    if (cmd->has_expected_incarnation && cmd->expected_incarnation == 0u) {
+        return false;
+    }
     if (cmd->kind == AEGIS_CMD_SYNC_CLOCK) {
         return !cmd->has_operator_id && aegis_is_valid_token_str(cmd->nonce, 32u);
     }
-    if (cmd->has_operator_id && !aegis_is_valid_token_str(cmd->operator_id, 32u)) {
+    if (aegis_cmd_requires_operator_id(cmd->kind)) {
+        if (!cmd->has_operator_id || !aegis_is_valid_token_str(cmd->operator_id, 32u)) {
+            return false;
+        }
+    } else if (cmd->has_operator_id) {
         return false;
     }
     if (cmd->kind == AEGIS_CMD_REARM_BEGIN || cmd->kind == AEGIS_CMD_REARM) {
+        return aegis_is_valid_token_str(cmd->request_id, 48u);
+    }
+    if (cmd->kind == AEGIS_CMD_DISARM && cmd->request_id[0] != '\0') {
         return aegis_is_valid_token_str(cmd->request_id, 48u);
     }
     if (cmd->kind == AEGIS_CMD_SET_TARGET) {
@@ -595,13 +650,19 @@ static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool
 static inline bool aegis_cmd_matches_fence(
     const aegis_parsed_cmd_t *cmd,
     uint64_t boot_session,
-    uint64_t authority_epoch
+    uint64_t authority_epoch,
+    uint64_t arbiter_incarnation
 ) {
-    if (!cmd) return false;
-    if (!cmd->has_expected_boot_session || !cmd->has_expected_epoch) {
+    if (!cmd || !aegis_cmd_requires_authority_fence(cmd->kind)) return false;
+    if (!cmd->has_expected_boot_session ||
+        !cmd->has_expected_epoch ||
+        !cmd->has_expected_incarnation) {
         return false;
     }
-    if (cmd->expected_boot_session == 0u || cmd->expected_boot_session != boot_session) {
+    if (boot_session == 0u || cmd->expected_boot_session != boot_session) {
+        return false;
+    }
+    if (arbiter_incarnation == 0u || cmd->expected_incarnation != arbiter_incarnation) {
         return false;
     }
     if (cmd->expected_epoch != authority_epoch) {
@@ -737,6 +798,16 @@ static inline bool aegis_parse_operator_cmd_json(
             if (!p || val_bad || !aegis_parse_hex_u64_str(sess_str, &out->expected_boot_session)) {
                 return false;
             }
+        } else if (strcmp(key, "expected_incarnation") == 0) {
+            has_extra_non_nonce = true;
+            if (out->has_expected_incarnation) return false;
+            out->has_expected_incarnation = 1u;
+            char inc_str[32];
+            bool val_bad = false;
+            p = aegis_json_scan_string(p, inc_str, sizeof(inc_str), &val_bad);
+            if (!p || val_bad || !aegis_parse_hex_u64_str(inc_str, &out->expected_incarnation)) {
+                return false;
+            }
         } else if (strcmp(key, "operator_id") == 0) {
             has_extra_non_nonce = true;
             if (out->has_operator_id) return false;
@@ -819,6 +890,12 @@ typedef struct {
     uint64_t mode_stale_rejections[4];
     uint64_t invalid_mode_rejections;
     uint32_t exploit_probe_req_seq;
+    uint64_t arbiter_restarts_count;
+    uint8_t  session_witness_persisted;
+    char     disarm_ack_request_id[64];
+    uint64_t disarm_ack_epoch;
+    int64_t  disarm_ack_elapsed_ms;
+    char     disarm_ack_operator_id[40];
     int32_t  ring_count;
     aegis_event_row_t events[AEGIS_MAX_EVENTS_RING];
 } aegis_full_snapshot_t;

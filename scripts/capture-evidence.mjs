@@ -564,6 +564,7 @@ try {
       mode: "mlp_resection",
       expected_boot_session: basePkt.boot_session,
       expected_epoch: basePkt.authority_epoch,
+      expected_incarnation: basePkt.arbiter_incarnation,
     });
     await waitForWsCondition(
       wsCmd,
@@ -622,6 +623,7 @@ try {
         cmd: "rearm_begin",
         request_id: rid,
         expected_boot_session: fencePkt.boot_session,
+        expected_incarnation: fencePkt.arbiter_incarnation,
         expected_epoch: fencePkt.authority_epoch,
       });
       await sleep(1050);
@@ -629,6 +631,7 @@ try {
         cmd: "rearm",
         request_id: rid,
         expected_boot_session: fencePkt.boot_session,
+        expected_incarnation: fencePkt.arbiter_incarnation,
         expected_epoch: fencePkt.authority_epoch,
       });
       try {

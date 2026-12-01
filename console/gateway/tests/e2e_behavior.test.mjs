@@ -133,6 +133,8 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
     assert.equal(syncSnap.authority_epoch, preSyncEpoch, "sync_clock must not mutate authority_epoch");
 
     const bootSession = boot.boot_session;
+    const bootIncarnation = boot.arbiter_incarnation;
+    assert.match(bootIncarnation || "", /^0x[0-9A-Fa-f]{1,16}$/, "Expected valid arbiter_incarnation on boot packet");
 
     // 1. Unknown commands and unfenced/partially fenced mutating commands fail closed at WS gateway
     ws.send(JSON.stringify({ cmd: "nonexistent_cmd" }));
@@ -150,6 +152,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm",
         request_id: "e2e-bypass",
         expected_boot_session: bootSession,
+        expected_incarnation: bootIncarnation,
         expected_epoch: preSyncEpoch,
       })
     );
@@ -162,6 +165,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm_begin",
         request_id: "e2e-arm-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootIncarnation,
         expected_epoch: preSyncEpoch,
       })
     );
@@ -171,17 +175,21 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm",
         request_id: "e2e-arm-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootIncarnation,
         expected_epoch: preSyncEpoch,
       })
     );
     const armed = await waitForPacket(packets, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
     assert.equal(armed.boundary_breaches_count, 0);
 
-    // Verify immediate operator disarm succeeds cleanly right after rearm (P1-03)
-    ws.send(JSON.stringify({ cmd: "disarm" }));
+    // Verify immediate operator disarm succeeds cleanly right after rearm with correlated disarm_ack
+    ws.send(JSON.stringify({ cmd: "disarm", request_id: "e2e-disarm-1" }));
     const disarmedImmediate = await waitForPacket(
       packets,
-      (p) => p.motion_mode === "MOTION_INHIBITED" && p.applied_laser_mw === 0
+      (p) =>
+        p.motion_mode === "MOTION_INHIBITED" &&
+        p.applied_laser_mw === 0 &&
+        p.disarm_ack?.request_id === "e2e-disarm-1"
     );
     assert.equal(disarmedImmediate.actuator_output_confirmed, true);
 
@@ -190,6 +198,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm_begin",
         request_id: "e2e-arm-2",
         expected_boot_session: bootSession,
+        expected_incarnation: disarmedImmediate.arbiter_incarnation,
         expected_epoch: disarmedImmediate.authority_epoch,
       })
     );
@@ -199,6 +208,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm",
         request_id: "e2e-arm-2",
         expected_boot_session: bootSession,
+        expected_incarnation: disarmedImmediate.arbiter_incarnation,
         expected_epoch: disarmedImmediate.authority_epoch,
       })
     );
@@ -225,6 +235,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm_begin",
         request_id: "e2e-arm-3",
         expected_boot_session: bootSession,
+        expected_incarnation: deadlineMiss.arbiter_incarnation,
         expected_epoch: deadlineMiss.authority_epoch,
       })
     );
@@ -234,6 +245,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm",
         request_id: "e2e-arm-3",
         expected_boot_session: bootSession,
+        expected_incarnation: deadlineMiss.arbiter_incarnation,
         expected_epoch: deadlineMiss.authority_epoch,
       })
     );
@@ -255,6 +267,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm_begin",
         request_id: "e2e-arm-4",
         expected_boot_session: bootSession,
+        expected_incarnation: recovered.arbiter_incarnation,
         expected_epoch: recovered.authority_epoch,
       })
     );
@@ -264,6 +277,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         cmd: "rearm",
         request_id: "e2e-arm-4",
         expected_boot_session: bootSession,
+        expected_incarnation: recovered.arbiter_incarnation,
         expected_epoch: recovered.authority_epoch,
       })
     );
@@ -275,6 +289,7 @@ test("End-to-end WebSocket stream, malformed command rejection, unprimed rearm d
         y: 3.2,
         z: 0,
         expected_boot_session: bootSession,
+        expected_incarnation: armed4.arbiter_incarnation,
         expected_epoch: armed4.authority_epoch,
       })
     );
@@ -435,13 +450,15 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
 
     const boot = await waitForPacket(packets, (p) => p.schema === 2 && p.driver_online === true);
     const bootSession = boot.boot_session;
+    const bootInc = boot.arbiter_incarnation;
 
-    // 1. Arm target cleanly with boot_session + epoch 0 fence -> armed epoch 1.
+    // 1. Arm target cleanly with 3-tuple boot_session + incarnation + epoch 0 fence -> armed epoch 1.
     ws.send(
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "slow-arm-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: 0,
       })
     );
@@ -451,11 +468,13 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         cmd: "rearm",
         request_id: "slow-arm-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: 0,
       })
     );
     const armed = await waitForPacket(packets, (p) => p.authority_epoch >= 1 && p.motion_mode !== "MOTION_INHIBITED");
     const armedEpoch = armed.authority_epoch;
+    const armedInc = armed.arbiter_incarnation;
     const baselineRejects = armed.rearm_rejections_count ?? 0;
 
     // 1b. Gateway rejects unfenced & partially fenced mutating commands fail-closed before TCP proxy delivery.
@@ -478,6 +497,7 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
           y: 3.0,
           z: 0.0,
           expected_boot_session: bootSession,
+          expected_incarnation: armedInc,
           expected_epoch: armedEpoch,
         })
       );
@@ -488,17 +508,17 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
     ws.send(JSON.stringify({ cmd: "disarm" }));
     await sleep(30);
 
-    // Rearm attempts submitted BEFORE disarm confirmation MUST be rejected fail-closed at the gateway with disarm_pending.
+    // Rearm & set_target attempts submitted BEFORE disarm confirmation MUST be rejected fail-closed at the gateway with disarm_pending.
     const preDisarmPendingErrCount = errors.length;
     ws.send(
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "blocked-while-disarm-pending",
         expected_boot_session: bootSession,
+        expected_incarnation: armedInc,
         expected_epoch: armedEpoch,
       })
     );
-    // Stale set_target submitted behind disarm queues in delayed proxy and MUST fail fence check natively.
     ws.send(
       JSON.stringify({
         cmd: "set_target",
@@ -506,19 +526,30 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         y: -9.0,
         z: 5.0,
         expected_boot_session: bootSession,
+        expected_incarnation: armedInc,
         expected_epoch: armedEpoch,
       })
     );
 
-    // Wait until all 6 forwarded commands (4 set_target + disarm + 1 stale set_target) sit inside the delayed proxy queue.
+    // Wait until all 5 forwarded commands (4 set_target + disarm) sit inside the delayed proxy queue
+    // and both gateway disarm_pending rejection errors have arrived over WebSocket.
     const waitQueueDeadline = performance.now() + 2000;
-    while (proxyQueued.length < 6 && performance.now() < waitQueueDeadline) {
+    while (
+      (proxyQueued.length < 5 ||
+        !errors.slice(preDisarmPendingErrCount).some((e) => e.gateway_error === "disarm_pending" && e.cmd === "rearm_begin") ||
+        !errors.slice(preDisarmPendingErrCount).some((e) => e.gateway_error === "disarm_pending" && e.cmd === "set_target")) &&
+      performance.now() < waitQueueDeadline
+    ) {
       await sleep(15);
     }
-    assert.ok(proxyQueued.length >= 6, `Expected >= 6 queued TCP commands in delayed proxy, got ${proxyQueued.length}`);
+    assert.ok(proxyQueued.length >= 5, `Expected >= 5 queued TCP commands in delayed proxy, got ${proxyQueued.length}`);
     assert.ok(
       errors.slice(preDisarmPendingErrCount).some((e) => e.gateway_error === "disarm_pending" && e.cmd === "rearm_begin"),
       "Expected gateway disarm_pending error when rearm_begin arrives before disarm confirmation"
+    );
+    assert.ok(
+      errors.slice(preDisarmPendingErrCount).some((e) => e.gateway_error === "disarm_pending" && e.cmd === "set_target"),
+      "Expected gateway disarm_pending error when set_target arrives before disarm confirmation"
     );
 
     // 3. Release queued TCP lines gradually (25 ms per line) into real aegis_target_host.
@@ -532,18 +563,31 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         p.authority_epoch === armedEpoch + 1 &&
         p.motion_mode === "MOTION_INHIBITED" &&
         p.applied_laser_mw === 0 &&
-        p.actuator_output_confirmed === true
+        p.actuator_output_confirmed === true &&
+        p.disarm_ack?.epoch === armedEpoch + 1
     );
     const tDisarmConfirmed = performance.now();
 
     // Wait for confirmed disarm snapshot to pass through gateway and clear disarmRequired,
-    // then send stale-epoch & wrong-session rearms directly to test native C target fence rejection.
+    // then send stale-epoch & wrong-session rearms + stale set_target directly to test native C target fence rejection.
     await sleep(60);
+    ws.send(
+      JSON.stringify({
+        cmd: "set_target",
+        x: 14.0,
+        y: -9.0,
+        z: 5.0,
+        expected_boot_session: bootSession,
+        expected_incarnation: armedInc,
+        expected_epoch: armedEpoch,
+      })
+    );
     ws.send(
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "stale-after-disarm",
         expected_boot_session: bootSession,
+        expected_incarnation: armedInc,
         expected_epoch: armedEpoch,
       })
     );
@@ -552,6 +596,7 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         cmd: "rearm",
         request_id: "stale-after-disarm",
         expected_boot_session: bootSession,
+        expected_incarnation: armedInc,
         expected_epoch: armedEpoch,
       })
     );
@@ -560,6 +605,7 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         cmd: "rearm_begin",
         request_id: "wrong-session-after-disarm",
         expected_boot_session: "0xDEADBEEF",
+        expected_incarnation: armedInc,
         expected_epoch: armedEpoch + 1,
       })
     );
@@ -589,7 +635,7 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
     assert.equal(postDrainSnap.authority_epoch, armedEpoch + 1, "Stale/wrong-session fenced rearm must NOT advance epoch");
     assert.equal(postDrainSnap.motion_mode, "MOTION_INHIBITED", "Authority must remain inhibited after stale commands");
     assert.notEqual(Math.round(postDrainSnap.intent_target_mm[0]), 14, "Stale fenced set_target must NOT overwrite target");
-    assert.equal(errors.length, preErrCount + 3, `Unexpected extra gateway errors during delayed proxy test: ${JSON.stringify(errors)}`);
+    assert.equal(errors.length, preErrCount + 4, `Unexpected extra gateway errors during delayed proxy test: ${JSON.stringify(errors)}`);
 
     // 4. Fresh rearm bound to the NEW post-disarm epoch succeeds cleanly.
     const postDisarmEpoch = postDrainSnap.authority_epoch;
@@ -598,6 +644,7 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         cmd: "rearm_begin",
         request_id: "slow-arm-2",
         expected_boot_session: bootSession,
+        expected_incarnation: postDrainSnap.arbiter_incarnation,
         expected_epoch: postDisarmEpoch,
       })
     );
@@ -607,6 +654,7 @@ test("Delayed TCP proxy forwarding: bounded Disarm latency and mandatory authori
         cmd: "rearm",
         request_id: "slow-arm-2",
         expected_boot_session: bootSession,
+        expected_incarnation: postDrainSnap.arbiter_incarnation,
         expected_epoch: postDisarmEpoch,
       })
     );
@@ -662,11 +710,14 @@ test("Operator transport loss revokes armed authority natively while planner rem
 
     const boot = await waitForPacket(pkts1, (p) => p.schema === 2 && p.driver_online === true);
     const bootSession = boot.boot_session;
+    const bootInc = boot.arbiter_incarnation;
     sock1.write(
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "op-loss-1",
+        operator_id: "e2e_tcp_1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: boot.authority_epoch,
       }) + "\n"
     );
@@ -675,7 +726,9 @@ test("Operator transport loss revokes armed authority natively while planner rem
       JSON.stringify({
         cmd: "rearm",
         request_id: "op-loss-1",
+        operator_id: "e2e_tcp_1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: boot.authority_epoch,
       }) + "\n"
     );
@@ -747,11 +800,13 @@ test("Closing sole authenticated operator WebSocket revokes native authority whi
 
     const boot = await waitForPacket(opPackets, (p) => p.schema === 2 && p.driver_online === true);
     const bootSession = boot.boot_session;
+    const bootInc = boot.arbiter_incarnation;
     opWs.send(
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "ws-close-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: boot.authority_epoch,
       })
     );
@@ -761,6 +816,7 @@ test("Closing sole authenticated operator WebSocket revokes native authority whi
         cmd: "rearm",
         request_id: "ws-close-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: boot.authority_epoch,
       })
     );
@@ -806,11 +862,13 @@ test("Passive 30 Hz snapshot polling without operator_heartbeat expires native o
 
     const boot = await waitForPacket(packets, (p) => p.schema === 2 && p.driver_online === true);
     const bootSession = boot.boot_session;
+    const bootInc = boot.arbiter_incarnation;
     ws.send(
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "idle-lease-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: boot.authority_epoch,
       })
     );
@@ -820,6 +878,7 @@ test("Passive 30 Hz snapshot polling without operator_heartbeat expires native o
         cmd: "rearm",
         request_id: "idle-lease-1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: boot.authority_epoch,
       })
     );
@@ -878,16 +937,18 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
       }
     });
 
+    // 1) Fragmented JSON + coalesced 2-command TCP write across persistent newline framing
     const boot = await waitForPacket(pkts1, (p) => p.driver_online === true);
     const bootSession = boot.boot_session;
-
-    // 1) Fragmented JSON + coalesced 2-command TCP write across persistent newline framing
+    const bootInc = boot.arbiter_incarnation;
     const fragCmd = JSON.stringify({
       cmd: "set_target",
       x: 3.25,
       y: 4.5,
       z: -1.25,
+      operator_id: "tcp_owner_1",
       expected_boot_session: bootSession,
+      expected_incarnation: bootInc,
       expected_epoch: boot.authority_epoch,
     });
     const half = Math.floor(fragCmd.length / 2);
@@ -899,7 +960,9 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
         JSON.stringify({
           cmd: "set_planner_mode",
           mode: "adversarial_shortcut",
+          operator_id: "tcp_owner_1",
           expected_boot_session: bootSession,
+          expected_incarnation: bootInc,
           expected_epoch: boot.authority_epoch,
         }) +
         "\n"
@@ -917,7 +980,9 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "conn-replace-1",
+        operator_id: "tcp_owner_1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: updated.authority_epoch,
       }) + "\n"
     );
@@ -940,7 +1005,9 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
       JSON.stringify({
         cmd: "rearm",
         request_id: "conn-replace-1",
+        operator_id: "tcp_owner_1",
         expected_boot_session: bootSession,
+        expected_incarnation: bootInc,
         expected_epoch: preRejSnap.authority_epoch,
       }) + "\n"
     );
@@ -951,16 +1018,18 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
     assert.equal(rejected.motion_mode, "MOTION_INHIBITED");
     assert.equal(rejected.applied_laser_mw, 0);
 
-    // 3) Verify arbiter_incarnation emitted and cross-operator_id rearm rejected natively by C target
+    // 3) Verify arbiter_incarnation emitted, stale incarnation rejected, cross-operator_id rejected, and armed owner immutable
     const latestPkt = rejected;
     assert.match(latestPkt.arbiter_incarnation || "", /^0x[0-9A-Fa-f]{1,16}$/);
     const rejBefore = latestPkt.rearm_rejections_count ?? 0;
+    const roleDenBefore = latestPkt.arbiter_role_denials_count ?? 0;
     sock2.write(
       JSON.stringify({
         cmd: "rearm_begin",
         request_id: "op-bind-check",
         operator_id: "opA_1234",
         expected_boot_session: bootSession,
+        expected_incarnation: latestPkt.arbiter_incarnation,
         expected_epoch: latestPkt.authority_epoch,
       }) + "\n"
     );
@@ -971,6 +1040,7 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
         request_id: "op-bind-check",
         operator_id: "opB_9999",
         expected_boot_session: bootSession,
+        expected_incarnation: latestPkt.arbiter_incarnation,
         expected_epoch: latestPkt.authority_epoch,
       }) + "\n"
     );
@@ -979,6 +1049,74 @@ test("Host transport parity: fragmented/coalesced TCP frames and connection repl
       (p) => (p.rearm_rejections_count ?? 0) > rejBefore
     );
     assert.equal(opMismatchRej.motion_mode, "MOTION_INHIBITED");
+
+    sock2.write(
+      JSON.stringify({
+        cmd: "set_target",
+        x: 9.0,
+        y: 9.0,
+        z: 0.0,
+        operator_id: "opA_1234",
+        expected_boot_session: bootSession,
+        expected_incarnation: "0xDEAD",
+        expected_epoch: opMismatchRej.authority_epoch,
+      }) + "\n"
+    );
+    const staleIncSnap = await waitForPacket(
+      pkts2,
+      (p) =>
+        (p.arbiter_role_denials_count ?? 0) > roleDenBefore &&
+        Array.isArray(p.events) &&
+        p.events.some((e) => e.event === "CMD_EPOCH_REJECTED")
+    );
+    assert.notEqual(Math.round(staleIncSnap.intent_target_mm[0]), 9);
+
+    sock2.write(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "opA-live",
+        operator_id: "opA_1234",
+        expected_boot_session: bootSession,
+        expected_incarnation: staleIncSnap.arbiter_incarnation,
+        expected_epoch: staleIncSnap.authority_epoch,
+      }) + "\n"
+    );
+    await sleep(820);
+    sock2.write(
+      JSON.stringify({
+        cmd: "rearm",
+        request_id: "opA-live",
+        operator_id: "opA_1234",
+        expected_boot_session: bootSession,
+        expected_incarnation: staleIncSnap.arbiter_incarnation,
+        expected_epoch: staleIncSnap.authority_epoch,
+      }) + "\n"
+    );
+    const liveArmed = await waitForPacket(
+      pkts2,
+      (p) => p.motion_mode !== "MOTION_INHIBITED" && p.receipt?.request_id === "opA-live"
+    );
+    const armedDenBefore = liveArmed.arbiter_role_denials_count ?? 0;
+    sock2.write(
+      JSON.stringify({
+        cmd: "set_target",
+        x: -7.5,
+        y: 6.5,
+        z: 0.0,
+        operator_id: "opB_9999",
+        expected_boot_session: bootSession,
+        expected_incarnation: liveArmed.arbiter_incarnation,
+        expected_epoch: liveArmed.authority_epoch,
+      }) + "\n"
+    );
+    const ownerDenied = await waitForPacket(
+      pkts2,
+      (p) =>
+        (p.arbiter_role_denials_count ?? 0) > armedDenBefore &&
+        Array.isArray(p.events) &&
+        p.events.some((e) => e.event === "OP_OWNER_DENIED")
+    );
+    assert.notEqual(ownerDenied.intent_target_mm[0], -7.5);
     sock2.destroy();
     sock1.destroy();
   } finally {

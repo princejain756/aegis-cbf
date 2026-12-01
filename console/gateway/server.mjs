@@ -31,9 +31,15 @@ const ALLOWED_PLANNER_MODES = new Set([
 ]);
 
 const OPERATOR_STAMPED_CMDS = new Set([
+  "disarm",
+  "operator_heartbeat",
+  "freeze_planner",
+  "resume_planner",
+  "crash_driver",
+  "run_secpol_exploit",
+  "reset_demo",
   "rearm_begin",
   "rearm",
-  "operator_heartbeat",
   "set_target",
   "set_planner_mode",
 ]);
@@ -88,11 +94,19 @@ function parseRequiredAuthorityFence(parsed) {
   if (typeof bs !== "string" || !/^0x[0-9A-Fa-f]{1,16}$/.test(bs) || BigInt(bs) === 0n) {
     return { ok: false, reason: "invalid_expected_boot_session" };
   }
+  if (!Object.prototype.hasOwnProperty.call(parsed, "expected_incarnation")) {
+    return { ok: false, reason: "missing_expected_incarnation" };
+  }
+  const inc = parsed.expected_incarnation;
+  if (typeof inc !== "string" || !/^0x[0-9A-Fa-f]{1,16}$/.test(inc) || BigInt(inc) === 0n) {
+    return { ok: false, reason: "invalid_expected_incarnation" };
+  }
   return {
     ok: true,
     fields: {
       expected_epoch: ep,
       expected_boot_session: bs,
+      expected_incarnation: inc,
     },
   };
 }
@@ -127,6 +141,13 @@ export function validateCommandMessage(raw, options = {}) {
 
   if (readOnly) {
     return { ok: false, reason: "gateway_readonly" };
+  }
+
+  if (cmd === "disarm" && parsed.request_id !== undefined) {
+    if (typeof parsed.request_id !== "string" || !/^[A-Za-z0-9_-]{1,48}$/.test(parsed.request_id)) {
+      return { ok: false, reason: "invalid_request_id" };
+    }
+    return { ok: true, line: JSON.stringify({ cmd: "disarm", request_id: parsed.request_id }) };
   }
 
   if (ALLOWED_SIMPLE_CMDS.has(cmd)) {
@@ -251,12 +272,17 @@ export function startGateway(opts = {}) {
   let disarmMinEpoch = 0;
   let disarmTargetBoot = null;
   let disarmTargetIncarnation = null;
-  let disarmWasArmed = false;
+  let disarmPendingReqId = null;
+  let disarmClearOwnerOnConfirm = false;
   let disarmRetryTimer = null;
   let lastDisarmResendMs = 0;
   const pendingControl = [];
   let pendingTarget = null;
   let pendingSync = null;
+
+  function makeDisarmRequestId() {
+    return `disarm-${crypto.randomBytes(6).toString("hex")}`;
+  }
 
   function isDisarmConfirmed(snap) {
     return Boolean(
@@ -281,11 +307,19 @@ export function startGateway(opts = {}) {
 
   function sendImmediateDisarm(sock) {
     if (!sock || sock.destroyed || sock.connecting || !sock.writable) return;
+    if (!disarmPendingReqId) {
+      disarmPendingReqId = makeDisarmRequestId();
+    }
+    const disarmLine = JSON.stringify({
+      cmd: "disarm",
+      request_id: disarmPendingReqId,
+      operator_id: "gateway_watchdog",
+    });
     if ((sock.writableLength || 0) > maxUpstreamHardBytes) {
       pendingSync = null;
       pendingDisarm = {
         ws: null,
-        line: '{"cmd":"disarm"}',
+        line: disarmLine,
         cmd: "disarm",
         queuedAtMs: nowMs(),
       };
@@ -295,14 +329,14 @@ export function startGateway(opts = {}) {
     }
     lastDisarmResendMs = nowMs();
     try {
-      sock.write('{"cmd":"disarm"}\n', (err) => {
+      sock.write(disarmLine + "\n", (err) => {
         if (err && tcpSock === sock && !sock.destroyed) {
-          markDisarmRequired();
+          markDisarmRequired(disarmPendingReqId);
           sock.destroy();
         }
       });
     } catch {
-      markDisarmRequired();
+      markDisarmRequired(disarmPendingReqId);
       if (!sock.destroyed) sock.destroy();
     }
   }
@@ -323,8 +357,9 @@ export function startGateway(opts = {}) {
     }
   }
 
-  function markDisarmRequired() {
+  function markDisarmRequired(reqId = null) {
     disarmRequired = true;
+    disarmPendingReqId = reqId || disarmPendingReqId || makeDisarmRequestId();
     if (lastTargetSnapshot) {
       const ep = Number.isInteger(lastTargetSnapshot.authority_epoch) ? lastTargetSnapshot.authority_epoch : 0;
       const bs = typeof lastTargetSnapshot.boot_session === "string" ? lastTargetSnapshot.boot_session : null;
@@ -332,18 +367,13 @@ export function startGateway(opts = {}) {
         typeof lastTargetSnapshot.arbiter_incarnation === "string"
           ? lastTargetSnapshot.arbiter_incarnation
           : null;
-      const armedNow =
-        lastTargetSnapshot.authority_label === "Armed" ||
-        lastTargetSnapshot.motion_mode !== "MOTION_INHIBITED";
       if (!disarmTargetBoot || (bs && disarmTargetBoot !== bs)) {
         disarmTargetBoot = bs;
         disarmTargetIncarnation = inc;
         disarmMinEpoch = ep;
-        disarmWasArmed = armedNow;
       } else {
         disarmTargetIncarnation = inc || disarmTargetIncarnation;
         disarmMinEpoch = Math.max(disarmMinEpoch, ep);
-        if (armedNow) disarmWasArmed = true;
       }
     }
     ensureDisarmRetryTimer();
@@ -412,7 +442,7 @@ export function startGateway(opts = {}) {
       ok = sock.write(entry.line + "\n", (err) => {
         if (err) {
           if (entry.cmd === "disarm") {
-            markDisarmRequired();
+            markDisarmRequired(disarmPendingReqId);
             if (tcpSock === sock && !sock.destroyed) {
               sock.destroy();
             }
@@ -428,7 +458,7 @@ export function startGateway(opts = {}) {
       });
     } catch {
       if (entry.cmd === "disarm") {
-        markDisarmRequired();
+        markDisarmRequired(disarmPendingReqId);
       }
       notifyUpstreamError(entry, "target_write_failed");
       return false;
@@ -512,7 +542,11 @@ export function startGateway(opts = {}) {
     }
     const entry = {
       ws: null,
-      line: '{"cmd":"disarm"}',
+      line: JSON.stringify({
+        cmd: "disarm",
+        request_id: disarmPendingReqId,
+        operator_id: "gateway_watchdog",
+      }),
       cmd: "disarm",
       queuedAtMs: nowMs(),
     };
@@ -670,17 +704,31 @@ export function startGateway(opts = {}) {
           if (parsedSnap && parsedSnap.schema === 2) {
             lastTargetSnapshot = parsedSnap;
             if (disarmRequired) {
-              const epochAdvanced =
-                !disarmWasArmed ||
-                !disarmTargetBoot ||
-                parsedSnap.boot_session !== disarmTargetBoot ||
-                (Boolean(disarmTargetIncarnation) &&
-                  typeof parsedSnap.arbiter_incarnation === "string" &&
-                  parsedSnap.arbiter_incarnation !== disarmTargetIncarnation) ||
-                (Number.isInteger(parsedSnap.authority_epoch) && parsedSnap.authority_epoch > disarmMinEpoch);
-              if (isDisarmConfirmed(parsedSnap) && epochAdvanced) {
+              const ackMatched = Boolean(
+                disarmPendingReqId &&
+                  parsedSnap.disarm_ack &&
+                  parsedSnap.disarm_ack.request_id === disarmPendingReqId &&
+                  (!disarmTargetBoot ||
+                    parsedSnap.boot_session !== disarmTargetBoot ||
+                    (Number.isInteger(parsedSnap.authority_epoch) &&
+                      parsedSnap.authority_epoch > disarmMinEpoch))
+              );
+              const boundaryRestarted = Boolean(
+                disarmTargetBoot &&
+                  (parsedSnap.boot_session !== disarmTargetBoot ||
+                    (Boolean(disarmTargetIncarnation) &&
+                      typeof parsedSnap.arbiter_incarnation === "string" &&
+                      parsedSnap.arbiter_incarnation !== disarmTargetIncarnation &&
+                      Number.isInteger(parsedSnap.authority_epoch) &&
+                      parsedSnap.authority_epoch > disarmMinEpoch))
+              );
+              if (isDisarmConfirmed(parsedSnap) && (ackMatched || boundaryRestarted)) {
                 disarmRequired = false;
-                disarmWasArmed = false;
+                disarmPendingReqId = null;
+                if (disarmClearOwnerOnConfirm) {
+                  activeOperatorWs = null;
+                  disarmClearOwnerOnConfirm = false;
+                }
                 stopDisarmRetryTimer();
               } else if (nowMs() - lastDisarmResendMs >= disarmRetryMs) {
                 sendImmediateDisarm(sock);
@@ -750,19 +798,28 @@ export function startGateway(opts = {}) {
           );
           return;
         }
-        activeOperatorWs = ws;
       }
       if (cmdName === "disarm") {
-        if (activeOperatorWs && activeOperatorWs !== ws) {
-          activeOperatorWs = null;
+        const reqId =
+          parsedCmd && typeof parsedCmd.request_id === "string" && parsedCmd.request_id.length > 0
+            ? parsedCmd.request_id
+            : makeDisarmRequestId();
+        if (parsedCmd) {
+          parsedCmd = { ...parsedCmd, request_id: reqId };
         }
-        markDisarmRequired();
+        if (activeOperatorWs && activeOperatorWs !== ws) {
+          disarmClearOwnerOnConfirm = true;
+        }
+        markDisarmRequired(reqId);
       }
-      if (disarmRequired && (cmdName === "rearm_begin" || cmdName === "rearm")) {
+      if (disarmRequired && cmdName && cmdName !== "sync_clock" && cmdName !== "disarm") {
         sendBounded(ws, JSON.stringify({ gateway_error: "disarm_pending", cmd: cmdName }), {
           kind: "control_error",
         });
         return;
+      }
+      if (!readOnly && cmdName && cmdName !== "sync_clock" && cmdName !== "disarm") {
+        activeOperatorWs = ws;
       }
       if (!tcpSock || tcpSock.destroyed || tcpSock.connecting || !tcpSock.writable) {
         sendBounded(ws, JSON.stringify({ gateway_error: "target_unavailable", cmd: cmdName }), {

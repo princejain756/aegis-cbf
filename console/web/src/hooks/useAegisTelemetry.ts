@@ -59,12 +59,15 @@ export function useAegisTelemetry() {
     requestId: string;
     bootSession: string;
     epoch: number;
+    incarnation: string;
   } | null>(null);
   const rearmBaselineRef = useRef<{ bootSession: string; epoch: number; rejections: number } | null>(null);
   const disarmBaselineRef = useRef<{
     bootSession: string;
     minEpoch: number;
     allowSameEpochHeldConfirm: boolean;
+    requestId?: string;
+    arbiterIncarnation?: string;
   } | null>(null);
   const lastSnapshotRef = useRef<AegisTelemetrySnapshot | null>(null);
   const sourceFreshnessRef = useRef<SourceFreshnessState | null>(null);
@@ -415,15 +418,18 @@ export function useAegisTelemetry() {
                 setPendingRearmId(null);
               }
               initialSyncPendingRef.current = false;
+              const obsDisarmId = `disarm-obs-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
               disarmBaselineRef.current = {
                 bootSession: data.boot_session,
                 minEpoch: data.authority_epoch,
                 allowSameEpochHeldConfirm: true,
+                requestId: obsDisarmId,
+                arbiterIncarnation: data.arbiter_incarnation,
               };
               if (!readOnlyGatewayRef.current && !obsLossDisarmSentRef.current && ws.readyState === WebSocket.OPEN) {
                 obsLossDisarmSentRef.current = true;
                 try {
-                  ws.send(JSON.stringify({ cmd: "disarm" }));
+                  ws.send(JSON.stringify({ cmd: "disarm", request_id: obsDisarmId }));
                 } catch {
                   /* ignore transient send error */
                 }
@@ -536,7 +542,16 @@ export function useAegisTelemetry() {
               } else if (phase === "DISARM_PENDING") {
                 const base = disarmBaselineRef.current;
                 const epochFresh = !base || base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch;
-                if (isHeldConfirmed && epochFresh) {
+                const ackMatched = Boolean(
+                  !base?.requestId ||
+                    base.bootSession !== data.boot_session ||
+                    (Boolean(base.arbiterIncarnation) &&
+                      Boolean(data.arbiter_incarnation) &&
+                      data.arbiter_incarnation !== base.arbiterIncarnation &&
+                      epochFresh) ||
+                    (data.disarm_ack?.request_id === base.requestId && epochFresh)
+                );
+                if (isHeldConfirmed && epochFresh && ackMatched) {
                   disarmBaselineRef.current = null;
                   setRearmNotice(null);
                   setAuthorityPhaseSync("HELD_CONFIRMED");
@@ -697,10 +712,13 @@ export function useAegisTelemetry() {
           initialSyncPendingRef.current = false;
           const curBoot = lastBootRef.current || "";
           const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+          const obsLossId = `disarm-stale-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
           disarmBaselineRef.current = {
             bootSession: curBoot,
             minEpoch: curEpoch,
             allowSameEpochHeldConfirm: true,
+            requestId: obsLossId,
+            arbiterIncarnation: lastSnapshotRef.current?.arbiter_incarnation,
           };
           setRearmNotice(
             challengeExpired
@@ -718,7 +736,7 @@ export function useAegisTelemetry() {
           ) {
             obsLossDisarmSentRef.current = true;
             try {
-              ws.send(JSON.stringify({ cmd: "disarm" }));
+              ws.send(JSON.stringify({ cmd: "disarm", request_id: obsLossId }));
             } catch {
               /* ignore transient send error */
             }
@@ -769,7 +787,11 @@ export function useAegisTelemetry() {
       if (ws && ws.readyState === WebSocket.OPEN) {
         const wirePayload: Record<string, unknown> = { ...payload };
         const snapNow = lastSnapshotRef.current;
-        const stampFence = (bootSession: string | undefined, epoch: number | undefined) => {
+        const stampFence = (
+          bootSession: string | undefined,
+          epoch: number | undefined,
+          incarnation: string | undefined
+        ) => {
           if (
             wirePayload.expected_boot_session === undefined &&
             typeof bootSession === "string" &&
@@ -786,6 +808,14 @@ export function useAegisTelemetry() {
           ) {
             wirePayload.expected_epoch = epoch;
           }
+          if (
+            wirePayload.expected_incarnation === undefined &&
+            typeof incarnation === "string" &&
+            /^0x[0-9A-Fa-f]{1,16}$/.test(incarnation) &&
+            BigInt(incarnation) !== 0n
+          ) {
+            wirePayload.expected_incarnation = incarnation;
+          }
         };
 
         if (payload.cmd === "rearm_begin" && typeof payload.request_id === "string") {
@@ -793,10 +823,11 @@ export function useAegisTelemetry() {
             pendingRearmBeginFenceRef.current = null;
             return false;
           }
-          stampFence(snapNow.boot_session, snapNow.authority_epoch);
+          stampFence(snapNow.boot_session, snapNow.authority_epoch, snapNow.arbiter_incarnation);
           if (
             typeof wirePayload.expected_boot_session !== "string" ||
-            typeof wirePayload.expected_epoch !== "number"
+            typeof wirePayload.expected_epoch !== "number" ||
+            typeof wirePayload.expected_incarnation !== "string"
           ) {
             pendingRearmBeginFenceRef.current = null;
             return false;
@@ -805,6 +836,7 @@ export function useAegisTelemetry() {
             requestId: payload.request_id,
             bootSession: wirePayload.expected_boot_session,
             epoch: wirePayload.expected_epoch,
+            incarnation: wirePayload.expected_incarnation,
           };
         } else if (payload.cmd === "rearm" && typeof payload.request_id === "string") {
           const beginFence =
@@ -812,13 +844,14 @@ export function useAegisTelemetry() {
               ? pendingRearmBeginFenceRef.current
               : null;
           if (beginFence) {
-            stampFence(beginFence.bootSession, beginFence.epoch);
+            stampFence(beginFence.bootSession, beginFence.epoch, beginFence.incarnation);
           } else if (snapNow) {
-            stampFence(snapNow.boot_session, snapNow.authority_epoch);
+            stampFence(snapNow.boot_session, snapNow.authority_epoch, snapNow.arbiter_incarnation);
           }
           if (
             typeof wirePayload.expected_boot_session !== "string" ||
-            typeof wirePayload.expected_epoch !== "number"
+            typeof wirePayload.expected_epoch !== "number" ||
+            typeof wirePayload.expected_incarnation !== "string"
           ) {
             pendingRearmBeginFenceRef.current = null;
             return false;
@@ -854,22 +887,30 @@ export function useAegisTelemetry() {
           if (!snapNow) {
             return false;
           }
-          stampFence(snapNow.boot_session, snapNow.authority_epoch);
+          stampFence(snapNow.boot_session, snapNow.authority_epoch, snapNow.arbiter_incarnation);
           if (
             typeof wirePayload.expected_boot_session !== "string" ||
-            typeof wirePayload.expected_epoch !== "number"
+            typeof wirePayload.expected_epoch !== "number" ||
+            typeof wirePayload.expected_incarnation !== "string"
           ) {
             return false;
           }
         } else if (payload.cmd === "disarm") {
           clearPendingRearm(null);
           rearmBaselineRef.current = null;
+          const disarmReqId =
+            typeof wirePayload.request_id === "string" && wirePayload.request_id.length > 0
+              ? wirePayload.request_id
+              : `disarm-ui-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+          wirePayload.request_id = disarmReqId;
           const curBoot = lastBootRef.current || "";
           const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
           disarmBaselineRef.current = {
             bootSession: curBoot,
             minEpoch: curEpoch,
             allowSameEpochHeldConfirm: false,
+            requestId: disarmReqId,
+            arbiterIncarnation: lastSnapshotRef.current?.arbiter_incarnation,
           };
           setAuthorityPhaseSync("DISARM_PENDING");
         } else if (payload.cmd === "reset_demo") {
