@@ -250,7 +250,7 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 
 ## Module 7: Reproducing All 7 Live QNX 8.0 Verification Gates (Gates 1, 2, 3, 4, 4b, 5, and 5b)
 
-From the repository root, verify all host invariants (12/12 C11 suites + 4-baseline OOD eval + WebSocket E2E + truthContract tests):
+From the repository root, verify all host invariants (12/12 C11 suites + 4-baseline OOD eval + WebSocket E2E + truthContract tests + `scripts/verify-evidence.sh` provenance audit):
 ```bash
 ./scripts/verify-gates.sh --mode host
 ```
@@ -263,16 +263,18 @@ source ~/qnx800/qnxsdp-env.sh
 (cd /tmp/aegis-qemu && mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
 QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
+./scripts/verify-evidence.sh
 ```
 
-### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`)
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x11B09A76D1694`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes, SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x11B09A76D1694), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=295 mode=1, +1 post-ack projections, breaches=0) + Mode-3 stale replay (rejected seq=299 mode=3 epoch=0 cur_epoch=1, last_actuated_seq=298 < 299, +1 post-ack rejections) verified
-[PASS] Gate 4b: Fresh nominal frame (seq=302, lease=197ms) -> OS SIGSTOP (pid=462870, rc=0) -> LEASE_EXPIRED hold (+216ms, epoch 1 revoked, 0 mW confirmed, held across SIGCONT)
-[PASS] Gate 5: SIGSEGV pid 446466 -> 819202, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=819202) inhibited 850 mW -> 0 mW while safety_arbiter pid=446485 was SIGSTOPped
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=1994 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=1997 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=1996 < 1997, +1 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (seq=2001 mode=0 epoch=5, lease=182ms) -> OS SIGSTOP (pid=352271, rc=0) -> LEASE_EXPIRED hold (+209ms, epoch 5 revoked, 0 mW confirmed) -> SIGCONT (rc=0, +25 resumed mode=0 proposals rejected while held)
+[PASS] Gate 5: SIGSEGV pid 757762 -> 831490, 0 lost steps, CRC valid, held until rearm
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=348179 was SIGSTOPped
+[PASS] verify-evidence: 22/22 public SHA-256 + 27/27 receipt digests + 3 telemetry snapshots matched unified boot_session=0x11B09A76D1694
 ```
 
 **Final Self-Check Rubric:**

@@ -591,7 +591,7 @@ if (dist &lt; AEGIS_LASER_INTERLOCK_MM || min_final_d &lt; AEGIS_LASER_INTERLOCK
         <p>Run the automated verification scripts locally or against QNX 8.0 QEMU across all 7 named live verification gates (Gate 1 process/RT priority partitioning, Gate 2 PCI EDU BAR0/MSI interrupts, Gate 3 negative secpol matrix, Gate 4 frame-bound mode=1 CBF projection and mode=3 stale-epoch replay, Gate 4b OS-level <code>ai_planner</code> <code>SIGSTOP</code> <code>250 ms LEASE_EXPIRED</code> hold across <code>SIGCONT</code>, Gate 5 <code>SIGSEGV</code> CRC32 recovery, and Gate 5b autonomous driver watchdog inhibit under arbiter <code>SIGSTOP</code>):</p>
         <div class="code-wrap">
           <button class="copy-btn" type="button">Copy</button>
-<pre><code># 1. Host C11 invariants (12 suites + 4-baseline OOD eval) + daemon + truthContract tests
+<pre><code># 1. Host C11 invariants (12 suites + 4-baseline OOD eval) + daemon + truthContract + verify-evidence.sh
 ./scripts/verify-gates.sh --mode host
 
 # 2. Cross-compile QNX 8.0 ELF binaries, merge policy &amp; rebuild secure QEMU image
@@ -600,12 +600,13 @@ source ~/qnx800/qnxsdp-env.sh
 ./scripts/merge-secpol.sh --base /tmp/aegis-qemu/base.secpol --out /tmp/aegis-qemu/merged.secpol
 (cd /tmp/aegis-qemu &amp;&amp; mkqnximage --type=qemu --arch=x86_64 --secpol=secure --policy=/tmp/aegis-qemu/merged.secpol --build)
 
-# 3. Boot QEMU from /tmp/aegis-qemu/output and run all 7 live QNX gates (Gates 1, 2, 3, 4, 4b, 5, and 5b; verify-gates.sh polls serial until QNX 8.0 is ready)
+# 3. Boot QEMU from /tmp/aegis-qemu/output and run all 7 live QNX gates + evidence integrity verifier
 QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_PORT=22223 ./scripts/run-qemu.sh --background
-./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080</code></pre>
+./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
+./scripts/verify-evidence.sh</code></pre>
         </div>
         <div class="callout-fault">
-          <strong>Expected Negative Exercises:</strong> Test failure injection on purpose: (1) run the three confined negative probes separately: <code>on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once</code>, <code>--probe-operator</code>, and <code>--probe-priority</code> (each call returns <code>errno=1 (EPERM)</code>); (2) sending <code>{"cmd":"rearm"}</code> without a 750 ms <code>rearm_begin</code> hold must increment <code>rearm_rejections_count</code> without moving <code>secpol_denials_count</code>; (3) freezing <code>ai_planner</code> with <code>kill -STOP</code> from a fresh nominal frame triggers Gate 4b <code>LEASE_EXPIRED</code> (<code>0 mW</code> confirmed) and remains held across <code>SIGCONT</code>.
+          <strong>Expected Negative Exercises (Unified Session <code>0x11B09A76D1694</code>):</strong> Test failure injection on purpose: (1) run the three confined negative probes separately: <code>on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once</code>, <code>--probe-operator</code>, and <code>--probe-priority</code> (each call returns <code>errno=1 (EPERM)</code>); (2) sending <code>{"cmd":"rearm"}</code> without a 750 ms <code>rearm_begin</code> hold must increment <code>rearm_rejections_count</code> without moving <code>secpol_denials_count</code>; (3) freezing <code>ai_planner</code> with <code>kill -STOP</code> from a fresh nominal frame triggers Gate 4b <code>LEASE_EXPIRED</code> (<code>0 mW</code> confirmed, <code>+25</code> resumed <code>mode=0</code> proposals rejected across <code>SIGCONT</code>). All public SHA-256s, build receipt digests (<code>docs/evidence/qnx-build-receipt.txt</code>), and exported telemetry (<code>docs/evidence/unified-telemetry-snapshots.json</code>) verify via <code>./scripts/verify-evidence.sh</code>.
         </div>
         <label class="check-row"><input type="checkbox" data-mod="m7" /> Verified all 7 live QNX gates (1, 2, 3, 4, 4b, 5, and 5b) cleanly</label>
       </section>
