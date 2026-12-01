@@ -176,7 +176,7 @@ struct sigevent sev;
 SIGEV_PULSE_INIT(&sev, g_drv.self_coid, 72, g_drv.irq_pulse_code, 0);
 g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &sev, _NTO_INTR_FLAGS_TRK_MSK);
 ```
-Inside `on_edu_irq_pulse`, read `AEGIS_EDU_REG_IRQ_STATUS` (`0x24`), write `AEGIS_EDU_REG_IRQ_ACK` (`0x64`), update the checkpoint counter, and call `InterruptUnmask(g_drv.irq_vector, g_drv.irq_id)`. On QNX 8.0 QEMU, this spawns a dedicated second thread (`pidin` shows threads `1` and `2` on `drv_pci_stage`) and delivers MSI pulses on the assigned `CAPID_MSI` IRQ vector (for example `259` in session `0x1C217B8113B5E`).
+Inside `on_edu_irq_pulse`, read `AEGIS_EDU_REG_IRQ_STATUS` (`0x24`), write `AEGIS_EDU_REG_IRQ_ACK` (`0x64`), update the checkpoint counter, and call `InterruptUnmask(g_drv.irq_vector, g_drv.irq_id)`. On QNX 8.0 QEMU, this spawns a dedicated second thread (`pidin` shows threads `1` and `2` on `drv_pci_stage`) and delivers MSI pulses on the assigned `CAPID_MSI` IRQ vector (for example `256` in session `0x1AC35BB5BCA21`).
 
 ---
 
@@ -271,24 +271,24 @@ QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_POR
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```
 
-### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1C217B8113B5E`)
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1AC35BB5BCA21`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1C217B8113B5E), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1AC35BB5BCA21), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=839 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=842 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=841 < 842, +2 post-ack mode_stale_rejections[3]) verified
-[PASS] Gate 4b: Frame receipt (pre_seq=846 final_seq=846 mode=0 epoch=5, lease=187ms) -> OS SIGSTOP (pid=253971, rc=0) -> LEASE_EXPIRED hold (+190ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +24 resumed mode=0 proposals rejected while held)
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=810 mode=1, +2 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=814 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=813 < 814, +1 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (pre_seq=818 final_seq=819 mode=0 epoch=5, lease=174ms) -> OS SIGSTOP (pid=253971, rc=0) -> LEASE_EXPIRED hold (+229ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +25 resumed mode=0 proposals rejected while held)
 [PASS] Gate 5: SIGSEGV pid 741378 -> 815106, 0 lost steps, CRC valid, held until rearm
-[GATE5B_RAW] stop_cmd: kill -STOP 253970 -> STOP5B_RC=0
-[GATE5B_RAW] pidin_stopped: 253970   1 STOPPED        safety_arbiter
+[GATE5B_RAW] stop_cmd: kill -STOP 249873 -> STOP5B_RC=0
+[GATE5B_RAW] pidin_stopped: 249873   1 STOPPED        safety_arbiter
 [GATE5B_RAW] watchdog_counts: before=0 during=1
-[GATE5B_RAW] watchdog_event: Dec 01 14:08:26.659           aegis_drv_pci.815106             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
-[GATE5B_RAW] cont_cmd: kill -CONT 253970 -> CONT5B_RC=0
-[GATE5B_RAW] post_resume_confirmed: seq=1001 mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=815106) inhibited 850 mW -> 0 mW while safety_arbiter pid=253970 was SIGSTOPped (stop_rc=0, state=STOPPED, cont_rc=0)
-[PASS] reset_demo minimum preservation: boot_session=0x1C217B8113B5E min_cbf_h=0.012mm -> 0.012mm (min_clearance=2.012mm -> 2.012mm)
-[PASS] live_qnx_epoch_fence: session=0x1C217B8113B5E stale_expected_epoch=0 cur_epoch=11 rejections=1->2
-[PASS] Gate 7b: Live QNX sync_clock probes verified | standard(session=0x1C217B8113B5E, nonce=verify-qnx-sync-v29, sync_elapsed_ms=40998, snap_elapsed_ms=40999, target_age_ms=1, rtt_ms=6.7, event_seq=40->40, epoch=11->11) | reserved_nonce(session=0x1C217B8113B5E, nonce=drop_telemetry, sync_elapsed_ms=41040, snap_elapsed_ms=41041, target_age_ms=1, rtt_ms=6.1, event_seq=40->40, epoch=11->11)
-[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 8/8 parsed QNX gates matched unified boot_session=0x1C217B8113B5E
+[GATE5B_RAW] watchdog_event: Dec 01 14:49:52.758           aegis_drv_pci.815106             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
+[GATE5B_RAW] cont_cmd: kill -CONT 249873 -> CONT5B_RC=0
+[GATE5B_RAW] post_resume_confirmed: seq=983 mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=815106) inhibited 850 mW -> 0 mW while safety_arbiter pid=249873 was SIGSTOPped (stop_rc=0, state=STOPPED, cont_rc=0)
+[PASS] reset_demo minimum preservation: boot_session=0x1AC35BB5BCA21 min_cbf_h=0.012mm -> 0.012mm (min_clearance=2.012mm -> 2.012mm)
+[PASS] live_qnx_epoch_fence: session=0x1AC35BB5BCA21 stale_expected_epoch=0 cur_epoch=11 rejections=1->2
+[PASS] Gate 7b: Live QNX sync_clock probes verified | standard(session=0x1AC35BB5BCA21, nonce=verify-qnx-sync-v29, sync_elapsed_ms=40358, snap_elapsed_ms=40358, target_age_ms=0, rtt_ms=8.1, event_seq=40->40, epoch=11->11) | reserved_nonce(session=0x1AC35BB5BCA21, nonce=drop_telemetry, sync_elapsed_ms=40402, snap_elapsed_ms=40402, target_age_ms=0, rtt_ms=4.8, event_seq=40->40, epoch=11->11)
+[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 8/8 parsed QNX gates matched unified boot_session=0x1AC35BB5BCA21
 [PASS] verify-evidence --self-test: 31/31 negative tamper tests rejected fail-closed
 ```
 

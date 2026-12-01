@@ -1,6 +1,6 @@
 # AEGIS-CBF Machine-Generated QNX SDP 8.0 Build & Pre-Boot Receipt
-# native_sources_commit: afb571ad0509dc482bef7d697b7501ac1bb9f896
-# generated_utc: 2026-12-01T14:07:38Z
+# native_sources_commit: c97b143d672e52fd29a98ac2cf85d6a742321656
+# generated_utc: 2026-12-01T14:49:05Z
 
 ## qcc -V
 cc: targets available in /root/qnx800/host/linux/x86_64/etc/qcc:
@@ -41,12 +41,12 @@ qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude s
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude src/supervisor_d/main.c -o build/qnx/supervisor_d -lslog2 -lsecpol
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude src/telemetry_gw/main.c -o build/qnx/telemetry_gw -lslog2 -lsocket -lsecpol
 [build-qnx] Built QNX artifacts:
--rw-r--r-- 1 root root 1008 Dec  1 14:07 /root/aegis-cbf-build/aegis-cbf/build/qnx/aegis.secpol.bin
--rwxr-xr-x 1 root root 41K Dec  1 14:07 /root/aegis-cbf-build/aegis-cbf/build/qnx/drv_pci_stage
--rwxr-xr-x 1 root root 49K Dec  1 14:07 /root/aegis-cbf-build/aegis-cbf/build/qnx/safety_arbiter
--rwxr-xr-x 1 root root 49K Dec  1 14:07 /root/aegis-cbf-build/aegis-cbf/build/qnx/ai_planner
--rwxr-xr-x 1 root root 19K Dec  1 14:07 /root/aegis-cbf-build/aegis-cbf/build/qnx/supervisor_d
--rwxr-xr-x 1 root root 27K Dec  1 14:07 /root/aegis-cbf-build/aegis-cbf/build/qnx/telemetry_gw
+-rw-r--r-- 1 root root 1008 Dec  1 14:49 /root/aegis-cbf-build/aegis-cbf/build/qnx/aegis.secpol.bin
+-rwxr-xr-x 1 root root 41K Dec  1 14:49 /root/aegis-cbf-build/aegis-cbf/build/qnx/drv_pci_stage
+-rwxr-xr-x 1 root root 49K Dec  1 14:49 /root/aegis-cbf-build/aegis-cbf/build/qnx/safety_arbiter
+-rwxr-xr-x 1 root root 49K Dec  1 14:49 /root/aegis-cbf-build/aegis-cbf/build/qnx/ai_planner
+-rwxr-xr-x 1 root root 19K Dec  1 14:49 /root/aegis-cbf-build/aegis-cbf/build/qnx/supervisor_d
+-rwxr-xr-x 1 root root 27K Dec  1 14:49 /root/aegis-cbf-build/aegis-cbf/build/qnx/telemetry_gw
 [build-qnx] Staged binaries into /root/aegis-cbf-build/qemu-vm/local/files/system/bin/.
 [build-qnx] Merge your base QEMU policy and rebuild the QEMU image:
   ./scripts/merge-secpol.sh --base /path/to/base.secpol --out /root/aegis-cbf-build/qemu-vm/merged.secpol
@@ -80,9 +80,9 @@ For full list of options, run "mkqnximage --options"
 a0e9e1af003bee92edbd8e45f8e988e9450353ced72ba84e368771390673cfaa  build/qnx/ai_planner
 d0c244c69d99c135d2cdbe3d02016cd30ccd80bda20c25c4114155f49ff6cb02  build/qnx/telemetry_gw
 d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805  build/qnx/aegis.secpol.bin
-51e63d1634b8cf6a6a358dd50f21bc660b47ae9f4f7d03e83b4d0f7bb3512de0  /root/aegis-cbf-build/qemu-vm/output/ifs.bin
+722f6569845f12eb4f97e1b3406246784562cd18dcf7019928010e1017f05093  /root/aegis-cbf-build/qemu-vm/output/ifs.bin
 5668a42db43b787d70b2af6aa0dbf6cc432508a709b24c7d0708b5405ee9e1f4  /root/aegis-cbf-build/qemu-vm/output/disk-qemu.vmdk
-22b2103a134030967afccd5503598d5a5c8dfd6358cd20d56c663607aeb0639e  /root/aegis-cbf-build/qemu-vm/output/disk-qemu
+f933b77d0de38660196d2d6813ec5b15b66c952127ae4dfa380b18ca71561d90  /root/aegis-cbf-build/qemu-vm/output/disk-qemu
 e2b1b15d26c0022c293baf9df9eefe4f7ed3a3b6f3e91f67132ebf394e7c770c  /root/aegis-cbf-build/merged.secpol
 f7d8b233ba92d60dae7b4d4febc83f14479a1ca6e5326fb89a75498d914556e3  /root/aegis-cbf-build/qemu-vm/local/options
 e7d3d6be74d28bde72617514f23e36c289eb0c1ae6f91655a500cf2e35544856  /root/aegis-cbf-build/qemu-vm/output/build/secpol.bin
@@ -104,8 +104,8 @@ b7e93c97e9723ef52e1b4100f931ccc8e564524245d26051d6e3ea6e4b0d9100  scripts/merge-
 caa3ba272b3c9e0a1754dee1d9a30c39d29efe703c395fb8e198035b46fa2cdf  scripts/run-qemu.sh
 dca6272c73e837451406f2f75db28d7dd1c0ff2189f7b1555e808fd15097b58e  scripts/verify-gates.sh
 6534158fe3464850e5b6a58f08115b383570b49afb7417d4b0c09e0289b8fdca  scripts/verify-evidence.sh
-a8b4daa1e2688101f8d6667d23e51037353552bc968f8563ef3c2ef33e5282c2  scripts/capture-evidence.mjs
+562fb7a90f3567730c81f39a9704a7275e60e2390107658da41bfea0af4bf571  scripts/capture-evidence.mjs
 189e08b23e9e4f5ac0b1102e9d3780218b90584ce376eda96d690854358ceb02  tests/unit/test_invariants.c
 
-# unified_boot_session: 0x1C217B8113B5E
-# verified_utc: 2026-12-01T14:08:40Z
+# unified_boot_session: 0x1AC35BB5BCA21
+# verified_utc: 2026-12-01T14:50:06Z

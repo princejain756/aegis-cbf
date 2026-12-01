@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "capture_build_commit": "afb571ad0509dc482bef7d697b7501ac1bb9f896",
-  "boot_session": "0x1C217B8113B5E",
+  "capture_build_commit": "c97b143d672e52fd29a98ac2cf85d6a742321656",
+  "boot_session": "0x1AC35BB5BCA21",
   "console_files_sha256": {
     "console/gateway/package-lock.json": "7853bb41b86c422558c3f982caf1eb9a40f7593c788c05973fb9489541271c27",
     "console/gateway/package.json": "b9f21bcafe1d900de87500756f94762bca4918e30227df9f07c365801f54aa1e",
@@ -30,7 +30,7 @@
     "console/web/src/main.tsx": "09b57d2059de0a2d9e36c53764d6ce98b758e2868b93d0211688484186904ee0",
     "console/web/src/types/telemetry.ts": "786c8d7dada0e6ce3a813ff8c83b4945d2b16ad12124c7f91d69effde14d37e6",
     "console/web/src/vite-env.d.ts": "65996936fbb042915f7b74a200fcdde7e410f32a669b1ab9597cfaa4b0faddb5",
-    "console/web/tests/operatorDisarm.spec.mjs": "def7bcd08efa4a70928e98c48cd54bcd83ec8b3a47312be9408732123d206e4d",
+    "console/web/tests/operatorDisarm.spec.mjs": "90ac5b62ae4189929a922b790e109649226ed83e37eda36f06f7bf65aebd3051",
     "console/web/tests/truthContract.test.mjs": "00d35278e37bfb1ef0baa951fade696256e39b3d9b945e03bd8e9c926944c69f",
     "console/web/tsconfig.json": "d9729f1f3681a1c92b37c341d31c8d4c62f86e66021d71ab2713ad2934ff8b96",
     "console/web/vite.config.ts": "ac44818f005787f203fd1d50ea7949caf02a226d575b84d40bfa3b37066e45e6"
