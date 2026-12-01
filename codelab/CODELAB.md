@@ -253,7 +253,7 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 AEGIS-CBF separates public repository verification (**Workflow A**) from clean-room local QNX 8.0 reconstruction (**Workflow B**):
 
 ### Workflow A: Verify This Repository's Pinned Submission Artifacts (Any Linux/macOS Host)
-From the repository root, verify all host invariants (`12/12` C11 suites + `4`-baseline OOD eval + WebSocket E2E + `truthContract` tests + Chromium Playwright `operatorDisarm.spec.mjs` browser disarm test + `--check-dist`), `28/28` public SHA-256 digests, `31/31` tracked `console/` files (`git ls-files -- console/` inventory parity) + built `dist` asset digests (`docs/evidence/browser-provenance.json`), `32/32` receipt path->digest bindings, `3/3` atomic DOM+telemetry snapshots, `7/7` parsed QNX gates, fail-closed git ancestry (`native_sources_commit` & `capture_build_commit`), non-`assert` `PYTHONOPTIMIZE=1` rejection, and `18/18` negative tamper `--self-test` checks:
+From the repository root, verify all host invariants (`12/12` C11 suites + `4`-baseline OOD eval + WebSocket E2E + `truthContract` tests + Chromium Playwright `operatorDisarm.spec.mjs` `2/2` covering delayed-ack pending-rearm disarm & `<= 250 ms` dispatch bound + `--check-dist`), `28/28` public SHA-256 digests, `31/31` tracked `console/` files (`git ls-files -- console/` inventory parity) + built `dist` asset digests (`docs/evidence/browser-provenance.json`), `32/32` receipt path->digest + `# native_sources_commit:`/`# unified_boot_session:` header bindings, `3/3` atomic DOM+telemetry snapshots, `7/7` parsed QNX gates including all 6 `[GATE5B_RAW]` raw suspension lines bound to post-gate `slog2info`, fail-closed git ancestry (`native_sources_commit` & `capture_build_commit`), non-`assert` `PYTHONOPTIMIZE=1` rejection, and `20/20` negative tamper `--self-test` checks:
 ```bash
 ./scripts/verify-gates.sh --mode host
 ./scripts/verify-evidence.sh --check-dist
@@ -271,16 +271,22 @@ QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_POR
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```
 
-### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1FBB1CAF5AC01`)
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1ECDC020056BC`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1FBB1CAF5AC01), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1ECDC020056BC), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=2106 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=2110 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=2109 < 2110, +1 post-ack mode_stale_rejections[3]) verified
-[PASS] Gate 4b: Frame receipt (pre_seq=2113 final_seq=2113 mode=0 epoch=5, lease=184ms) -> OS SIGSTOP (pid=385048, rc=0) -> LEASE_EXPIRED hold (+199ms, revoked_epoch=5==5, 0 mW confirmed) -> SIGCONT (rc=0, +24 resumed mode=0 proposals rejected while held)
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=927 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=932 mode=3 epoch=4 cur_epoch=5, last_actuated_seq=931 < 932, +1 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (pre_seq=1020 final_seq=1022 mode=0 epoch=7, lease=186ms) -> OS SIGSTOP (pid=503826, rc=0) -> LEASE_EXPIRED hold (+235ms, revoked_epoch=7==7, 0 mW confirmed) -> SIGCONT (rc=0, +23 resumed mode=0 proposals rejected while held)
 [PASS] Gate 5: SIGSEGV pid 757762 -> 831490, 0 lost steps, CRC valid, held until rearm
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=376852 was SIGSTOPped (stop_rc=0, state=STOPPED, cont_rc=0)
-[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 7/7 parsed QNX gates matched unified boot_session=0x1FBB1CAF5AC01
-[PASS] verify-evidence --self-test: 18/18 negative tamper tests rejected fail-closed
+[GATE5B_RAW] stop_cmd: kill -STOP 503823 -> STOP5B_RC=0
+[GATE5B_RAW] pidin_stopped: 503823   1 STOPPED        safety_arbiter
+[GATE5B_RAW] watchdog_counts: before=0 during=1
+[GATE5B_RAW] watchdog_event: Dec 01 06:12:37.112           aegis_drv_pci.831490             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
+[GATE5B_RAW] cont_cmd: kill -CONT 503823 -> CONT5B_RC=0
+[GATE5B_RAW] post_resume_confirmed: seq=1188 mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=831490) inhibited 850 mW -> 0 mW while safety_arbiter pid=503823 was SIGSTOPped (stop_rc=0, state=STOPPED, cont_rc=0)
+[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 7/7 parsed QNX gates matched unified boot_session=0x1ECDC020056BC
+[PASS] verify-evidence --self-test: 20/20 negative tamper tests rejected fail-closed
 ```
 
 **Final Self-Check Rubric:**

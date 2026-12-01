@@ -1,6 +1,6 @@
 # AEGIS-CBF Machine-Generated QNX SDP 8.0 Build & Pre-Boot Receipt
-# native_sources_commit: 4fc1c6fa3d3017f9291dbbe487e3f43cae034135
-# generated_utc: 2026-12-01T05:29:22Z
+# native_sources_commit: d122a20160c100fc9f0dfdc66e4266ac3be10c85
+# generated_utc: 2026-12-01T06:11:18Z
 
 ## qcc -V
 cc: targets available in /root/qnx800/host/linux/x86_64/etc/qcc:
@@ -40,12 +40,12 @@ qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude s
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude src/supervisor_d/main.c -o build/qnx/supervisor_d -lslog2 -lsecpol
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -O2 -Wall -Wextra -Werror -Iinclude src/telemetry_gw/main.c -o build/qnx/telemetry_gw -lslog2 -lsocket -lsecpol
 [build-qnx] Built QNX artifacts:
--rw-r--r-- 1 root root 1008 Dec  1 05:29 /root/aegis-cbf-build/aegis-cbf/build/qnx/aegis.secpol.bin
--rwxr-xr-x 1 root root 41K Dec  1 05:29 /root/aegis-cbf-build/aegis-cbf/build/qnx/drv_pci_stage
--rwxr-xr-x 1 root root 53K Dec  1 05:29 /root/aegis-cbf-build/aegis-cbf/build/qnx/safety_arbiter
--rwxr-xr-x 1 root root 40K Dec  1 05:29 /root/aegis-cbf-build/aegis-cbf/build/qnx/ai_planner
--rwxr-xr-x 1 root root 19K Dec  1 05:29 /root/aegis-cbf-build/aegis-cbf/build/qnx/supervisor_d
--rwxr-xr-x 1 root root 19K Dec  1 05:29 /root/aegis-cbf-build/aegis-cbf/build/qnx/telemetry_gw
+-rw-r--r-- 1 root root 1008 Dec  1 06:11 /root/aegis-cbf-build/aegis-cbf/build/qnx/aegis.secpol.bin
+-rwxr-xr-x 1 root root 41K Dec  1 06:11 /root/aegis-cbf-build/aegis-cbf/build/qnx/drv_pci_stage
+-rwxr-xr-x 1 root root 53K Dec  1 06:11 /root/aegis-cbf-build/aegis-cbf/build/qnx/safety_arbiter
+-rwxr-xr-x 1 root root 40K Dec  1 06:11 /root/aegis-cbf-build/aegis-cbf/build/qnx/ai_planner
+-rwxr-xr-x 1 root root 19K Dec  1 06:11 /root/aegis-cbf-build/aegis-cbf/build/qnx/supervisor_d
+-rwxr-xr-x 1 root root 19K Dec  1 06:11 /root/aegis-cbf-build/aegis-cbf/build/qnx/telemetry_gw
 [build-qnx] Staged binaries into /root/aegis-cbf-build/qemu-vm/local/files/system/bin/.
 [build-qnx] Merge your base QEMU policy and rebuild the QEMU image:
   ./scripts/merge-secpol.sh --base /path/to/base.secpol --out /root/aegis-cbf-build/qemu-vm/merged.secpol
@@ -79,9 +79,9 @@ For full list of options, run "mkqnximage --options"
 1ad0353b195814e7a6a81ab341b19e710049f8800e74fa88e0e39bd3e0b85518  build/qnx/ai_planner
 0cfd3aae4533bcae0260f280a3b26e978228f3e2d51339473871b97f395abcce  build/qnx/telemetry_gw
 d0b69b97a0a98fdcd5f697311aaf7352d979c2018106d28bd82d9af353d39805  build/qnx/aegis.secpol.bin
-249f47b9074c4043386e31f93e1c881d33f0e39e9da675d2d2de1b7015238c69  /root/aegis-cbf-build/qemu-vm/output/ifs.bin
+ed0e141b297bb9eb36259a82059848ef17d22cf6ba3ec78c69669a5b21be4717  /root/aegis-cbf-build/qemu-vm/output/ifs.bin
 7c64601b880ec45742be917ea32f77707ac3ddd59e3dab59909919e30fe81bbc  /root/aegis-cbf-build/qemu-vm/output/disk-qemu.vmdk
-2f20fe9d2779da02bd2cc9511c1ab6594f2fdbbe0e7b6dc6f4aa74b5d107ab65  /root/aegis-cbf-build/qemu-vm/output/disk-qemu
+5b8713fd0bdd55aa31d6f36cebbd93ffd8921aa61dd92964a093a9bd0e36d872  /root/aegis-cbf-build/qemu-vm/output/disk-qemu
 e2b1b15d26c0022c293baf9df9eefe4f7ed3a3b6f3e91f67132ebf394e7c770c  /root/aegis-cbf-build/merged.secpol
 f7d8b233ba92d60dae7b4d4febc83f14479a1ca6e5326fb89a75498d914556e3  /root/aegis-cbf-build/qemu-vm/local/options
 e7d3d6be74d28bde72617514f23e36c289eb0c1ae6f91655a500cf2e35544856  /root/aegis-cbf-build/qemu-vm/output/build/secpol.bin
@@ -101,10 +101,10 @@ a7f038e2313f16f878c19ee7d5f81118ac6fad9257d020390774586fb5db7808  Makefile
 ab82da4f47edc260f4347420c416737a2cc3a7f76e7c69fb381303a7ce2664d7  scripts/build-qnx.sh
 b7e93c97e9723ef52e1b4100f931ccc8e564524245d26051d6e3ea6e4b0d9100  scripts/merge-secpol.sh
 caa3ba272b3c9e0a1754dee1d9a30c39d29efe703c395fb8e198035b46fa2cdf  scripts/run-qemu.sh
-f49484a0c3338506ce2d64306a9651d52a40c9e3a8ccc5052b6ef31f019d4b8d  scripts/verify-gates.sh
-49fc568745d59269c5656a98948269227beaedba44aa80fa77dae62d23ed9210  scripts/verify-evidence.sh
-4090f58e0c3e431b4e336ac5486c826b7d725ca1063089109b4e186b4e47402b  scripts/capture-evidence.mjs
+f1c0e60755fbc24fa779a41795350c44e39fb4b79e48a1ce6d6e3d227739be5b  scripts/verify-gates.sh
+093f817cb6a37b6dbf329de36a806e2a2f219deb77fb08fd2e83680d68962646  scripts/verify-evidence.sh
+50992ef8ee78675b32d723bf37fe28878d36eca0dd1c56a4924c29b1251f33c1  scripts/capture-evidence.mjs
 c8c007dff21649be5f574e43c94174d9f110e15296a3f3fb02afe6c88967b993  tests/unit/test_invariants.c
 
-# unified_boot_session: 0x1FBB1CAF5AC01
-# verified_utc: 2026-12-01T05:31:02Z
+# unified_boot_session: 0x1ECDC020056BC
+# verified_utc: 2026-12-01T06:12:43Z
