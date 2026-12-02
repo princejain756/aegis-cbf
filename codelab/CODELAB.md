@@ -1,6 +1,6 @@
 # Building a Least-Privilege Robotics Safety Filter on QNX Neutrino RTOS 8.0
 
-**Revision V34** | **Build Commit:** `754c933` (`754c933703ace9328907bd89f4d31a1a99131ec1`) | **Unified QNX 8.0 Boot Session:** `0x1356FFFF0FF4A`
+**Revision V35** | **Build Commit:** `5c2c4f2` (`5c2c4f29f141d12eeb6a69bd9209cd59bce2ff28`) | **Unified QNX 8.0 Boot Session:** `0x1D644F3D9F2DE`
 
 **Estimated Lab Time:** 50 minutes | **Target:** QNX SDP 8.0 (`x86_64` QEMU / hardware) | **Repository:** [princejain756/aegis-cbf](https://github.com/princejain756/aegis-cbf)
 
@@ -178,7 +178,7 @@ struct sigevent sev;
 SIGEV_PULSE_INIT(&sev, g_drv.self_coid, 72, g_drv.irq_pulse_code, 0);
 g_drv.irq_id = InterruptAttachEvent(g_drv.irq_vector, &sev, _NTO_INTR_FLAGS_TRK_MSK);
 ```
-Inside `on_edu_irq_pulse`, read `AEGIS_EDU_REG_IRQ_STATUS` (`0x24`), write `AEGIS_EDU_REG_IRQ_ACK` (`0x64`), update the checkpoint counter, and call `InterruptUnmask(g_drv.irq_vector, g_drv.irq_id)`. On QNX 8.0 QEMU, this spawns a dedicated second thread (`pidin` shows threads `1` and `2` on `drv_pci_stage`) and delivers MSI pulses on the assigned `CAPID_MSI` IRQ vector (for example `259` in session `0x1356FFFF0FF4A`).
+Inside `on_edu_irq_pulse`, read `AEGIS_EDU_REG_IRQ_STATUS` (`0x24`), write `AEGIS_EDU_REG_IRQ_ACK` (`0x64`), update the checkpoint counter, and call `InterruptUnmask(g_drv.irq_vector, g_drv.irq_id)`. On QNX 8.0 QEMU, this spawns a dedicated second thread (`pidin` shows threads `1` and `2` on `drv_pci_stage`) and delivers MSI pulses on the assigned `CAPID_MSI` IRQ vector (for example `259` in session `0x1D644F3D9F2DE`).
 
 ---
 
@@ -248,7 +248,7 @@ if (solve_dual_cbf_qp(u_des, gs, reqs, u_qp)) {
 - *Module 1*: Unlinking `/dev/urandom` or running without `random_t` connect rights causes `supervisor_d` to exit immediately (`FATAL`) rather than falling back to a constant session ID.
 - *Module 2*: Run each isolated negative probe in sequence (`on -T aegis_sup_t__aegis_ai_t /system/bin/ai_planner --probe-once`, then `--probe-operator`, then `--probe-priority`), confirming every invocation fails with `errno=1 (Operation not permitted)`.
 - *Module 3/4/5*: Executing `kill -11 <drv_pid>` revokes the active epoch, confirms `lost=0` across `/aegis_stage_shm`, and keeps motion `INHIBITED`. Sending an unfenced or malformed `{"cmd":"rearm"}` fails closed at parser/gateway validation before touching arbiter counters (`missing_expected_epoch` / `missing_expected_boot_session` / `missing_expected_incarnation`). Sending a validly fenced unprimed rearm (`{"cmd":"rearm","request_id":"qnx-bypass-test","operator_id":"codelab_op","expected_epoch":<ep>,"expected_boot_session":"<sess>","expected_incarnation":"<inc>"}`) without a `>= 750 ms` `rearm_begin` hold, or a stale-epoch/wrong-session/wrong-incarnation fenced `rearm_begin`, increments `rearm_rejections_count` inside `safety_arbiter` without moving `secpol_denials_count`.
-- *Module 6/7*: `make host-test && make host-eval` must verify 18/18 C11 invariants (including 70,400 dense continuous probes: 64,000 motion + 6,400 stationary hold, driver bounds rejection, canonical command parser differential checks with `fences_3tuple=OK` + `operator_id_req=OK`, centralized IPC lease expiry + pending rearm epoch binding, real `fork`/`waitpid` + `operator_id` + `secpol_decode`, delayed driver epoch reconciliation, immutable armed `operator_id` owner enforcement + `disarm_ack_id`, `/aegis_arbiter_shm` persisted high-water authority epoch across `arbiter` restarts, and 4-baseline 200-step comparative evaluation) with `breaches=0`.
+- *Module 6/7*: `make host-test && make host-eval` must verify 19/19 C11 invariants (including 70,400 dense continuous probes: 64,000 motion + 6,400 stationary hold, driver bounds rejection, canonical command parser differential checks with `fences_3tuple=OK` + `operator_id_req=OK`, centralized IPC lease expiry + pending rearm epoch binding, real `fork`/`waitpid` + `operator_id` + `secpol_decode`, delayed driver epoch reconciliation, immutable armed `operator_id` owner enforcement + `disarm_ack` correlation across context, `/aegis_arbiter_shm` persisted high-water authority epoch across `arbiter` restarts, 13-action owner matrix + `drop_telemetry` op validation, and 4-baseline 200-step comparative evaluation) with `breaches=0`.
 
 ## Module 7: Reproducing All 8 Live QNX 8.0 Verification Gates & Artifact Provenance
 
@@ -256,10 +256,10 @@ AEGIS-CBF separates public repository verification (**Workflow A**) from clean-r
 
 ### Workflow A: Verify This Repository's Pinned Submission Artifacts (Any Linux/macOS Host)
 From the repository root, run the host and evidence verification suites to validate:
-- **C11 & Neural Policy**: `18/18` C11 safety invariants (including canonical parser differential suite `fences_3tuple=OK` + `operator_id_req=OK`, Suite 14 centralized IPC expiry + cross-epoch handshake isolation, Suite 15 real `fork`/`waitpid` + `operator_id` + `secpol_decode`, Suite 16 `test_v33_delayed_driver_epoch_reconciliation`, Suite 17 immutable `operator_id` owner enforcement + causal `disarm_ack_id`, and Suite 18 `/aegis_arbiter_shm` persisted `hwm_authority_epoch` + `arbiter_restarts_count` + `min_clearance_mm` recovery across multi-restart `safety_arbiter`), `1,000`-episode neural OOD ablation, `host_authority_lifecycle_selftest`, and `host_poll_lifecycle_selftest` (`exact_cmd_dispatch=OK`).
-- **Gateway & E2E Transport (`18/18` + `6/6`)**: Mandatory `expected_epoch`/`expected_boot_session` + `operator_id` + `expected_incarnation` schema on mutating commands, unconditional `disarm` (`disarm_ack_id` causal confirmation), non-mutating `sync_clock` read-only probe, per-WS `operatorId` + single `activeOperatorWs` exclusivity (`operator_session_conflict`), `ws.bufferedAmount` + upstream queue preemption + independent `disarmRetryTimer` (`disarmRetryMs ?? 400`) until strict `isDisarmConfirmed()` held snapshot + `disarm_pending` block on rearm + `400 ms` `operator_heartbeat` keepalive + sole-operator WS close `disarm` (`gateway.test.mjs` `18/18`), delayed TCP proxy forwarding with bounded Disarm latency + wrong-session/stale-epoch native rejection, and passive 30 Hz polling operator-link loss hold (`e2e_behavior.test.mjs` `6/6`).
-- **Frontend Truth Contract & UI (`13/13` + `15/15`)**: Fail-closed mandatory fence stamping, `buildTelemetryStreamKey()` (including `arbiter_incarnation`) freshness/epoch scoping, `observationFresh`-first `ageTimer` immediate `disarm` + `operator_heartbeat` withdrawal, symmetric active/held authority validation, `30 s` bounded-RTT `sync_clock` freshness lifetime, Chromium Playwright 5-state authority coherence (`operatorDisarm.spec.mjs`), and `console/web/dist` asset digests (`--check-dist`).
-- **Evidence Chain & Tamper Suite**: `28/28` public SHA-256 digests, `31/31` tracked `console/` files, `32/32` build receipt bindings, `3/3` atomic DOM+telemetry snapshots, `8/8` live QNX gates + `live_qnx_supervisor_unblocked` + `live_qnx_operator_lease` (`polling_continued=true`) + `live_qnx_conn_replace_rearm` + `live_qnx_arbiter_restart` + `live_qnx_gw_restart_rearm` + `live_qnx_simultaneous_restart` (`pidin fds`, `drv_fd_leaks=0`) + `live_qnx_5proc_fd_audit` (`5/5` processes, `total_leaks=0`) + `live_qnx_owner_immutability` + `live_qnx_planner_restart` (`PLANNER_RESTARTED` hold) + `live_qnx_compounded_epoch_hwm` + 4-probe followup-fenced `live_qnx_authority_fence` + section-scoped `[GATE5B_RAW]` / `$ slog2info`, fail-closed git ancestry, `PYTHONOPTIMIZE=1` guard, and `44/44` negative tamper `--self-test` rejections:
+- **C11 & Neural Policy**: `19/19` C11 safety invariants (including canonical parser differential suite `fences_3tuple=OK` + `operator_id_req=OK`, Suite 14 centralized IPC expiry + cross-epoch handshake isolation, Suite 15 real `fork`/`waitpid` + `operator_id` + `secpol_decode`, Suite 16 `test_v33_delayed_driver_epoch_reconciliation`, Suite 17 immutable `operator_id` owner enforcement + causal `disarm_ack_id`, Suite 18 `/aegis_arbiter_shm` persisted `hwm_authority_epoch` + `arbiter_restarts_count` + `min_clearance_mm` recovery across multi-restart `safety_arbiter`, and Suite 19 `test_v35_owner_matrix_and_disarm_ack_fields` `owner_matrix=13/13`), `1,000`-episode neural OOD ablation, `host_authority_lifecycle_selftest`, and `host_poll_lifecycle_selftest` (`exact_cmd_dispatch=OK`).
+- **Gateway & E2E Transport (`20/20` + `6/6`)**: Mandatory `expected_epoch`/`expected_boot_session` + `operator_id` + `expected_incarnation` schema on mutating commands, unconditional `disarm` (`disarm_ack` matching `request_id` + `epoch` + `boot_session` + `arbiter_incarnation`), non-mutating `sync_clock` read-only probe, per-WS `operatorId` + single `activeOperatorWs` exclusivity (`operator_session_conflict`), `ws.bufferedAmount` + upstream queue preemption + independent `disarmRetryTimer` (`disarmRetryMs ?? 400`) until strict `isDisarmConfirmed()` held snapshot + `disarm_pending` block on rearm + `400 ms` `operator_heartbeat` keepalive + sole-operator WS close `disarm` (`gateway.test.mjs` `20/20`), delayed TCP proxy forwarding with bounded Disarm latency + wrong-session/stale-epoch native rejection, and passive 30 Hz polling operator-link loss hold (`e2e_behavior.test.mjs` `6/6`).
+- **Frontend Truth Contract & UI (`13/13` + `17/17`)**: Fail-closed mandatory fence stamping, `buildTelemetryStreamKey()` (including `arbiter_incarnation`) freshness/epoch scoping, `observationFresh`-first `ageTimer` immediate `disarm` + `operator_heartbeat` withdrawal, symmetric active/held authority validation, armed `infeasible_hold` Disarm availability, `DISARM_PENDING` `request_id` preservation across WS reconnects, `30 s` bounded-RTT `sync_clock` freshness lifetime, Chromium Playwright 5-state authority coherence (`operatorDisarm.spec.mjs` `17/17`), and `console/web/dist` asset digests (`--check-dist`).
+- **Evidence Chain & Tamper Suite**: `28/28` public SHA-256 digests, `31/31` tracked `console/` files, `32/32` build receipt bindings, `3/3` atomic DOM+telemetry snapshots, `8/8` live QNX gates + `live_qnx_supervisor_unblocked` + `live_qnx_operator_lease` (`polling_continued=true`) + `live_qnx_conn_replace_rearm` + `live_qnx_arbiter_restart` + `live_qnx_gw_restart_rearm` + `live_qnx_simultaneous_restart` (`pidin fds`, `drv_fd_leaks=0`) + `live_qnx_5proc_fd_audit` (`5/5` processes, `total_leaks=0`) + `live_qnx_owner_immutability` + `live_qnx_planner_restart` (`PLANNER_RESTARTED` hold) + `live_qnx_compounded_epoch_hwm` + `live_qnx_shm_corruption` (`WITNESS_CORRUPT` fail-closed re-arm lock) + 4-probe followup-fenced `live_qnx_authority_fence` + section-scoped `[GATE5B_RAW]` / `$ slog2info`, fail-closed git ancestry, `PYTHONOPTIMIZE=1` guard, and `46/46` negative tamper `--self-test` rejections:
 ```bash
 ./scripts/verify-gates.sh --mode host
 ./scripts/verify-evidence.sh --check-dist
@@ -277,39 +277,40 @@ QNX_IMAGE_DIR=/tmp/aegis-qemu/output AEGIS_TELEMETRY_PORT=28080 AEGIS_SERIAL_POR
 ./scripts/verify-gates.sh --mode qnx --serial-port 22223 --telemetry-port 28080
 ```
 
-### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1356FFFF0FF4A`)
+### Verbatim Verified Output Excerpts (`QNX 8.0.0 x86_64`, Unified Session `0x1D644F3D9F2DE`)
 ```text
-[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1356FFFF0FF4A), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
+[PASS] Gate 1 & Gate 2: QNX 8.0 processes (session=0x1D644F3D9F2DE), SCHED_FIFO privileged RT priorities (72 > 68 > unprivileged 10), PCI BAR0, InterruptAttachEvent verified
 [PASS] Gate 3: Negative secpol EPERM matrix (hardware, operator, SCHED_FIFO escalation) verified
-[PASS] Gate 4: Mode-1 CBF projection (frame seq=759 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=763 mode=3 epoch=5 cur_epoch=6, last_actuated_seq=762 < 763, +1 post-ack mode_stale_rejections[3]) verified
-[PASS] Gate 4b: Frame receipt (pre_seq=766 final_seq=766 mode=0 epoch=6, lease=183ms) -> OS SIGSTOP (pid=397334, rc=0) -> LEASE_EXPIRED hold (+184ms, revoked_epoch=6==6, 0 mW confirmed) -> SIGCONT (rc=0, +25 resumed mode=0 proposals rejected while held)
-[PASS] Gate 5: SIGSEGV pid 757762 -> 839682, 0 lost steps, CRC valid, held until rearm
-[GATE5B_RAW] stop_cmd: kill -STOP 376852 -> STOP5B_RC=0
-[GATE5B_RAW] pidin_stopped: 376852   1 STOPPED        safety_arbiter
+[PASS] Gate 4: Mode-1 CBF projection (frame seq=1012 mode=1, +1 post-ack mode_cbf_projections[1], breaches=0) + Mode-3 stale replay (rejected seq=1015 mode=3 epoch=8 cur_epoch=9, last_actuated_seq=1014 < 1015, +2 post-ack mode_stale_rejections[3]) verified
+[PASS] Gate 4b: Frame receipt (pre_seq=1019 final_seq=1019 mode=0 epoch=9, lease=189ms) -> OS SIGSTOP (pid=479234, rc=0) -> LEASE_EXPIRED hold (+189ms, revoked_epoch=9==9, 0 mW confirmed) -> SIGCONT (rc=0, +37 resumed mode=0 proposals rejected while held)
+[PASS] Gate 5: SIGSEGV pid 733200 -> 815120, 0 lost steps, CRC valid, held until rearm
+[GATE5B_RAW] stop_cmd: kill -STOP 471061 -> STOP5B_RC=0
+[GATE5B_RAW] pidin_stopped: 471061   1 STOPPED        safety_arbiter
 [GATE5B_RAW] watchdog_counts: before=0 during=1
-[GATE5B_RAW] watchdog_event: Dec 02 00:10:30.043           aegis_drv_pci.839682             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
-[GATE5B_RAW] cont_cmd: kill -CONT 376852 -> CONT5B_RC=0
-[GATE5B_RAW] post_resume_confirmed: seq=928 mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true
-[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=839682) inhibited 850 mW -> 0 mW while safety_arbiter pid=376852 was SIGSTOPped (stop_rc=0, state=STOPPED, cont_rc=0)
-[PASS] live_qnx_supervisor_unblocked: arb_pid=376852 state=STOPPED drv_pid=839682->933890 kill_rc=0
-[PASS] live_qnx_operator_lease: gw_pid=397335 polling_continued=true polled_snaps=41 epoch=17->18 revoked_epoch=17 event=OP_LINK_LOST
-[PASS] live_qnx_conn_replace_rearm: request_id=verify-qnx-conn-replace epoch=18->18 rearm_rejections=1->2 accepted=false
-[PASS] live_qnx_arbiter_restart: arb_pid=376852->978962 drv_pid=933890 epoch=19->20->21 stale_fence_rejected=true breaches=0
-[PASS] reset_demo minimum preservation: boot_session=0x1356FFFF0FF4A min_cbf_h=0.012mm -> 0.012mm (min_clearance=2.012mm -> 2.012mm)
-[PASS] live_qnx_authority_fence: session=0x1356FFFF0FF4A cur_epoch=22 missing_fence=rejected(followup_rearm_rejected) partial_fence=rejected(followup_rearm_rejected) stale_epoch=rejected(5->6) wrong_session=rejected(6->7)
-[PASS] Gate 7b: Live QNX sync_clock probes verified | standard(session=0x1356FFFF0FF4A, nonce=verify-qnx-sync-v29, sync_elapsed_ms=3109, snap_elapsed_ms=3109, target_age_ms=0, rtt_ms=2.6, event_seq=10->10, epoch=22->22) | reserved_nonce(session=0x1356FFFF0FF4A, nonce=drop_telemetry, sync_elapsed_ms=3147, snap_elapsed_ms=3147, target_age_ms=0, rtt_ms=2.2, event_seq=10->10, epoch=22->22)
-[PASS] live_qnx_gw_restart_rearm: gw_pid=397335->1015827->1052691 close_revoke_epoch=23->24 cross_restart_rearm=rejected(7->8)
-[PASS] live_qnx_simultaneous_restart: arb_pid=978962->1077266 drv_pid=933890->1077250 epoch=24->25 inc_changed=true drv_fd_leaks=0 breaches=0
-[PASS] live_qnx_5proc_fd_audit: processes=5 total_leaks=0 details=supervisor_d:352271:7,drv_pci_stage:1077250:11,safety_arbiter:1077266:12,ai_planner:397334:7,telemetry_gw:1052691:9
-[PASS] live_qnx_owner_immutability: owner=verify_qnx_op rogue=rogue_op_2 epoch=26 denials=6->9 disarm_ack_req=verify-qnx-owner-disarm disarm_ack_ep=27
-[PASS] live_qnx_planner_restart: planner_pid=397334->1204244 epoch=28->29->30 pre_seq=1732 held_seq=0 resumed_seq=34 breaches=0
-[PASS] live_qnx_compounded_epoch_hwm: arb_pid=1077266->1208338 restarts=2->3 epoch=31->32->33 witness_persisted=true stale_rejected=true breaches=0
-[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 8/8 parsed QNX gates matched unified boot_session=0x1356FFFF0FF4A
-[PASS] verify-evidence --self-test: 44/44 negative tamper tests rejected fail-closed
+[GATE5B_RAW] watchdog_event: Dec 02 03:37:35.631           aegis_drv_pci.815120             stage_hw      0  AUTONOMOUS_LEASE_INHIBIT: driver lease expired -> 0 mW latch
+[GATE5B_RAW] cont_cmd: kill -CONT 471061 -> CONT5B_RC=0
+[GATE5B_RAW] post_resume_confirmed: seq=1200 mode=MOTION_INHIBITED laser_mw=0 actuator_output_confirmed=true
+[PASS] Gate 5b: Autonomous driver lease watchdog (drv pid=815120) inhibited 850 mW -> 0 mW while safety_arbiter pid=471061 was SIGSTOPped (stop_rc=0, state=STOPPED, cont_rc=0)
+[PASS] live_qnx_supervisor_unblocked: arb_pid=471061 state=STOPPED drv_pid=815120->892950 kill_rc=0
+[PASS] live_qnx_operator_lease: gw_pid=479252 polling_continued=true polled_snaps=41 epoch=21->22 revoked_epoch=21 event=OP_LINK_LOST
+[PASS] live_qnx_conn_replace_rearm: request_id=verify-qnx-conn-replace epoch=22->22 rearm_rejections=1->2 accepted=false
+[PASS] live_qnx_arbiter_restart: arb_pid=471061->938000 drv_pid=892950 epoch=23->24->25 stale_fence_rejected=true breaches=0
+[PASS] reset_demo minimum preservation: boot_session=0x1D644F3D9F2DE min_cbf_h=0.025mm -> 0.025mm (min_clearance=2.025mm -> 2.025mm)
+[PASS] live_qnx_authority_fence: session=0x1D644F3D9F2DE cur_epoch=26 missing_fence=rejected(followup_rearm_rejected) partial_fence=rejected(followup_rearm_rejected) stale_epoch=rejected(5->6) wrong_session=rejected(6->7)
+[PASS] Gate 7b: Live QNX sync_clock probes verified | standard(session=0x1D644F3D9F2DE, nonce=verify-qnx-sync-v29, sync_elapsed_ms=3107, snap_elapsed_ms=3108, target_age_ms=1, rtt_ms=3.3, event_seq=10->10, epoch=26->26) | reserved_nonce(session=0x1D644F3D9F2DE, nonce=drop_telemetry, sync_elapsed_ms=3147, snap_elapsed_ms=3147, target_age_ms=0, rtt_ms=2.8, event_seq=10->10, epoch=26->26)
+[PASS] live_qnx_gw_restart_rearm: gw_pid=479252->974868->1011732 close_revoke_epoch=27->28 cross_restart_rearm=rejected(7->8)
+[PASS] live_qnx_simultaneous_restart: arb_pid=938000->1036309 drv_pid=892950->1036304 epoch=28->29 inc_changed=true drv_fd_leaks=0 breaches=0
+[PASS] live_qnx_5proc_fd_audit: processes=5 total_leaks=0 details=supervisor_d:438291:5,drv_pci_stage:1036304:9,safety_arbiter:1036309:10,ai_planner:479234:6,telemetry_gw:1011732:7
+[PASS] live_qnx_owner_immutability: owner=verify_qnx_op rogue=rogue_op_2 epoch=30 denials=6->9 disarm_ack_req=verify-qnx-owner-disarm disarm_ack_ep=31
+[PASS] live_qnx_planner_restart: planner_pid=479234->1163266 epoch=32->33->34 pre_seq=2247 held_seq=0 resumed_seq=35 breaches=0
+[PASS] live_qnx_compounded_epoch_hwm: arb_pid=1036309->1798165 restarts=2->3 epoch=36->37->38 drv_stopped=true counters_preserved=true witness_persisted=true stale_rejected=true breaches=0
+[PASS] live_qnx_shm_corruption: slot1_fallback_ep=38->39 corrupt_arb=1826837->1839125 witness_corrupt=true rearm_rejected=0->1 laser_mw=0
+[PASS] verify-evidence: 28/28 public SHA-256 + 31/31 console files + 32/32 receipt path->digest bindings + 3/3 exact-frame DOM+telemetry snapshots + 8/8 parsed QNX gates matched unified boot_session=0x1D644F3D9F2DE
+[PASS] verify-evidence --self-test: 46/46 negative tamper tests rejected fail-closed
 ```
 
 **Final Self-Check Rubric:**
 - [ ] All 5 `pidin` processes run under distinct confined `secpol` types with `drv_pci_stage` (`72f`) and `safety_arbiter` (`68f`) isolated above the `1..63` unprivileged band via `_NTO_CHF_FIXED_PRIORITY` and zero leaked fds across restarts (`5/5` processes, `total_leaks=0`).
 - [ ] `ai_planner` returns `EPERM` on all 5 negative probes (`/dev/aegis/stage_hw`, `/dev/aegis/operator`, `DCMD_AEGIS_CMD`, `DCMD_AEGIS_EXPLOIT_PROBE`, and `SCHED_FIFO:68`), and only `supervisor_d` on `/dev/aegis/operator` corroborates confined exploit denials via shared `aegis_decode_probe_wait_status()`.
 - [ ] `kill -11` revokes authority and recovers `/aegis_stage_shm` with `lost_encoder_steps == 0` while remaining `MOTION_INHIBITED`, and `ai_planner` restart triggers `PLANNER_RESTARTED` hold with epoch/sequence reset protection.
-- [ ] C11 invariant suite records `18/18` passes (`50,000` bifurcation steps + `70,400` continuous dense probes [`64,000` motion + `6,400` stationary hold] + canonical command parser differential suite + centralized IPC lease expiry / pending rearm epoch binding + real `fork`/`waitpid` + `operator_id` + `secpol_decode` + delayed driver epoch reconciliation + immutable armed `operator_id` owner enforcement + `/aegis_arbiter_shm` persisted `hwm_authority_epoch` across multi-restart `safety_arbiter`, `breaches = 0`) and `1,000`-episode OOD eval matches unfiltered accuracy on feasible targets (`0.154 mm` vs `0.152 mm`, `100.00% < 1.0 mm`) with `0.00%` violations.
+- [ ] C11 invariant suite records `19/19` passes (`50,000` bifurcation steps + `70,400` continuous dense probes [`64,000` motion + `6,400` stationary hold] + canonical command parser differential suite + centralized IPC lease expiry / pending rearm epoch binding + real `fork`/`waitpid` + `operator_id` + `secpol_decode` + delayed driver epoch reconciliation + immutable armed `operator_id` owner enforcement + `/aegis_arbiter_shm` persisted `hwm_authority_epoch` across multi-restart `safety_arbiter` + 13-action owner matrix and `disarm_ack` context, `breaches = 0`) and `1,000`-episode OOD eval matches unfiltered accuracy on feasible targets (`0.154 mm` vs `0.152 mm`, `100.00% < 1.0 mm`) with `0.00%` violations.
