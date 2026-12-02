@@ -616,7 +616,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY | _NTO_CHF_UNBLOCK);
+    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY);
     if (chid == -1) {
         perror("ChannelCreate");
         return EXIT_FAILURE;

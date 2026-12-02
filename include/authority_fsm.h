@@ -74,7 +74,20 @@ uint32_t aegis_ckpt_slot_crc(const aegis_ckpt_slot_t *slot);
 bool aegis_ckpt_recover(const aegis_ckpt_t *ckpt, uint64_t expected_boot_session, aegis_ckpt_slot_t *out_slot, uint32_t *out_active_idx);
 void aegis_ckpt_commit(aegis_ckpt_t *ckpt, uint32_t active_idx, const aegis_ckpt_slot_t *next_state);
 
+typedef enum {
+    AEGIS_ARB_CKPT_EMPTY = 0,
+    AEGIS_ARB_CKPT_RECOVERED = 1,
+    AEGIS_ARB_CKPT_OTHER_SESSION = 2,
+    AEGIS_ARB_CKPT_CORRUPTED = 3
+} aegis_arb_ckpt_status_t;
+
 uint32_t aegis_arb_ckpt_slot_crc(const aegis_arb_ckpt_slot_t *slot);
+aegis_arb_ckpt_status_t aegis_arb_ckpt_inspect(
+    const aegis_arb_ckpt_t *ckpt,
+    uint64_t expected_boot_session,
+    aegis_arb_ckpt_slot_t *out_slot,
+    uint32_t *out_active_idx
+);
 bool aegis_arb_ckpt_recover(
     const aegis_arb_ckpt_t *ckpt,
     uint64_t expected_boot_session,

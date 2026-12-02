@@ -7,6 +7,7 @@ import type {
 import { STAGE_CALIBRATION, sampleVesselBoundsAtXNorm } from "../lib/stageCalibration";
 import {
   formatViewportWitnessLabel,
+  isAuthorityArmed,
   resolveAuthorityPresentation,
   resolveCanonicalClearance,
 } from "../lib/truthContract";
@@ -194,6 +195,12 @@ export function SurgicalViewport({
   const signedDist = canonicalClearance.dMm;
   const isInhibited = presentation.viewportMotionHeld;
   const isConfirmedInhibited = !presentation.isUnresolved && freshness === "fresh" && snapshot?.motion_mode === "MOTION_INHIBITED";
+  const isArmedCbfHold =
+    !presentation.isUnresolved &&
+    freshness === "fresh" &&
+    isAuthorityArmed(snapshot) &&
+    snapshot?.motion_mode === "MOTION_INHIBITED";
+  const isConfirmedHeld = isConfirmedInhibited && !isArmedCbfHold;
   const cbfActive = !!snapshot?.cbf_active && presentation.canDragTarget;
   const tipGhost =
     !snapshot ||
@@ -937,7 +944,13 @@ export function SurgicalViewport({
           />
           Contact
         </span>
-        {isConfirmedInhibited && (
+        {isArmedCbfHold && (
+          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+            <span className="w-2.5 h-2.5 rounded-full border-2 border-[#B46B00] dark:border-[#E0AE58]" />
+            CBF hold
+          </span>
+        )}
+        {isConfirmedHeld && (
           <span className="inline-flex items-center gap-1 whitespace-nowrap">
             <span className="w-2.5 h-2.5 rounded-full border-2 border-[#A72D26] dark:border-[#F87171]" />
             Held

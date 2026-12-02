@@ -113,6 +113,8 @@ typedef struct {
     uint64_t last_disarm_epoch;
     int64_t last_disarm_elapsed_ms;
     char last_disarm_operator_id[40];
+    uint64_t last_disarm_boot_session;
+    uint64_t last_disarm_incarnation;
     char last_receipt_req_id[64];
     uint64_t last_receipt_prev_epoch;
     uint64_t last_receipt_new_epoch;
@@ -248,6 +250,27 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
     if (!aegis_parse_operator_cmd_json(line, false, &cmd)) return;
     check_and_handle_lease_expiry(now);
 
+    if (aegis_cmd_requires_armed_owner(cmd.kind) &&
+        g_sim.auth.state == AEGIS_AUTH_ARMED &&
+        !aegis_owner_matches_armed(
+            g_sim.active_op_conn_gen, g_sim.active_op_operator_id,
+            op_conn_gen, cmd.operator_id
+        )) {
+        g_sim.arbiter_role_denials_count += 1u;
+        char d[140];
+        snprintf(d, sizeof(d), "Blocked %s from non-owner operator while armed",
+                 cmd.kind == AEGIS_CMD_SET_TARGET ? "set_target" :
+                 cmd.kind == AEGIS_CMD_SET_PLANNER_MODE ? "set_planner_mode" :
+                 cmd.kind == AEGIS_CMD_FREEZE_PLANNER ? "freeze_planner" :
+                 cmd.kind == AEGIS_CMD_RESUME_PLANNER ? "resume_planner" :
+                 cmd.kind == AEGIS_CMD_CRASH_DRIVER ? "crash_driver" :
+                 cmd.kind == AEGIS_CMD_RUN_SECPOL_EXPLOIT ? "run_secpol_exploit" :
+                 cmd.kind == AEGIS_CMD_RESET_DEMO ? "reset_demo" :
+                 cmd.kind == AEGIS_CMD_DROP_TELEMETRY ? "drop_telemetry" : "command");
+        push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied", d);
+        return;
+    }
+
     switch ((aegis_cmd_kind_t)cmd.kind) {
         case AEGIS_CMD_SET_TARGET: {
             if (!aegis_cmd_matches_fence(&cmd, g_sim.auth.boot_session, g_sim.auth.authority_epoch, g_sim.arbiter_incarnation)) {
@@ -373,6 +396,8 @@ static void handle_command(const char *line, uint64_t op_conn_gen, int64_t now) 
             g_sim.last_disarm_epoch = g_sim.auth.authority_epoch;
             g_sim.last_disarm_elapsed_ms = (now - g_sim.boot_ns) / 1000000LL;
             snprintf(g_sim.last_disarm_operator_id, sizeof(g_sim.last_disarm_operator_id), "%s", cmd.operator_id);
+            g_sim.last_disarm_boot_session = g_sim.auth.boot_session;
+            g_sim.last_disarm_incarnation = g_sim.arbiter_incarnation;
             char d[140];
             snprintf(d, sizeof(d),
                      g_sim.actuator_output_confirmed
@@ -703,7 +728,7 @@ static int send_snapshot(int client_fd, int64_t now) {
         "\"edu_irq_vector\":-1,\"edu_irq_attached\":false,"
         "\"ckpt_generation\":%llu,\"ckpt_crc_valid\":true,"
         "\"sync\":{\"nonce\":\"%s\",\"elapsed_ms\":%lld},"
-        "\"disarm_ack\":{\"request_id\":\"%s\",\"epoch\":%llu,\"elapsed_ms\":%lld,\"operator_id\":\"%s\"},"
+        "\"disarm_ack\":{\"request_id\":\"%s\",\"epoch\":%llu,\"elapsed_ms\":%lld,\"operator_id\":\"%s\",\"boot_session\":\"0x%llX\",\"arbiter_incarnation\":\"0x%llX\"},"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         AEGIS_PROTO_VERSION,
@@ -767,6 +792,8 @@ static int send_snapshot(int client_fd, int64_t now) {
         (unsigned long long)g_sim.last_disarm_epoch,
         (long long)g_sim.last_disarm_elapsed_ms,
         g_sim.last_disarm_operator_id,
+        (unsigned long long)g_sim.last_disarm_boot_session,
+        (unsigned long long)g_sim.last_disarm_incarnation,
         g_sim.last_receipt_req_id,
         (unsigned long long)g_sim.last_receipt_prev_epoch,
         (unsigned long long)g_sim.last_receipt_new_epoch,
@@ -935,6 +962,23 @@ static int run_authority_lifecycle_selftest(void) {
         return 1;
     }
     g_sim.auth.lease_deadline_ns = t_mid + 200000000LL; /* planner lease healthy! */
+    /* P2-V34-03: Non-owner operator cannot execute fault-injection or reset commands while armed; emergency disarm remains unconditional */
+    uint64_t armed_denials_before = g_sim.arbiter_role_denials_count;
+    handle_command("{\"cmd\":\"freeze_planner\",\"operator_id\":\"rogue_op\"}", 3u, t_pre + 1000000LL);
+    handle_command("{\"cmd\":\"resume_planner\",\"operator_id\":\"rogue_op\"}", 3u, t_pre + 2000000LL);
+    handle_command("{\"cmd\":\"crash_driver\",\"operator_id\":\"rogue_op\"}", 3u, t_pre + 3000000LL);
+    handle_command("{\"cmd\":\"run_secpol_exploit\",\"operator_id\":\"rogue_op\"}", 3u, t_pre + 4000000LL);
+    handle_command("{\"cmd\":\"reset_demo\",\"operator_id\":\"rogue_op\"}", 3u, t_pre + 5000000LL);
+    handle_command("{\"cmd\":\"drop_telemetry\",\"operator_id\":\"rogue_op\"}", 3u, t_pre + 6000000LL);
+    if (g_sim.arbiter_role_denials_count != armed_denials_before + 6u ||
+        g_sim.auth.state != AEGIS_AUTH_ARMED ||
+        g_sim.planner_frozen) {
+        fprintf(stderr, "[FAIL] authority_lifecycle: non-owner command was not blocked while armed (denials %llu->%llu)\n",
+                (unsigned long long)armed_denials_before,
+                (unsigned long long)g_sim.arbiter_role_denials_count);
+        return 1;
+    }
+
     handle_command("{\"cmd\":\"operator_heartbeat\",\"operator_id\":\"op_1\"}", 3u, t_mid);
     if (g_sim.auth.state != AEGIS_AUTH_HOLD_OPERATOR ||
         g_sim.revoked_epoch != ep_op ||

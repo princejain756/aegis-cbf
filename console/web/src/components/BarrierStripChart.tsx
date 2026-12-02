@@ -290,11 +290,15 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
             ctx.restore();
           }
         }
+        const gapIntervals: Array<[number, number]> = [];
         for (let i = 1; i < win.length; i++) {
           if (isGapAfterPrev(i)) {
             const x0 = Math.max(padL, toX(win[i - 1]));
             const x1 = Math.min(padL + plotW, toX(win[i]));
             drawGapBand(x0, x1);
+            if (x1 - x0 > 2) {
+              gapIntervals.push([x0, x1]);
+            }
           }
         }
 
@@ -303,6 +307,15 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
         ctx.font = '700 10px "Geist Mono", ui-monospace, monospace';
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
+        interface EpochMarker {
+          x: number;
+          currEpoch: number;
+          isHeld: boolean;
+          stroke: string;
+          fullLabel: string;
+          shortLabel: string;
+        }
+        const markers: EpochMarker[] = [];
         for (let i = 1; i < win.length; i++) {
           const prevEpoch = win[i - 1].authority_epoch;
           const currEpoch = win[i].authority_epoch;
@@ -323,7 +336,6 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
                 ? "#F87171"
                 : "#DC2626"
               : epochMarkerColor;
-            const markerLabel = isHeldEpoch ? `E${currEpoch} HELD` : `E${currEpoch}`;
             ctx.strokeStyle = markerStroke;
             ctx.lineWidth = 1.25;
             ctx.setLineDash([3, 3]);
@@ -332,15 +344,70 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
             ctx.lineTo(x, axisY);
             ctx.stroke();
             ctx.setLineDash([]);
-            const lw = ctx.measureText(markerLabel).width + 10;
-            const px = Math.min(padL + plotW - lw - 2, x + 3);
+            markers.push({
+              x,
+              currEpoch,
+              isHeld: isHeldEpoch,
+              stroke: markerStroke,
+              fullLabel: isHeldEpoch ? `E${currEpoch} HELD` : `E${currEpoch}`,
+              shortLabel: `E${currEpoch}`,
+            });
+          }
+        }
+
+        const placedIntervals: Array<[number, number]> = [];
+        const MIN_BADGE_GAP = 4;
+        const badgeFits = (left: number, right: number): boolean => {
+          if (left < padL + 1 || right > padL + plotW - 1) return false;
+          for (const [a, b] of placedIntervals) {
+            if (!(right + MIN_BADGE_GAP <= a || left >= b + MIN_BADGE_GAP)) {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        for (let m = markers.length - 1; m >= 0; m--) {
+          const mk = markers[m];
+          const labelVariants = mk.isHeld ? [mk.fullLabel, mk.shortLabel] : [mk.fullLabel];
+          let chosenLabel: string | null = null;
+          let chosenPx = 0;
+          let chosenLw = 0;
+
+          for (const lbl of labelVariants) {
+            const lw = ctx.measureText(lbl).width + 10;
+            const candidates = [
+              Math.min(padL + plotW - lw - 2, mk.x + 3),
+              Math.max(padL + 2, mk.x - lw - 3),
+              clampCanvasX(mk.x - lw * 0.5, padL + 2, padL + plotW - lw - 2),
+            ];
+            for (const px of candidates) {
+              if (badgeFits(px, px + lw)) {
+                chosenLabel = lbl;
+                chosenPx = px;
+                chosenLw = lw;
+                break;
+              }
+            }
+            if (chosenLabel !== null) break;
+          }
+
+          if (chosenLabel !== null) {
+            placedIntervals.push([chosenPx, chosenPx + chosenLw]);
             ctx.fillStyle = bg;
-            ctx.fillRect(px, 3, lw, 15);
-            ctx.strokeStyle = markerStroke;
+            ctx.fillRect(chosenPx, 3, chosenLw, 15);
+            ctx.strokeStyle = mk.stroke;
             ctx.lineWidth = 1.25;
-            ctx.strokeRect(px + 0.5, 3.5, lw - 1, 14);
-            ctx.fillStyle = markerStroke;
-            ctx.fillText(markerLabel, px + 5, 10.5);
+            ctx.strokeRect(chosenPx + 0.5, 3.5, chosenLw - 1, 14);
+            ctx.fillStyle = mk.stroke;
+            ctx.fillText(chosenLabel, chosenPx + 5, 10.5);
+          } else {
+            ctx.strokeStyle = mk.stroke;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(mk.x, 16);
+            ctx.lineTo(mk.x, l1Top);
+            ctx.stroke();
           }
         }
         ctx.restore();
@@ -517,15 +584,24 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
         ctx.restore();
 
         // Compact ceiling indicator when visible trace exceeds +1.25 mm high-res band
-        if (win.some((s) => s.signed_dist_mm - 2.0 > 1.25)) {
-          ctx.fillStyle = hLineColor;
+        const hasCeilClamped = win.some((s) => s.signed_dist_mm - 2.0 > 1.25);
+        if (hasCeilClamped) {
+          const ceilTxt = ">+1.25 (dashed)";
+          ctx.save();
           ctx.font = '600 9px "Geist Mono", ui-monospace, monospace';
+          const ceilW = ctx.measureText(ceilTxt).width + 6;
+          ctx.fillStyle = bg;
+          ctx.beginPath();
+          ctx.roundRect(padL + 3, l2Top + 1, ceilW, 12, 2);
+          ctx.fill();
+          ctx.fillStyle = hLineColor;
           ctx.textAlign = "left";
-          ctx.textBaseline = "top";
-          ctx.fillText(">+1.25 (dashed)", padL + 4, l2Top + 2);
+          ctx.textBaseline = "middle";
+          ctx.fillText(ceilTxt, padL + 6, l2Top + 7);
+          ctx.restore();
         }
 
-        // Pin min h(x) diamond & masked numeric pill inside Lane 2 so gridlines never strike through text
+        // Pin min h(x) diamond & collision-free numeric pill inside Lane 2
         let minSampleIdx = -1;
         let minSampleVal = Infinity;
         for (let i = 0; i < win.length; i++) {
@@ -538,8 +614,9 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
         if (minSampleIdx >= 0 && minSampleVal <= 0.35) {
           const mx = clampCanvasX(toX(win[minSampleIdx]), padL + 6, padL + plotW - 6);
           const my = toY2(minSampleVal);
+          const minColor = minSampleVal < 0 ? floorColor : hLineColor;
           ctx.save();
-          ctx.fillStyle = minSampleVal < 0 ? floorColor : hLineColor;
+          ctx.fillStyle = minColor;
           ctx.strokeStyle = bg;
           ctx.lineWidth = 1.5;
           ctx.beginPath();
@@ -550,21 +627,106 @@ export function BarrierStripChart({ history, latest, freshness = "fresh" }: Barr
           ctx.closePath();
           ctx.stroke();
           ctx.fill();
+
           const minTxt = `10s sample min ${formatMarginMm(minSampleVal)}`;
           ctx.font = '600 9.5px "Geist Mono", ui-monospace, monospace';
-          const twM = ctx.measureText(minTxt).width + 6;
-          const thM = 13;
-          const placeRight = mx <= padL + plotW - (twM + 10);
-          const rxM = Math.max(padL + 2, Math.min(padL + plotW - twM - 2, placeRight ? mx + 5 : mx - 5 - twM));
-          const ryM = Math.max(l2Top + 2, my - thM - 3);
+          const twM = ctx.measureText(minTxt).width + 10;
+          const thM = 15;
+          const xMinLim = padL + 3;
+          const xMaxLim = Math.max(xMinLim, padL + plotW - twM - 3);
+          const yMinLim = l2Top + 2;
+          const yMaxLim = Math.max(yMinLim, zeroY - thM - 2);
+
+          const rawCandidates: Array<[number, number]> = [
+            [mx + 6, my - thM - 5],
+            [mx - twM - 6, my - thM - 5],
+            [mx - twM * 0.5, yMinLim],
+            [mx + 6, yMinLim],
+            [mx - twM - 6, yMinLim],
+            [padL + 6, yMinLim],
+            [padL + plotW - twM - 6, yMinLim],
+          ];
+          if (hasCeilClamped) {
+            rawCandidates.push([padL + 104, yMinLim]);
+          }
+          // Add midpoints of non-gap spans along top strip of Lane 2
+          const sortedGaps = [...gapIntervals].sort((a, b) => a[0] - b[0]);
+          let spanStart = padL;
+          for (const [ga, gb] of sortedGaps) {
+            if (ga - spanStart > twM + 8) {
+              rawCandidates.push([spanStart + (ga - spanStart - twM) * 0.5, yMinLim]);
+            }
+            spanStart = Math.max(spanStart, gb);
+          }
+          if (padL + plotW - spanStart > twM + 8) {
+            rawCandidates.push([spanStart + (padL + plotW - spanStart - twM) * 0.5, yMinLim]);
+          }
+
+          let bestRx = clampCanvasX(mx + 6, xMinLim, xMaxLim);
+          let bestRy = clampCanvasX(my - thM - 5, yMinLim, yMaxLim);
+          let bestScore = Infinity;
+
+          for (const [rawX, rawY] of rawCandidates) {
+            const rx = clampCanvasX(rawX, xMinLim, xMaxLim);
+            const ry = clampCanvasX(rawY, yMinLim, yMaxLim);
+            let score = 0;
+            for (const [ga, gb] of gapIntervals) {
+              const overlapX = Math.max(0, Math.min(rx + twM, gb) - Math.max(rx, ga));
+              score += overlapX * 1000;
+            }
+            for (let i = 0; i < win.length; i++) {
+              const sx = toX(win[i]);
+              const sy = toY2(win[i].signed_dist_mm - 2.0);
+              if (sx >= rx - 2 && sx <= rx + twM + 2 && sy >= ry - 2 && sy <= ry + thM + 2) {
+                score += 250;
+              }
+            }
+            if (hasCeilClamped) {
+              const overlapCeilX = Math.max(0, Math.min(rx + twM, padL + 98) - Math.max(rx, padL));
+              const overlapCeilY = Math.max(0, Math.min(ry + thM, l2Top + 15) - Math.max(ry, l2Top));
+              if (overlapCeilX > 0 && overlapCeilY > 0) {
+                score += 1500;
+              }
+            }
+            score += 0.15 * Math.hypot((rx + twM * 0.5) - mx, (ry + thM * 0.5) - my);
+            if (score < bestScore) {
+              bestScore = score;
+              bestRx = rx;
+              bestRy = ry;
+            }
+          }
+
+          const pillCx = bestRx + twM * 0.5;
+          const pillCy = bestRy + thM * 0.5;
+          if (Math.hypot(pillCx - mx, pillCy - my) > 18) {
+            const edgeX = clampCanvasX(mx, bestRx + 4, bestRx + twM - 4);
+            const edgeY = bestRy + thM;
+            ctx.save();
+            ctx.strokeStyle = minSampleVal < 0
+              ? (isDark ? "rgba(248,113,113,0.45)" : "rgba(153,27,27,0.45)")
+              : (isDark ? "rgba(224,174,88,0.45)" : "rgba(138,79,0,0.45)");
+            ctx.lineWidth = 1;
+            ctx.setLineDash([2, 2]);
+            ctx.beginPath();
+            ctx.moveTo(edgeX, edgeY);
+            ctx.lineTo(mx, my);
+            ctx.stroke();
+            ctx.restore();
+          }
+
           ctx.fillStyle = bg;
           ctx.beginPath();
-          ctx.roundRect(rxM, ryM, twM, thM, 3);
+          ctx.roundRect(bestRx, bestRy, twM, thM, 3);
           ctx.fill();
-          ctx.fillStyle = minSampleVal < 0 ? floorColor : hLineColor;
+          ctx.strokeStyle = minSampleVal < 0
+            ? (isDark ? "rgba(248,113,113,0.55)" : "rgba(153,27,27,0.45)")
+            : (isDark ? "rgba(224,174,88,0.55)" : "rgba(138,79,0,0.45)");
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = minColor;
           ctx.textAlign = "left";
           ctx.textBaseline = "middle";
-          ctx.fillText(minTxt, rxM + 3, ryM + thM * 0.5);
+          ctx.fillText(minTxt, bestRx + 5, bestRy + thM * 0.5);
           ctx.restore();
         }
 

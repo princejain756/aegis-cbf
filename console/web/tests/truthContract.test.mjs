@@ -972,4 +972,63 @@ test("buildTelemetryStreamKey and updateSourceFreshness reset clock anchor and c
     tc.isValidTelemetryPacket({ ...baseValidPkt, session_witness_persisted: "yes" }),
     false
   );
+
+  // V35 evaluateDisarmConfirmation: reject stale reused request_id, wrong operator_id, wrong incarnation; confirm on causal 3-tuple or restart
+  const baseline = {
+    bootSession: "0x1A2B",
+    minEpoch: 1,
+    allowSameEpochHeldConfirm: false,
+    requestId: "disarm-v34",
+    arbiterIncarnation: "0x00020000000A3615",
+    operatorId: "op_1",
+  };
+  assert.deepEqual(tc.evaluateDisarmConfirmation(baseValidPkt, baseline), {
+    confirmed: true,
+    kind: "causal_ack",
+  });
+  assert.deepEqual(
+    tc.evaluateDisarmConfirmation(
+      { ...baseValidPkt, disarm_ack: { ...baseValidPkt.disarm_ack, epoch: 1 } },
+      baseline
+    ),
+    { confirmed: false, kind: "independent_hold" }
+  );
+  assert.deepEqual(
+    tc.evaluateDisarmConfirmation(
+      { ...baseValidPkt, disarm_ack: { ...baseValidPkt.disarm_ack, operator_id: "wrong_op" } },
+      baseline
+    ),
+    { confirmed: false, kind: "independent_hold" }
+  );
+  assert.deepEqual(
+    tc.evaluateDisarmConfirmation(
+      { ...baseValidPkt, arbiter_incarnation: "0x00030000000A3615", disarm_ack: { request_id: "old", epoch: 1, elapsed_ms: 10, operator_id: "old" } },
+      baseline
+    ),
+    { confirmed: true, kind: "boundary_restart" }
+  );
+
+  // V35 Armed + MOTION_INHIBITED + infeasible_hold=true remains ACTIVE armed (CBF hold) with Disarm visible
+  const armedCbfHoldPkt = {
+    ...baseValidPkt,
+    authority_label: "Armed",
+    infeasible_hold: true,
+    authority_epoch: 3,
+    revoked_epoch: 2,
+    motion_mode: "MOTION_INHIBITED",
+    applied_laser_mw: 0,
+    laser_latched_off: true,
+  };
+  assert.equal(tc.isAuthorityArmed(armedCbfHoldPkt), true);
+  assert.equal(tc.isConfirmedActiveAuthority(armedCbfHoldPkt), true);
+  assert.equal(tc.isConfirmedHeldAuthority(armedCbfHoldPkt), false);
+  const pres = tc.resolveAuthorityPresentation({
+    snapshot: armedCbfHoldPkt,
+    freshness: "fresh",
+    authorityPhase: "ACTIVE_CONFIRMED",
+  });
+  assert.equal(pres.showDisarm, true);
+  assert.equal(pres.canRearm, false);
+  assert.equal(pres.headerEpochText, "EPOCH 3 ARMED (CBF HOLD)");
+  assert.equal(pres.motionHeadline, "Armed: CBF hold");
 });

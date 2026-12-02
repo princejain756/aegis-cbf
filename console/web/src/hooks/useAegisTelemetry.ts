@@ -10,8 +10,10 @@ import {
   classifyFreshness,
   classifySource,
   computeEffectiveSampleAgeMs,
+  evaluateDisarmConfirmation,
   expireChallengeFreshness,
   FRESHNESS_FRESH_MS,
+  isAuthorityArmed,
   isConfirmedActiveAuthority,
   isConfirmedHeldAuthority,
   isSyncChallengeExpired,
@@ -180,10 +182,16 @@ export function useAegisTelemetry() {
             ) {
               const curBoot = lastBootRef.current || "";
               const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+              const prevBase = disarmBaselineRef.current;
+              const sameBootBase = Boolean(prevBase && prevBase.bootSession === curBoot);
               disarmBaselineRef.current = {
                 bootSession: curBoot,
-                minEpoch: Math.max(disarmBaselineRef.current?.minEpoch ?? 0, curEpoch),
+                minEpoch: sameBootBase ? Math.max(prevBase!.minEpoch, curEpoch) : curEpoch,
                 allowSameEpochHeldConfirm: false,
+                requestId: sameBootBase ? prevBase?.requestId : undefined,
+                arbiterIncarnation: sameBootBase
+                  ? (prevBase?.arbiterIncarnation ?? lastSnapshotRef.current?.arbiter_incarnation)
+                  : lastSnapshotRef.current?.arbiter_incarnation,
               };
               setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
               setRearmNotice(
@@ -211,10 +219,16 @@ export function useAegisTelemetry() {
               setPendingRearmId(null);
               const curBoot = lastBootRef.current || "";
               const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+              const prevBase = disarmBaselineRef.current;
+              const sameBootBase = Boolean(prevBase && prevBase.bootSession === curBoot);
               disarmBaselineRef.current = {
                 bootSession: curBoot,
-                minEpoch: Math.max(disarmBaselineRef.current?.minEpoch ?? 0, curEpoch),
+                minEpoch: sameBootBase ? Math.max(prevBase!.minEpoch, curEpoch) : curEpoch,
                 allowSameEpochHeldConfirm: false,
+                requestId: sameBootBase ? prevBase?.requestId : undefined,
+                arbiterIncarnation: sameBootBase
+                  ? (prevBase?.arbiterIncarnation ?? lastSnapshotRef.current?.arbiter_incarnation)
+                  : lastSnapshotRef.current?.arbiter_incarnation,
               };
               setRearmNotice(
                 "Contradictory telemetry packet rejected; authority state unconfirmed."
@@ -418,12 +432,14 @@ export function useAegisTelemetry() {
                 setPendingRearmId(null);
               }
               initialSyncPendingRef.current = false;
+              const prevBase = disarmBaselineRef.current;
+              const sameBootBase = Boolean(prevBase && prevBase.bootSession === data.boot_session);
               const obsDisarmId = `disarm-obs-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
               disarmBaselineRef.current = {
                 bootSession: data.boot_session,
                 minEpoch: data.authority_epoch,
                 allowSameEpochHeldConfirm: true,
-                requestId: obsDisarmId,
+                requestId: sameBootBase ? prevBase?.requestId : undefined,
                 arbiterIncarnation: data.arbiter_incarnation,
               };
               if (!readOnlyGatewayRef.current && !obsLossDisarmSentRef.current && ws.readyState === WebSocket.OPEN) {
@@ -541,34 +557,50 @@ export function useAegisTelemetry() {
                 }
               } else if (phase === "DISARM_PENDING") {
                 const base = disarmBaselineRef.current;
-                const epochFresh = !base || base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch;
-                const ackMatched = Boolean(
-                  !base?.requestId ||
-                    base.bootSession !== data.boot_session ||
-                    (Boolean(base.arbiterIncarnation) &&
-                      Boolean(data.arbiter_incarnation) &&
-                      data.arbiter_incarnation !== base.arbiterIncarnation &&
-                      epochFresh) ||
-                    (data.disarm_ack?.request_id === base.requestId && epochFresh)
-                );
-                if (isHeldConfirmed && epochFresh && ackMatched) {
+                const evalRes = evaluateDisarmConfirmation(data, base);
+                if (evalRes.confirmed) {
                   disarmBaselineRef.current = null;
-                  setRearmNotice(null);
+                  setRearmNotice(
+                    evalRes.kind === "boundary_restart"
+                      ? "Target restarted into confirmed hold (prior disarm superseded)"
+                      : null
+                  );
                   setAuthorityPhaseSync("HELD_CONFIRMED");
+                } else if (evalRes.kind === "independent_hold") {
+                  setRearmNotice(
+                    "Independent fault hold observed; awaiting causal disarm ack."
+                  );
                 }
               } else if (phase === "AUTHORITY_UNCONFIRMED") {
                 const base = disarmBaselineRef.current;
-                const epochFresh = Boolean(
-                  base && (base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch)
-                );
-                if (isHeldConfirmed && (epochFresh || Boolean(base?.allowSameEpochHeldConfirm))) {
-                  disarmBaselineRef.current = null;
-                  setRearmNotice(null);
-                  setAuthorityPhaseSync("HELD_CONFIRMED");
-                } else if (isActiveConfirmed && (epochFresh || canPromoteInitialSync)) {
-                  disarmBaselineRef.current = null;
-                  setRearmNotice(null);
-                  setAuthorityPhaseSync("ACTIVE_CONFIRMED");
+                if (base?.requestId) {
+                  const evalRes = evaluateDisarmConfirmation(data, base);
+                  if (evalRes.confirmed) {
+                    disarmBaselineRef.current = null;
+                    setRearmNotice(
+                      evalRes.kind === "boundary_restart"
+                        ? "Target restarted into confirmed hold (prior disarm superseded)"
+                        : null
+                    );
+                    setAuthorityPhaseSync("HELD_CONFIRMED");
+                  } else if (evalRes.kind === "independent_hold") {
+                    setRearmNotice(
+                      "Independent fault hold observed; awaiting causal disarm ack."
+                    );
+                  }
+                } else {
+                  const epochFresh = Boolean(
+                    base && (base.bootSession !== data.boot_session || data.authority_epoch > base.minEpoch)
+                  );
+                  if (isHeldConfirmed && (epochFresh || Boolean(base?.allowSameEpochHeldConfirm))) {
+                    disarmBaselineRef.current = null;
+                    setRearmNotice(null);
+                    setAuthorityPhaseSync("HELD_CONFIRMED");
+                  } else if (isActiveConfirmed && (epochFresh || canPromoteInitialSync)) {
+                    disarmBaselineRef.current = null;
+                    setRearmNotice(null);
+                    setAuthorityPhaseSync("ACTIVE_CONFIRMED");
+                  }
                 }
               } else if (phase === "HELD_CONFIRMED") {
                 if (isActiveConfirmed) {
@@ -594,7 +626,9 @@ export function useAegisTelemetry() {
                   };
                   setRearmNotice(
                     data.motion_mode === "MOTION_INHIBITED"
-                      ? "Arbiter inhibited without confirmed actuator hold"
+                      ? isAuthorityArmed(data)
+                        ? "Armed CBF infeasible hold without confirmed actuator latch"
+                        : "Arbiter inhibited without confirmed actuator hold"
                       : "Active motion reported without confirmed actuator authority"
                   );
                   setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
@@ -643,10 +677,16 @@ export function useAegisTelemetry() {
           setPendingRearmId(null);
           const curBoot = lastBootRef.current || "";
           const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+          const prevBase = disarmBaselineRef.current;
+          const sameBootBase = Boolean(prevBase && prevBase.bootSession === curBoot);
           disarmBaselineRef.current = {
             bootSession: curBoot,
-            minEpoch: Math.max(disarmBaselineRef.current?.minEpoch ?? 0, curEpoch),
+            minEpoch: sameBootBase ? Math.max(prevBase!.minEpoch, curEpoch) : curEpoch,
             allowSameEpochHeldConfirm: false,
+            requestId: sameBootBase ? prevBase?.requestId : undefined,
+            arbiterIncarnation: sameBootBase
+              ? (prevBase?.arbiterIncarnation ?? lastSnapshotRef.current?.arbiter_incarnation)
+              : lastSnapshotRef.current?.arbiter_incarnation,
           };
           setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
           setRearmNotice("WebSocket disconnected; authority state unconfirmed. Disarm stays active.");
@@ -698,7 +738,8 @@ export function useAegisTelemetry() {
             phaseAtLoss === "REARM_PENDING" ||
             Boolean(
               lastSnapshotRef.current &&
-                lastSnapshotRef.current.motion_mode !== "MOTION_INHIBITED"
+                (lastSnapshotRef.current.motion_mode !== "MOTION_INHIBITED" ||
+                  isAuthorityArmed(lastSnapshotRef.current))
             );
           if (phaseAtLoss === "REARM_PENDING") {
             if (rearmTimerRef.current !== null) {
@@ -712,12 +753,14 @@ export function useAegisTelemetry() {
           initialSyncPendingRef.current = false;
           const curBoot = lastBootRef.current || "";
           const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+          const prevBase = disarmBaselineRef.current;
+          const sameBootBase = Boolean(prevBase && prevBase.bootSession === curBoot);
           const obsLossId = `disarm-stale-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
           disarmBaselineRef.current = {
             bootSession: curBoot,
             minEpoch: curEpoch,
             allowSameEpochHeldConfirm: true,
-            requestId: obsLossId,
+            requestId: sameBootBase ? prevBase?.requestId : undefined,
             arbiterIncarnation: lastSnapshotRef.current?.arbiter_incarnation,
           };
           setRearmNotice(
@@ -925,10 +968,16 @@ export function useAegisTelemetry() {
         rearmBaselineRef.current = null;
         const curBoot = lastBootRef.current || "";
         const curEpoch = lastSnapshotRef.current?.authority_epoch ?? 0;
+        const prevBase = disarmBaselineRef.current;
+        const sameBootBase = Boolean(prevBase && prevBase.bootSession === curBoot);
         disarmBaselineRef.current = {
           bootSession: curBoot,
-          minEpoch: Math.max(disarmBaselineRef.current?.minEpoch ?? 0, curEpoch),
+          minEpoch: sameBootBase ? Math.max(prevBase!.minEpoch, curEpoch) : curEpoch,
           allowSameEpochHeldConfirm: false,
+          requestId: sameBootBase ? prevBase?.requestId : undefined,
+          arbiterIncarnation: sameBootBase
+            ? (prevBase?.arbiterIncarnation ?? lastSnapshotRef.current?.arbiter_incarnation)
+            : lastSnapshotRef.current?.arbiter_incarnation,
         };
         setAuthorityPhaseSync("AUTHORITY_UNCONFIRMED");
       }

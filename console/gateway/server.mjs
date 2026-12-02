@@ -37,6 +37,7 @@ const OPERATOR_STAMPED_CMDS = new Set([
   "resume_planner",
   "crash_driver",
   "run_secpol_exploit",
+  "drop_telemetry",
   "reset_demo",
   "rearm_begin",
   "rearm",
@@ -273,6 +274,7 @@ export function startGateway(opts = {}) {
   let disarmTargetBoot = null;
   let disarmTargetIncarnation = null;
   let disarmPendingReqId = null;
+  let disarmPendingOperatorId = null;
   let disarmClearOwnerOnConfirm = false;
   let disarmRetryTimer = null;
   let lastDisarmResendMs = 0;
@@ -310,10 +312,12 @@ export function startGateway(opts = {}) {
     if (!disarmPendingReqId) {
       disarmPendingReqId = makeDisarmRequestId();
     }
+    const opId = disarmPendingOperatorId || "gateway_watchdog";
+    disarmPendingOperatorId = opId;
     const disarmLine = JSON.stringify({
       cmd: "disarm",
       request_id: disarmPendingReqId,
-      operator_id: "gateway_watchdog",
+      operator_id: opId,
     });
     if ((sock.writableLength || 0) > maxUpstreamHardBytes) {
       pendingSync = null;
@@ -331,12 +335,12 @@ export function startGateway(opts = {}) {
     try {
       sock.write(disarmLine + "\n", (err) => {
         if (err && tcpSock === sock && !sock.destroyed) {
-          markDisarmRequired(disarmPendingReqId);
+          markDisarmRequired(disarmPendingReqId, opId);
           sock.destroy();
         }
       });
     } catch {
-      markDisarmRequired(disarmPendingReqId);
+      markDisarmRequired(disarmPendingReqId, opId);
       if (!sock.destroyed) sock.destroy();
     }
   }
@@ -357,9 +361,10 @@ export function startGateway(opts = {}) {
     }
   }
 
-  function markDisarmRequired(reqId = null) {
+  function markDisarmRequired(reqId = null, operatorId = null) {
     disarmRequired = true;
     disarmPendingReqId = reqId || disarmPendingReqId || makeDisarmRequestId();
+    disarmPendingOperatorId = operatorId || disarmPendingOperatorId || "gateway_watchdog";
     if (lastTargetSnapshot) {
       const ep = Number.isInteger(lastTargetSnapshot.authority_epoch) ? lastTargetSnapshot.authority_epoch : 0;
       const bs = typeof lastTargetSnapshot.boot_session === "string" ? lastTargetSnapshot.boot_session : null;
@@ -528,7 +533,8 @@ export function startGateway(opts = {}) {
   }
 
   function dispatchSystemDisarm() {
-    markDisarmRequired();
+    const reqId = makeDisarmRequestId();
+    markDisarmRequired(reqId, "gateway_watchdog");
     pendingTarget = null;
     for (let i = pendingControl.length - 1; i >= 0; i -= 1) {
       const queued = pendingControl[i];
@@ -544,7 +550,7 @@ export function startGateway(opts = {}) {
       ws: null,
       line: JSON.stringify({
         cmd: "disarm",
-        request_id: disarmPendingReqId,
+        request_id: reqId,
         operator_id: "gateway_watchdog",
       }),
       cmd: "disarm",
@@ -704,27 +710,48 @@ export function startGateway(opts = {}) {
           if (parsedSnap && parsedSnap.schema === 2) {
             lastTargetSnapshot = parsedSnap;
             if (disarmRequired) {
+              const snapBoot = parsedSnap.boot_session;
+              const snapInc = parsedSnap.arbiter_incarnation;
+              const snapEpoch = parsedSnap.authority_epoch;
+              const da = parsedSnap.disarm_ack;
+              const ackEpochValid =
+                da &&
+                Number.isSafeInteger(da.epoch) &&
+                da.epoch > disarmMinEpoch &&
+                Number.isSafeInteger(snapEpoch) &&
+                da.epoch <= snapEpoch;
+              const ackOpValid =
+                !disarmPendingOperatorId || da?.operator_id === disarmPendingOperatorId;
+              const ackBootValid =
+                !disarmTargetBoot ||
+                (snapBoot === disarmTargetBoot &&
+                  (!da?.boot_session || da.boot_session === disarmTargetBoot));
+              const ackIncValid =
+                !disarmTargetIncarnation ||
+                (snapInc === disarmTargetIncarnation &&
+                  (!da?.arbiter_incarnation || da.arbiter_incarnation === disarmTargetIncarnation));
               const ackMatched = Boolean(
                 disarmPendingReqId &&
-                  parsedSnap.disarm_ack &&
-                  parsedSnap.disarm_ack.request_id === disarmPendingReqId &&
-                  (!disarmTargetBoot ||
-                    parsedSnap.boot_session !== disarmTargetBoot ||
-                    (Number.isInteger(parsedSnap.authority_epoch) &&
-                      parsedSnap.authority_epoch > disarmMinEpoch))
+                  da &&
+                  da.request_id === disarmPendingReqId &&
+                  ackEpochValid &&
+                  ackOpValid &&
+                  ackBootValid &&
+                  ackIncValid
               );
               const boundaryRestarted = Boolean(
                 disarmTargetBoot &&
-                  (parsedSnap.boot_session !== disarmTargetBoot ||
+                  (snapBoot !== disarmTargetBoot ||
                     (Boolean(disarmTargetIncarnation) &&
-                      typeof parsedSnap.arbiter_incarnation === "string" &&
-                      parsedSnap.arbiter_incarnation !== disarmTargetIncarnation &&
-                      Number.isInteger(parsedSnap.authority_epoch) &&
-                      parsedSnap.authority_epoch > disarmMinEpoch))
+                      typeof snapInc === "string" &&
+                      snapInc !== disarmTargetIncarnation &&
+                      Number.isSafeInteger(snapEpoch) &&
+                      snapEpoch > disarmMinEpoch))
               );
               if (isDisarmConfirmed(parsedSnap) && (ackMatched || boundaryRestarted)) {
                 disarmRequired = false;
                 disarmPendingReqId = null;
+                disarmPendingOperatorId = null;
                 if (disarmClearOwnerOnConfirm) {
                   activeOperatorWs = null;
                   disarmClearOwnerOnConfirm = false;
@@ -800,6 +827,7 @@ export function startGateway(opts = {}) {
         }
       }
       if (cmdName === "disarm") {
+        const st = getClientState(ws);
         const reqId =
           parsedCmd && typeof parsedCmd.request_id === "string" && parsedCmd.request_id.length > 0
             ? parsedCmd.request_id
@@ -810,7 +838,7 @@ export function startGateway(opts = {}) {
         if (activeOperatorWs && activeOperatorWs !== ws) {
           disarmClearOwnerOnConfirm = true;
         }
-        markDisarmRequired(reqId);
+        markDisarmRequired(reqId, st.operatorId);
       }
       if (disarmRequired && cmdName && cmdName !== "sync_clock" && cmdName !== "disarm") {
         sendBounded(ws, JSON.stringify({ gateway_error: "disarm_pending", cmd: cmdName }), {

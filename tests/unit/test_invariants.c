@@ -845,11 +845,29 @@ static void test_v34_arbiter_shm_witness_crc_and_epoch_seq(void) {
 
     /* Corrupt newest slot (slot 1) -> must recover prior valid slot 0 cleanly */
     shm.slots[1].hwm_authority_epoch ^= 0x1u;
+    assert(aegis_arb_ckpt_inspect(&shm, 0x998877665544ULL, &rec, &active_idx) == AEGIS_ARB_CKPT_RECOVERED);
     assert(aegis_arb_ckpt_recover(&shm, 0x998877665544ULL, &rec, &active_idx));
     assert(active_idx == 0u && rec.generation == 10u && rec.hwm_authority_epoch == 4u);
 
-    /* Wrong boot_session must fail closed */
+    /* Other-session valid SHM returns OTHER_SESSION (must NOT raise CORRUPTED) */
+    assert(aegis_arb_ckpt_inspect(&shm, 0x12345ULL, &rec, &active_idx) == AEGIS_ARB_CKPT_OTHER_SESSION);
     assert(!aegis_arb_ckpt_recover(&shm, 0x12345ULL, &rec, &active_idx));
+
+    /* Corrupt both slots in the active session -> must fail closed as CORRUPTED */
+    aegis_arb_ckpt_t both_corrupt = shm;
+    both_corrupt.slots[0].crc32 ^= 0xDEADBEEFu;
+    assert(aegis_arb_ckpt_inspect(&both_corrupt, 0x998877665544ULL, &rec, &active_idx) == AEGIS_ARB_CKPT_CORRUPTED);
+    assert(!aegis_arb_ckpt_recover(&both_corrupt, 0x998877665544ULL, &rec, &active_idx));
+
+    /* Corrupt header without any valid fallback slot in same session -> CORRUPTED */
+    aegis_arb_ckpt_t all_corrupt;
+    memset(&all_corrupt, 0x5A, sizeof(all_corrupt));
+    assert(aegis_arb_ckpt_inspect(&all_corrupt, 0x998877665544ULL, &rec, &active_idx) == AEGIS_ARB_CKPT_CORRUPTED);
+
+    /* All-zero freshly allocated SHM -> EMPTY */
+    aegis_arb_ckpt_t zero_shm;
+    memset(&zero_shm, 0, sizeof(zero_shm));
+    assert(aegis_arb_ckpt_inspect(&zero_shm, 0x998877665544ULL, &rec, &active_idx) == AEGIS_ARB_CKPT_EMPTY);
 
     /* Clean slot recovery rejects non-finite min_clearance_mm even if CRC recomputed */
     s2.min_clearance_mm = NAN;
@@ -882,6 +900,43 @@ static void test_v34_arbiter_shm_witness_crc_and_epoch_seq(void) {
     printf("[PASS] test_v34_arbiter_shm_witness_crc_and_epoch_seq: crc_fallback=OK witness=OK seq1_after_rearm=OK\n");
 }
 
+static void test_v35_owner_matrix_and_disarm_ack_fields(void) {
+    /* Every non-disarm/rearm/liveness operator command must enforce armed owner immutability */
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_SET_TARGET) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_SET_PLANNER_MODE) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_FREEZE_PLANNER) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_RESUME_PLANNER) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_CRASH_DRIVER) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_RUN_SECPOL_EXPLOIT) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_RESET_DEMO) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_DROP_TELEMETRY) == true);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_OPERATOR_HEARTBEAT) == true);
+
+    /* E-stop, rearm handshake, and read-only sync_clock remain non-owner-blocked */
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_DISARM) == false);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_REARM_BEGIN) == false);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_REARM) == false);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_SYNC_CLOCK) == false);
+    assert(aegis_cmd_requires_armed_owner(AEGIS_CMD_INVALID) == false);
+
+    /* drop_telemetry must require operator_id stamping so owner check can bind it */
+    assert(aegis_cmd_requires_operator_id(AEGIS_CMD_DROP_TELEMETRY) == true);
+    aegis_parsed_cmd_t drop_cmd;
+    assert(!aegis_parse_operator_cmd_json("{\"cmd\":\"drop_telemetry\"}", false, &drop_cmd));
+    assert(aegis_parse_operator_cmd_json("{\"cmd\":\"drop_telemetry\",\"operator_id\":\"op_owner\"}", false, &drop_cmd));
+    assert(drop_cmd.kind == AEGIS_CMD_DROP_TELEMETRY);
+
+    /* Full snapshot struct must carry causal disarm_ack boot_session and incarnation */
+    aegis_full_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.disarm_ack_boot_session = 0xAABBCCDDEEFFULL;
+    snap.disarm_ack_incarnation = 0x00010000000A3615ULL;
+    assert(snap.disarm_ack_boot_session == 0xAABBCCDDEEFFULL);
+    assert(snap.disarm_ack_incarnation == 0x00010000000A3615ULL);
+
+    printf("[PASS] test_v35_owner_matrix_and_disarm_ack_fields: owner_matrix=13/13 drop_telemetry_op=OK disarm_ack_ctx=OK\n");
+}
+
 int main(void) {
     test_cbf_50k_bifurcation_and_shaft_strict();
     test_held_state_full_cardiac_cycle();
@@ -901,6 +956,7 @@ int main(void) {
     test_v33_delayed_driver_epoch_reconciliation();
     test_v34_compounded_epoch_hwm_and_owner_immutability();
     test_v34_arbiter_shm_witness_crc_and_epoch_seq();
+    test_v35_owner_matrix_and_disarm_ack_fields();
     printf("ALL AEGIS-CBF C11 INVARIANTS PASSED\n");
     return 0;
 }

@@ -268,8 +268,8 @@ def verify_all(
     check(
         isinstance(hv_meta, dict)
         and isinstance(hv_meta.get("c11_invariant_suites_passed"), int)
-        and hv_meta["c11_invariant_suites_passed"] >= 18,
-        f"Expected host_verification.c11_invariant_suites_passed >= 18, got {hv_meta.get('c11_invariant_suites_passed') if isinstance(hv_meta, dict) else hv_meta!r}",
+        and hv_meta["c11_invariant_suites_passed"] >= 19,
+        f"Expected host_verification.c11_invariant_suites_passed >= 19, got {hv_meta.get('c11_invariant_suites_passed') if isinstance(hv_meta, dict) else hv_meta!r}",
     )
 
     # 2. Exported telemetry snapshots + atomic DOM captures
@@ -546,6 +546,7 @@ def verify_all(
         "owner_immutability_probe",
         "planner_restart_probe",
         "compounded_epoch_hwm_probe",
+        "shm_corruption_probe",
         "gate7b_probes",
     ):
         check(
@@ -1055,6 +1056,39 @@ def verify_all(
         re.M,
     )
     check(m_fd_audit is not None, "Missing strict [PASS] live_qnx_5proc_fd_audit line in native-qnx-gates.txt")
+    fd_forbid_map = {
+        "supervisor_d": ("/dev/aegis/stage_hw", "/dev/aegis/intent", "/dev/aegis/telemetry", ":8080"),
+        "drv_pci_stage": ("/dev/aegis/operator", "/dev/aegis/intent", "/dev/aegis/telemetry", ":8080"),
+        "safety_arbiter": (":8080",),
+        "ai_planner": ("/dev/aegis/operator", "/dev/aegis/stage_hw", "/dev/aegis/telemetry", ":8080"),
+        "telemetry_gw": ("/dev/aegis/stage_hw", "/dev/aegis/intent"),
+    }
+    raw_fd_pids = set()
+    for p_entry in fd_audit["processes"]:
+        pname = p_entry["process"]
+        ppid = int(p_entry["pid"])
+        raw_fd_pids.add(ppid)
+        if pname == "safety_arbiter":
+            check(ppid == int(sim_probe["arbiter_pid_after"]), f"FD audit arbiter PID {ppid} != sim_probe {sim_probe['arbiter_pid_after']}")
+        elif pname == "drv_pci_stage":
+            check(ppid == int(sim_probe["driver_pid_after"]), f"FD audit driver PID {ppid} != sim_probe {sim_probe['driver_pid_after']}")
+        m_raw_blk = re.search(
+            rf"^\[FD_AUDIT_RAW:{re.escape(pname)}:{ppid}\]\r?\n(.*?)\r?\n\[/FD_AUDIT_RAW:{re.escape(pname)}:{ppid}\]$",
+            gate_section,
+            re.M | re.S,
+        )
+        check(m_raw_blk is not None, f"Missing raw [FD_AUDIT_RAW:{pname}:{ppid}] block in transcript")
+        blk_lines = [ln for ln in m_raw_blk.group(1).splitlines() if ln.strip()]
+        parsed_fds = []
+        for ln in blk_lines:
+            if re.match(r"^\s*pid\s+name\b", ln, re.I):
+                continue
+            if re.match(r"^\s*\d+[a-zA-Z]*\s+\d+\s+\S", ln):
+                parsed_fds.append(ln)
+        check(len(parsed_fds) == p_entry["entries"] and len(parsed_fds) >= 3, f"FD raw entry count mismatch for {pname}: parsed={len(parsed_fds)} json={p_entry['entries']}")
+        for forbid in fd_forbid_map[pname]:
+            check(not any(forbid in ln for ln in parsed_fds), f"Forbidden FD {forbid} found in raw [FD_AUDIT_RAW:{pname}:{ppid}]")
+    check(len(raw_fd_pids) == 5, f"Expected 5 unique PIDs in fd_audit, got {sorted(raw_fd_pids)}")
     check(
         sim_probe.get("arbiter_pid_before") == int(m_sim_rst.group(1))
         and sim_probe.get("arbiter_pid_after") == int(m_sim_rst.group(2))
@@ -1131,7 +1165,8 @@ def verify_all(
 
     m_hwm = re.search(
         r"^\[PASS\] live_qnx_compounded_epoch_hwm: arb_pid=(\d+)->(\d+) "
-        r"restarts=(\d+)->(\d+) epoch=(\d+)->(\d+)->(\d+) witness_persisted=true stale_rejected=true breaches=0$",
+        r"restarts=(\d+)->(\d+) epoch=(\d+)->(\d+)->(\d+) "
+        r"drv_stopped=true counters_preserved=true witness_persisted=true stale_rejected=true breaches=0$",
         gate_section,
         re.M,
     )
@@ -1151,6 +1186,8 @@ def verify_all(
         and hwm_probe.get("restored_epoch") == int(m_hwm.group(7))
         and hwm_probe["disarm2_epoch"] >= hwm_probe["disarm1_epoch"] + 1
         and hwm_probe["restored_epoch"] >= hwm_probe["disarm2_epoch"] + 1
+        and hwm_probe.get("driver_stopped_during_disarms") is True
+        and hwm_probe.get("counters_preserved") is True
         and hwm_probe.get("session_witness_persisted") is True
         and hwm_probe.get("incarnation_changed") is True
         and hwm_probe.get("stale_fence_rejected") is True
@@ -1158,6 +1195,33 @@ def verify_all(
         and hwm_probe.get("min_cbf_h_preserved") is True
         and hwm_probe.get("breaches") == 0,
         f"compounded_epoch_hwm_probe invariant/transcript mismatch: {hwm_probe!r}",
+    )
+
+    m_shm_corrupt = re.search(
+        r"^\[PASS\] live_qnx_shm_corruption: slot1_fallback_ep=(\d+)->(\d+) "
+        r"corrupt_arb=(\d+)->(\d+) witness_corrupt=true rearm_rejected=(\d+)->(\d+) laser_mw=0$",
+        gate_section,
+        re.M,
+    )
+    check(m_shm_corrupt is not None, "Missing strict [PASS] live_qnx_shm_corruption line in native-qnx-gates.txt")
+    shm_probe = gate_res.get("shm_corruption_probe")
+    check(isinstance(shm_probe, dict), f"Missing shm_corruption_probe in result JSON: {shm_probe!r}")
+    check(gates_meta.get("shm_corruption_probe") == shm_probe, "manifest shm_corruption_probe diverges from result JSON")
+    check(
+        shm_probe.get("slot1_fallback_epoch") == int(m_shm_corrupt.group(2))
+        and int(m_shm_corrupt.group(2)) >= int(m_shm_corrupt.group(1)) + 1
+        and shm_probe.get("arbiter_pid_slot1_fallback") == int(m_shm_corrupt.group(3))
+        and shm_probe.get("arbiter_pid_corrupt") == int(m_shm_corrupt.group(4))
+        and shm_probe["arbiter_pid_corrupt"] != shm_probe["arbiter_pid_slot1_fallback"]
+        and shm_probe.get("witness_corrupt_event") is True
+        and shm_probe.get("session_witness_persisted") is False
+        and shm_probe.get("rearm_eligible") is False
+        and shm_probe.get("rearm_rejections_before") == int(m_shm_corrupt.group(5))
+        and shm_probe.get("rearm_rejections_after") == int(m_shm_corrupt.group(6))
+        and shm_probe["rearm_rejections_after"] > shm_probe["rearm_rejections_before"]
+        and shm_probe.get("motion_mode") == "MOTION_INHIBITED"
+        and shm_probe.get("applied_laser_mw") == 0,
+        f"shm_corruption_probe invariant/transcript mismatch: {shm_probe!r}",
     )
 
     m_fence = re.search(
@@ -2002,6 +2066,36 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
             open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
 
+        def m_fd_audit_raw_forbidden_leak(d: str) -> None:
+            tp = os.path.join(d, manifest["qnx_live_gates"]["transcript_file"])
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            drv_pid = int(jdata["simultaneous_restart_probe"]["driver_pid_after"])
+            txt = open(tp, "r", encoding="utf-8").read()
+            m_blk = re.search(rf"(\[FD_AUDIT_RAW:drv_pci_stage:{drv_pid}\]\r?\n)", txt)
+            check(m_blk is not None, "Expected raw drv_pci_stage FD block in transcript")
+            txt2 = txt.replace(m_blk.group(1), m_blk.group(1) + "\t   9  1052691 rw        0 /dev/aegis/operator\n", 1)
+            open(tp, "w", encoding="utf-8").write(txt2)
+            jdata["simultaneous_restart_probe"]["fd_audit"]["processes"][1]["entries"] += 1
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["simultaneous_restart_probe"] = jdata["simultaneous_restart_probe"]
+            mdata["qnx_live_gates"]["transcript_sha256"] = sha256_file(tp)
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
+        def m_shm_corruption_probe_rearm_accepted(d: str) -> None:
+            jp = os.path.join(d, manifest["qnx_live_gates"]["result_json_file"])
+            jdata = json.load(open(jp, "r", encoding="utf-8"))
+            jdata["shm_corruption_probe"]["rearm_eligible"] = True
+            open(jp, "w", encoding="utf-8").write(json.dumps(jdata, indent=2))
+            mp = os.path.join(d, manifest_rel)
+            mdata = json.load(open(mp, "r", encoding="utf-8"))
+            mdata["qnx_live_gates"]["shm_corruption_probe"] = jdata["shm_corruption_probe"]
+            mdata["qnx_live_gates"]["result_json_sha256"] = sha256_file(jp)
+            open(mp, "w", encoding="utf-8").write(json.dumps(mdata, indent=2))
+
         cases = (
             ("case_1_swap_receipt", m_swap_receipt, False),
             ("case_2_off_by_one_seq", m_off_by_one_seq, False),
@@ -2046,6 +2140,8 @@ def run_self_test(root_dir: str, manifest_rel: str) -> None:
             ("case_42_owner_immutability_probe_fail", m_owner_immutability_probe_fail, False),
             ("case_43_planner_restart_starved_seq", m_planner_restart_starved_seq, False),
             ("case_44_compounded_epoch_hwm_rollback", m_compounded_epoch_hwm_rollback, False),
+            ("case_45_fd_audit_raw_forbidden_leak", m_fd_audit_raw_forbidden_leak, False),
+            ("case_46_shm_corruption_probe_rearm_accepted", m_shm_corruption_probe_rearm_accepted, False),
         )
         for case_name, fn, need_git in cases:
             case_dir = os.path.join(tmp, case_name)
@@ -2086,13 +2182,13 @@ parser.add_argument("--policy", default="", help="Path to merged QNX secpol file
 parser.add_argument("--strict-preboot-disk", action="store_true", help="Also verify unbooted disk-qemu and disk-qemu.vmdk digests")
 parser.add_argument("--check-dist", action="store_true", help="Also verify console/web/dist built asset digests against browser-provenance.json")
 parser.add_argument("--allow-no-git", action="store_true", help="Skip .git ancestry verification when verifying outside a full git clone (for remote build-staging hosts)")
-parser.add_argument("--self-test", action="store_true", help="Run 44-case negative tamper-rejection suite against an isolated copy")
+parser.add_argument("--self-test", action="store_true", help="Run 46-case negative tamper-rejection suite against an isolated copy")
 args = parser.parse_args()
 
 root = os.getcwd()
 if args.self_test:
     run_self_test(root, args.manifest)
-    print("[PASS] verify-evidence --self-test: 44/44 negative tamper tests rejected fail-closed")
+    print("[PASS] verify-evidence --self-test: 46/46 negative tamper tests rejected fail-closed")
 else:
     res = verify_all(
         root,

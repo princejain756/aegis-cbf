@@ -160,18 +160,17 @@ const WS_INTERCEPTOR_SOURCE = `(() => {
     window.__aegisHold = false;
     window.__aegisHoldStartMs = null;
     if (window.__aegisQueued.length > 0) {
-      const queued = window.__aegisQueued.splice(0);
-      for (const item of queued) {
-        try {
-          const parsed = JSON.parse(String(item.ev.data));
-          if (parsed && parsed.schema === 2) {
-            window.__aegisLastPacket = parsed;
-            window.__aegisLastPacketMs = origPerfNow();
-            window.__aegisFrameId += 1;
-          }
-        } catch {}
-        if (item.fn) item.fn.call(item.ws, item.ev);
-      }
+      const latest = window.__aegisQueued[window.__aegisQueued.length - 1];
+      window.__aegisQueued.length = 0;
+      try {
+        const parsed = JSON.parse(String(latest.ev.data));
+        if (parsed && parsed.schema === 2) {
+          window.__aegisLastPacket = parsed;
+          window.__aegisLastPacketMs = origPerfNow();
+          window.__aegisFrameId += 1;
+        }
+      } catch {}
+      if (latest.fn) latest.fn.call(latest.ws, latest.ev);
     }
   };
 
@@ -698,6 +697,8 @@ try {
     "Shot 3 secpol + arbiter EPERM counters",
     10000
   );
+  await page.click('[data-testid="inspect-trace-btn"]');
+  await page.waitForSelector('[data-testid="drawer-boot-session"]', { timeout: 5000 });
   await rearmWithRetry(
     ["cap-rearm-2", "cap-rearm-2b"],
     (p, rid) =>
@@ -709,8 +710,6 @@ try {
       p.revoked_epoch >= 1,
     "Shot 3 re-arm active"
   );
-  await page.click('[data-testid="inspect-trace-btn"]');
-  await page.waitForSelector('[data-testid="drawer-boot-session"]', { timeout: 5000 });
   const cap03 = await captureAtomicFrame(page, "mockups/live_flagship_03_rearm.png", "03_rearm", {
     kind: "shot3",
   });

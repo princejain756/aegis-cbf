@@ -211,7 +211,11 @@ export function App() {
             Planner:{" "}
             <strong className="font-medium text-[var(--text-ink)]">
               {snapshot?.planner_mode_label ?? "Nominal MLP"}
-              {snapshot?.motion_mode === "MOTION_INHIBITED" ? " (held)" : ""}
+              {snapshot?.motion_mode === "MOTION_INHIBITED"
+                ? snapshot?.authority_label === "Armed"
+                  ? " (CBF hold)"
+                  : " (held)"
+                : ""}
             </strong>
           </span>
           <span className="hidden md:inline text-[var(--text-meta)]">· Simulated anatomy</span>

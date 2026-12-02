@@ -462,9 +462,24 @@ function isNonNegInt(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 }
 
+export function isAuthorityArmed(
+  snapshot:
+    | (Pick<AegisTelemetrySnapshot, "authority_epoch" | "revoked_epoch"> &
+        Partial<Pick<AegisTelemetrySnapshot, "authority_label">>)
+    | null
+    | undefined
+): boolean {
+  if (!snapshot) return false;
+  return (
+    snapshot.authority_label === "Armed" &&
+    snapshot.authority_epoch > 0 &&
+    snapshot.revoked_epoch < snapshot.authority_epoch
+  );
+}
+
 export function isConfirmedActiveAuthority(
   snapshot:
-    | Pick<
+    | (Pick<
         AegisTelemetrySnapshot,
         | "motion_mode"
         | "driver_online"
@@ -472,43 +487,128 @@ export function isConfirmedActiveAuthority(
         | "infeasible_hold"
         | "authority_epoch"
         | "revoked_epoch"
-      >
+      > &
+        Partial<Pick<AegisTelemetrySnapshot, "authority_label" | "laser_latched_off" | "applied_laser_mw">>)
     | null
     | undefined
 ): boolean {
   if (!snapshot) return false;
-  return (
+  if (snapshot.authority_label !== undefined && snapshot.authority_label !== "Armed") {
+    return false;
+  }
+  if (
+    snapshot.driver_online !== true ||
+    snapshot.actuator_output_confirmed !== true ||
+    snapshot.authority_epoch <= 0 ||
+    snapshot.revoked_epoch >= snapshot.authority_epoch
+  ) {
+    return false;
+  }
+  if (
     (snapshot.motion_mode === "MOTION_ALLOWED" ||
       snapshot.motion_mode === "MOTION_LIMITED") &&
-    snapshot.driver_online === true &&
-    snapshot.actuator_output_confirmed === true &&
-    snapshot.infeasible_hold !== true &&
-    snapshot.authority_epoch > 0 &&
-    snapshot.revoked_epoch < snapshot.authority_epoch
+    snapshot.infeasible_hold !== true
+  ) {
+    return true;
+  }
+  return Boolean(
+    snapshot.authority_label === "Armed" &&
+      snapshot.motion_mode === "MOTION_INHIBITED" &&
+      snapshot.infeasible_hold === true &&
+      snapshot.laser_latched_off === true &&
+      snapshot.applied_laser_mw === 0
   );
 }
 
 export function isConfirmedHeldAuthority(
   snapshot:
-    | Pick<
+    | (Pick<
         AegisTelemetrySnapshot,
         | "motion_mode"
         | "driver_online"
         | "applied_laser_mw"
         | "laser_latched_off"
         | "actuator_output_confirmed"
-      >
+      > &
+        Partial<Pick<AegisTelemetrySnapshot, "authority_label" | "infeasible_hold">>)
     | null
     | undefined
 ): boolean {
   if (!snapshot) return false;
   return (
     snapshot.motion_mode === "MOTION_INHIBITED" &&
+    snapshot.authority_label !== "Armed" &&
+    snapshot.infeasible_hold !== true &&
     snapshot.driver_online === true &&
     snapshot.applied_laser_mw === 0 &&
     snapshot.laser_latched_off === true &&
     snapshot.actuator_output_confirmed === true
   );
+}
+
+export interface DisarmConfirmationBaseline {
+  bootSession: string;
+  minEpoch: number;
+  allowSameEpochHeldConfirm: boolean;
+  requestId?: string;
+  arbiterIncarnation?: string;
+  operatorId?: string;
+}
+
+export interface DisarmConfirmationEvaluation {
+  confirmed: boolean;
+  kind: "causal_ack" | "boundary_restart" | "independent_hold" | "pending";
+}
+
+export function evaluateDisarmConfirmation(
+  snapshot: AegisTelemetrySnapshot | null | undefined,
+  baseline: DisarmConfirmationBaseline | null | undefined
+): DisarmConfirmationEvaluation {
+  if (!snapshot || !isConfirmedHeldAuthority(snapshot)) {
+    return { confirmed: false, kind: "pending" };
+  }
+  if (!baseline) {
+    return { confirmed: true, kind: "causal_ack" };
+  }
+  const bootChanged = Boolean(baseline.bootSession && snapshot.boot_session !== baseline.bootSession);
+  const incChanged = Boolean(
+    baseline.arbiterIncarnation &&
+      snapshot.arbiter_incarnation &&
+      snapshot.arbiter_incarnation !== baseline.arbiterIncarnation &&
+      snapshot.authority_epoch > baseline.minEpoch
+  );
+  if (bootChanged || incChanged) {
+    return { confirmed: true, kind: "boundary_restart" };
+  }
+  const epochAdvanced = snapshot.authority_epoch > baseline.minEpoch;
+  if (!baseline.requestId) {
+    if (epochAdvanced || baseline.allowSameEpochHeldConfirm) {
+      return { confirmed: true, kind: "causal_ack" };
+    }
+    return { confirmed: false, kind: "pending" };
+  }
+  const da = snapshot.disarm_ack;
+  const ackMatches = Boolean(
+    da &&
+      da.request_id === baseline.requestId &&
+      Number.isSafeInteger(da.epoch) &&
+      da.epoch > baseline.minEpoch &&
+      da.epoch <= snapshot.authority_epoch &&
+      (!baseline.bootSession ||
+        !da.boot_session ||
+        da.boot_session === baseline.bootSession) &&
+      (!baseline.arbiterIncarnation ||
+        !da.arbiter_incarnation ||
+        da.arbiter_incarnation === baseline.arbiterIncarnation) &&
+      (!baseline.operatorId || da.operator_id === baseline.operatorId)
+  );
+  if (ackMatches && epochAdvanced) {
+    return { confirmed: true, kind: "causal_ack" };
+  }
+  if (epochAdvanced) {
+    return { confirmed: false, kind: "independent_hold" };
+  }
+  return { confirmed: false, kind: "pending" };
 }
 
 function isVec3(v: unknown): v is [number, number, number] {
@@ -808,6 +908,23 @@ export function isValidTelemetryPacket(raw: unknown): raw is AegisTelemetrySnaps
     if ((da.epoch as number) > (obj.authority_epoch as number)) {
       return false;
     }
+    if (da.boot_session !== undefined) {
+      if (typeof da.boot_session !== "string") return false;
+      if (da.request_id.length > 0 && da.boot_session !== "0x0" && da.boot_session !== obj.boot_session) {
+        return false;
+      }
+    }
+    if (da.arbiter_incarnation !== undefined) {
+      if (typeof da.arbiter_incarnation !== "string") return false;
+      if (
+        da.request_id.length > 0 &&
+        da.arbiter_incarnation !== "0x0" &&
+        typeof obj.arbiter_incarnation === "string" &&
+        da.arbiter_incarnation !== obj.arbiter_incarnation
+      ) {
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -824,7 +941,11 @@ export function shouldAcceptBootSession(
 
 export function formatViewportStatus(
   snapshot:
-    | Pick<AegisTelemetrySnapshot, "driver_online" | "motion_mode" | "actuator_output_confirmed">
+    | (Pick<
+        AegisTelemetrySnapshot,
+        "driver_online" | "motion_mode" | "actuator_output_confirmed" | "authority_epoch" | "revoked_epoch"
+      > &
+        Partial<Pick<AegisTelemetrySnapshot, "authority_label" | "infeasible_hold">>)
     | null
     | undefined,
   freshness: FeedFreshness,
@@ -837,14 +958,17 @@ export function formatViewportStatus(
   if (authorityPhase === "REARM_PENDING") return "Re-arm pending";
   if (authorityPhase === "DISARM_PENDING") return "Disarm pending";
   if (!snapshot.driver_online) return "Driver offline";
-  if (snapshot.motion_mode === "MOTION_INHIBITED") return "Hold active";
+  if (snapshot.motion_mode === "MOTION_INHIBITED") {
+    return isAuthorityArmed(snapshot) ? "Armed · CBF hold (0 mW)" : "Hold active";
+  }
   if (snapshot.actuator_output_confirmed !== true) return "Output unconfirmed";
   return "Live 30 Hz";
 }
 
 export function formatHeaderEpoch(
   snapshot:
-    | Pick<AegisTelemetrySnapshot, "motion_mode" | "revoked_epoch" | "authority_epoch">
+    | (Pick<AegisTelemetrySnapshot, "motion_mode" | "revoked_epoch" | "authority_epoch"> &
+        Partial<Pick<AegisTelemetrySnapshot, "authority_label" | "infeasible_hold">>)
     | null
     | undefined,
   freshness: FeedFreshness,
@@ -863,6 +987,9 @@ export function formatHeaderEpoch(
     return `E${authEpoch} DISARM PENDING`;
   }
   if (snapshot.motion_mode === "MOTION_INHIBITED") {
+    if (isAuthorityArmed(snapshot)) {
+      return `EPOCH ${authEpoch} ARMED (CBF HOLD)`;
+    }
     return snapshot.revoked_epoch > 0
       ? `E${authEpoch} HELD · E${snapshot.revoked_epoch} REVOKED`
       : `E${authEpoch} HELD`;
@@ -919,12 +1046,14 @@ export function resolveAuthorityPresentation(params: {
     authorityPhase === "DISARM_PENDING" ||
     authorityPhase === "AUTHORITY_UNCONFIRMED";
   const isStaleAuthority = Boolean(snapshot) && freshness !== "fresh";
+  const armed = isAuthorityArmed(snapshot);
+  const armedInhibited = Boolean(armed && snapshot?.motion_mode === "MOTION_INHIBITED");
   const headerEpochText = formatHeaderEpoch(snapshot, freshness, authorityPhase);
 
   const headerBadgeTone: AuthorityPresentation["headerBadgeTone"] =
     freshness !== "fresh" || !snapshot
       ? "muted"
-      : isUnresolved
+      : isUnresolved || armedInhibited
         ? "amber"
         : authorityPhase === "HELD_CONFIRMED" || snapshot.motion_mode === "MOTION_INHIBITED"
           ? "fault"
@@ -941,11 +1070,13 @@ export function resolveAuthorityPresentation(params: {
             ? "Re-arm pending"
             : authorityPhase === "DISARM_PENDING"
               ? "Disarm pending"
-              : snapshot.motion_mode === "MOTION_INHIBITED"
-                ? "Motion inhibited"
-                : snapshot.motion_mode === "MOTION_LIMITED"
-                  ? "Motion limited"
-                  : "Motion allowed";
+              : armedInhibited
+                ? "Armed: CBF hold"
+                : snapshot.motion_mode === "MOTION_INHIBITED"
+                  ? "Motion inhibited"
+                  : snapshot.motion_mode === "MOTION_LIMITED"
+                    ? "Motion limited"
+                    : "Motion allowed";
 
   const stageMotionLabel: AuthorityPresentation["stageMotionLabel"] =
     freshness !== "fresh" || !snapshot || isUnresolved
@@ -957,7 +1088,8 @@ export function resolveAuthorityPresentation(params: {
           : "Allowed";
 
   const authEpoch = snapshot?.authority_epoch ?? 0;
-  const lastModeWord = snapshot?.motion_mode === "MOTION_INHIBITED" ? "held" : "active";
+  const lastModeWord =
+    snapshot?.motion_mode === "MOTION_INHIBITED" && !isAuthorityArmed(snapshot) ? "held" : "active";
 
   const ackText = !snapshot
     ? "Not sampled"
@@ -969,9 +1101,9 @@ export function resolveAuthorityPresentation(params: {
           ? "Re-arm pending"
           : authorityPhase === "DISARM_PENDING"
             ? "Disarm pending"
-            : snapshot.motion_mode === "MOTION_INHIBITED"
-              ? `E${authEpoch} held`
-              : `Epoch ${authEpoch}`;
+            : armed || snapshot.motion_mode !== "MOTION_INHIBITED"
+              ? `Epoch ${authEpoch}`
+              : `E${authEpoch} held`;
 
   const ackSubline = !snapshot
     ? "Awaiting feed"
@@ -983,18 +1115,20 @@ export function resolveAuthorityPresentation(params: {
           ? `Last: E${authEpoch} held`
           : authorityPhase === "DISARM_PENDING"
             ? `Last: E${authEpoch} ${lastModeWord}`
-            : snapshot.motion_mode === "MOTION_INHIBITED"
-              ? snapshot.revoked_epoch > 0
-                ? `E${snapshot.revoked_epoch} revoked`
-                : "Ready to arm"
-              : snapshot.receipt?.request_id
-                ? "Grant active"
-                : "Arbiter live";
+            : armedInhibited
+              ? "CBF infeasible hold (0 mW)"
+              : snapshot.motion_mode === "MOTION_INHIBITED"
+                ? snapshot.revoked_epoch > 0
+                  ? `E${snapshot.revoked_epoch} revoked`
+                  : "Ready to arm"
+                : snapshot.receipt?.request_id
+                  ? "Grant active"
+                  : "Arbiter live";
 
   const ackTone: AuthorityPresentation["ackTone"] =
     !snapshot || freshness !== "fresh"
       ? "muted"
-      : isUnresolved
+      : isUnresolved || armedInhibited
         ? "amber"
         : snapshot.motion_mode === "MOTION_INHIBITED"
           ? "fault"
@@ -1017,13 +1151,15 @@ export function resolveAuthorityPresentation(params: {
   const canRearm =
     freshness === "fresh" &&
     !!snapshot &&
+    !armed &&
+    snapshot.infeasible_hold !== true &&
     snapshot.motion_mode === "MOTION_INHIBITED" &&
     snapshot.rearm_eligible &&
     authorityPhase === "HELD_CONFIRMED";
 
   const showDisarm = !snapshot
     ? isUnresolved
-    : snapshot.motion_mode !== "MOTION_INHIBITED" || isUnresolved || freshness !== "fresh";
+    : armed || snapshot.motion_mode !== "MOTION_INHIBITED" || isUnresolved || freshness !== "fresh";
 
   const disarmLabel =
     authorityPhase === "DISARM_PENDING"
@@ -1046,7 +1182,9 @@ export function resolveAuthorityPresentation(params: {
     ? "Park safe"
     : isUnresolved || isStaleAuthority
       ? "Park locked"
-      : "Park held";
+      : armedInhibited
+        ? "Park locked"
+        : "Park held";
 
   const readinessLabel =
     authorityPhase === "AUTHORITY_UNCONFIRMED"
@@ -1056,14 +1194,16 @@ export function resolveAuthorityPresentation(params: {
         : authorityPhase === "DISARM_PENDING"
           ? "Disarm pending"
           : freshness !== "fresh" && snapshot
-            ? snapshot.motion_mode === "MOTION_INHIBITED"
+            ? snapshot.motion_mode === "MOTION_INHIBITED" && !armed
               ? "Last hold stale"
               : "Telemetry stale"
-            : authorityPhase === "HELD_CONFIRMED" && snapshot
-              ? canRearm
-                ? "Ready to re-arm"
-                : "Re-arm blocked"
-              : "Subsystem health";
+            : armedInhibited
+              ? "Armed (CBF hold)"
+              : authorityPhase === "HELD_CONFIRMED" && snapshot
+                ? canRearm
+                  ? "Ready to re-arm"
+                  : "Re-arm blocked"
+                : "Subsystem health";
 
   const tone: AuthorityPresentation["tone"] =
     freshness === "unavailable" ||
@@ -1073,6 +1213,7 @@ export function resolveAuthorityPresentation(params: {
       ? "fault"
       : freshness === "delayed" ||
           isUnresolved ||
+          armedInhibited ||
           snapshot.motion_mode === "MOTION_LIMITED" ||
           snapshot.actuator_output_confirmed !== true
         ? "amber"
@@ -1083,7 +1224,7 @@ export function resolveAuthorityPresentation(params: {
     freshness === "fresh" &&
     !!snapshot &&
     authorityPhase === "ACTIVE_CONFIRMED" &&
-    snapshot.motion_mode !== "MOTION_INHIBITED" &&
+    (snapshot.motion_mode !== "MOTION_INHIBITED" || armedInhibited) &&
     !snapshot.planner_frozen;
   const viewportTargetLabel = !snapshot
     ? "Target (not sampled)"
@@ -1093,9 +1234,11 @@ export function resolveAuthorityPresentation(params: {
         ? "Target (unconfirmed)"
         : authorityPhase === "REARM_PENDING" || authorityPhase === "DISARM_PENDING"
           ? "Target (pending)"
-          : snapshot.motion_mode === "MOTION_INHIBITED" || snapshot.planner_frozen
-            ? "Planner target (held)"
-            : "AI target (drag)";
+          : armedInhibited
+            ? "AI target (CBF hold)"
+            : snapshot.motion_mode === "MOTION_INHIBITED" || snapshot.planner_frozen
+              ? "Planner target (held)"
+              : "AI target (drag)";
   const viewportMotionHeld =
     !snapshot ||
     freshness !== "fresh" ||
@@ -1112,14 +1255,18 @@ export function resolveAuthorityPresentation(params: {
           ? `Re-arm pending (last: E${authEpoch} held)`
           : authorityPhase === "DISARM_PENDING"
             ? `Disarm pending (last: E${authEpoch} ${lastModeWord})`
-            : snapshot.motion_mode === "MOTION_INHIBITED"
-              ? "None (Held)"
-              : `Epoch ${authEpoch}`;
+            : armed || snapshot.motion_mode !== "MOTION_INHIBITED"
+              ? armedInhibited
+                ? `Epoch ${authEpoch} (CBF hold)`
+                : `Epoch ${authEpoch}`
+              : "None (Held)";
   const drawerEpochChainHeading =
     freshness !== "fresh" || isUnresolved ? "Last observed epoch chain" : "Epoch chain";
   const drawerCauseHeading =
     freshness === "fresh" && !isUnresolved && snapshot?.motion_mode === "MOTION_INHIBITED"
-      ? "CAUSE OF INHIBIT"
+      ? armedInhibited
+        ? "CAUSE OF CBF HOLD"
+        : "CAUSE OF INHIBIT"
       : "LAST OBSERVED CAUSE";
 
   return {

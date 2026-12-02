@@ -264,14 +264,29 @@ uint32_t aegis_arb_ckpt_slot_crc(const aegis_arb_ckpt_slot_t *slot) {
     return aegis_crc32(slot, offsetof(aegis_arb_ckpt_slot_t, crc32));
 }
 
-bool aegis_arb_ckpt_recover(
+aegis_arb_ckpt_status_t aegis_arb_ckpt_inspect(
     const aegis_arb_ckpt_t *ckpt,
     uint64_t expected_boot_session,
     aegis_arb_ckpt_slot_t *out_slot,
     uint32_t *out_active_idx
 ) {
-    if (!ckpt || !out_slot) return false;
+    if (!ckpt) return AEGIS_ARB_CKPT_CORRUPTED;
+
+    bool all_zero = true;
+    const uint8_t *raw = (const uint8_t *)ckpt;
+    for (size_t i = 0u; i < sizeof(*ckpt); i++) {
+        if (raw[i] != 0u) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
+        return AEGIS_ARB_CKPT_EMPTY;
+    }
+
     bool found = false;
+    bool found_other_session = false;
+    bool saw_corrupted_same_session = false;
     uint32_t best_idx = 0u;
     uint64_t best_gen = 0u;
     aegis_arb_ckpt_slot_t best;
@@ -279,30 +294,47 @@ bool aegis_arb_ckpt_recover(
 
     for (uint32_t i = 0u; i < 2u; i++) {
         aegis_arb_ckpt_slot_t cand = ckpt->slots[i];
-        if (cand.magic != AEGIS_ARB_CKPT_MAGIC ||
-            cand.version != AEGIS_PROTO_VERSION ||
-            cand.boot_session != expected_boot_session) {
+        bool header_ok = (cand.magic == AEGIS_ARB_CKPT_MAGIC && cand.version == AEGIS_PROTO_VERSION);
+        bool fields_ok = header_ok &&
+                         aegis_double_is_finite(cand.min_clearance_mm) &&
+                         aegis_double_is_finite(cand.min_cbf_h_mm) &&
+                         (aegis_arb_ckpt_slot_crc(&cand) == cand.crc32);
+        if (!fields_ok) {
+            if (header_ok && cand.boot_session == expected_boot_session) {
+                saw_corrupted_same_session = true;
+            }
             continue;
         }
-        if (!aegis_double_is_finite(cand.min_clearance_mm) ||
-            !aegis_double_is_finite(cand.min_cbf_h_mm)) {
-            continue;
-        }
-        if (aegis_arb_ckpt_slot_crc(&cand) != cand.crc32) {
-            continue;
-        }
-        if (!found || cand.generation > best_gen) {
-            best = cand;
-            best_gen = cand.generation;
-            best_idx = i;
-            found = true;
+        if (cand.boot_session == expected_boot_session) {
+            if (!found || cand.generation > best_gen) {
+                best = cand;
+                best_gen = cand.generation;
+                best_idx = i;
+                found = true;
+            }
+        } else {
+            found_other_session = true;
         }
     }
     if (found) {
-        *out_slot = best;
+        if (out_slot) *out_slot = best;
         if (out_active_idx) *out_active_idx = best_idx;
+        return AEGIS_ARB_CKPT_RECOVERED;
     }
-    return found;
+    if (found_other_session && !saw_corrupted_same_session) {
+        return AEGIS_ARB_CKPT_OTHER_SESSION;
+    }
+    return AEGIS_ARB_CKPT_CORRUPTED;
+}
+
+bool aegis_arb_ckpt_recover(
+    const aegis_arb_ckpt_t *ckpt,
+    uint64_t expected_boot_session,
+    aegis_arb_ckpt_slot_t *out_slot,
+    uint32_t *out_active_idx
+) {
+    if (!ckpt || !out_slot) return false;
+    return aegis_arb_ckpt_inspect(ckpt, expected_boot_session, out_slot, out_active_idx) == AEGIS_ARB_CKPT_RECOVERED;
 }
 
 void aegis_arb_ckpt_commit(

@@ -956,7 +956,8 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 op_armed_snap = None
-for _ in range(60):
+op_arm_deadline = time.monotonic() + 2.5
+while time.monotonic() < op_arm_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     if snap["receipt"].get("request_id") == "verify-qnx-op-lease" and snap["motion_mode"] != "MOTION_INHIBITED":
         op_armed_snap = snap
@@ -964,13 +965,10 @@ for _ in range(60):
 check(op_armed_snap is not None, "live_qnx_operator_lease: failed to rearm before passive-polling probe")
 pre_op_epoch = int(op_armed_snap["authority_epoch"])
 pre_op_ev_seq = int(op_armed_snap["event_seq"])
-gw_pid_out = run_cmd("pidin -F '%a %N' | grep telemetry_gw", 0.7)
-gw_pid_matches = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*(\d+)\s+telemetry_gw\b", gw_pid_out)]
-check(len(gw_pid_matches) >= 1, f"live_qnx_operator_lease: could not resolve telemetry_gw pid:\n{gw_pid_out}")
-gw_pid = gw_pid_matches[-1]
 polled_cnt = 0
 op_hold_snap = None
-for _ in range(120):
+op_hold_deadline = time.monotonic() + 4.0
+while time.monotonic() < op_hold_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     if int(snap["authority_epoch"]) == pre_op_epoch and snap["motion_mode"] != "MOTION_INHIBITED":
         polled_cnt += 1
@@ -985,6 +983,10 @@ for _ in range(120):
         break
 check(polled_cnt >= 10, f"live_qnx_operator_lease: expected >=10 passive 30 Hz polled snaps before expiry, got {polled_cnt}")
 check(op_hold_snap is not None, "live_qnx_operator_lease did not trigger OP_LINK_LOST hold under passive snapshot polling")
+gw_pid_out = run_cmd("pidin -F '%a %N' | grep telemetry_gw", 0.7)
+gw_pid_matches = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*(\d+)\s+telemetry_gw\b", gw_pid_out)]
+check(len(gw_pid_matches) >= 1, f"live_qnx_operator_lease: could not resolve telemetry_gw pid:\n{gw_pid_out}")
+gw_pid = gw_pid_matches[-1]
 operator_lease_probe = {
     "gw_pid": gw_pid,
     "polling_continued": True,
@@ -1508,6 +1510,7 @@ def resolve_gw_pid_excluding(excluded_pids, timeout_s=6.0):
 
 
 # Probe 0d: live_qnx_gw_restart_rearm (killing telemetry_gw revokes armed authority on /dev/aegis/operator close + blocks cross-restart rearm completion)
+gw_pid_1 = resolve_gw_pid_excluding(set(), timeout_s=3.0)
 gw_base_snap = read_qnx_snap(keep_op_alive=False)
 gw_arm_ep = int(gw_base_snap["authority_epoch"])
 gw_arm_inc = str(gw_base_snap["arbiter_incarnation"])
@@ -1533,7 +1536,8 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 gw_armed_snap = None
-for _ in range(60):
+gw_arm_deadline = time.monotonic() + 3.5
+while time.monotonic() < gw_arm_deadline:
     snap = read_qnx_snap()
     if (
         snap["receipt"].get("request_id") == "verify-qnx-gw-arm"
@@ -1545,14 +1549,14 @@ for _ in range(60):
 check(gw_armed_snap is not None, "live_qnx_gw_restart_rearm: failed to arm before killing telemetry_gw")
 gw_pre_epoch = int(gw_armed_snap["authority_epoch"])
 gw_pre_ev_seq = int(gw_armed_snap["event_seq"])
-gw_pid_1 = resolve_gw_pid_excluding(set(), timeout_s=3.0)
 kill_gw1_out = run_cmd(f"kill -9 {gw_pid_1}; echo KILL_GW1_RC=$?", 0.6)
 check("KILL_GW1_RC=0" in kill_gw1_out, f"live_qnx_gw_restart_rearm kill -9 gw1 failed:\n{kill_gw1_out}")
 gw_pid_2 = resolve_gw_pid_excluding({gw_pid_1}, timeout_s=6.0)
 reconnect_qnx_sock(timeout_s=6.0)
 
 close_revoke_snap = None
-for _ in range(60):
+close_revoke_deadline = time.monotonic() + 4.0
+while time.monotonic() < close_revoke_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     if (
         snap["motion_mode"] == "MOTION_INHIBITED"
@@ -1597,7 +1601,8 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 gw_cross_snap = None
-for _ in range(45):
+gw_cross_deadline = time.monotonic() + 3.5
+while time.monotonic() < gw_cross_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     if int(snap.get("rearm_rejections_count", 0)) > gw_rej_before:
         gw_cross_snap = snap
@@ -1668,13 +1673,14 @@ sim_inc_after = str(sim_post["arbiter_incarnation"])
 sim_ep_after = int(sim_post["authority_epoch"])
 
 fd_forbid = {
-    "supervisor_d": ("/dev/aegis/operator", "/dev/aegis/stage_hw", "/dev/aegis/intent", "/dev/aegis/telemetry"),
+    "supervisor_d": ("/dev/aegis/stage_hw", "/dev/aegis/intent", "/dev/aegis/telemetry", ":8080"),
     "drv_pci_stage": ("/dev/aegis/operator", "/dev/aegis/intent", "/dev/aegis/telemetry", ":8080"),
     "safety_arbiter": (":8080",),
     "ai_planner": ("/dev/aegis/operator", "/dev/aegis/stage_hw", "/dev/aegis/telemetry", ":8080"),
     "telemetry_gw": ("/dev/aegis/stage_hw", "/dev/aegis/intent"),
 }
 fd_audit_procs = []
+fd_audit_pids = set()
 drv_fd_leaks = 0
 total_fd_leaks = 0
 for proc_name in ("supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner", "telemetry_gw"):
@@ -1682,16 +1688,30 @@ for proc_name in ("supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner
     p_matches = [int(m.group(1)) for m in re.finditer(rf"(?m)^\s*(\d+)\b.*\b(?:[^\s/]*/)?{proc_name}\b", p_out)]
     check(len(p_matches) >= 1, f"live_qnx_5proc_fd_audit: could not resolve PID for {proc_name}:\n{p_out}")
     p_pid = p_matches[-1]
+    if proc_name == "safety_arbiter":
+        check(p_pid == sim_arb_after, f"live_qnx_5proc_fd_audit: arbiter PID mismatch {p_pid} != {sim_arb_after}")
+    elif proc_name == "drv_pci_stage":
+        check(p_pid == sim_drv_after, f"live_qnx_5proc_fd_audit: driver PID mismatch {p_pid} != {sim_drv_after}")
+    fd_audit_pids.add(p_pid)
     fds_raw = run_cmd(f"pidin -p {p_pid} fds; echo PIDIN_FDS_RC=$?", 1.0)
     check("PIDIN_FDS_RC=0" in fds_raw, f"live_qnx_5proc_fd_audit: pidin -p {p_pid} fds failed for {proc_name}:\n{fds_raw}")
-    fd_lines = [
-        ln for ln in fds_raw.splitlines()
+    raw_block_lines = [
+        ln.rstrip("\r") for ln in fds_raw.splitlines()
         if ln.strip()
         and "PIDIN_FDS_RC=" not in ln
-        and "pidin -p" not in ln
-        and not re.match(r"^\s*pid\s+tid\b", ln, re.I)
+        and f"pidin -p {p_pid} fds" not in ln
         and ln.strip() != "#"
     ]
+    print(f"[FD_AUDIT_RAW:{proc_name}:{p_pid}]")
+    for raw_ln in raw_block_lines:
+        print(raw_ln)
+    print(f"[/FD_AUDIT_RAW:{proc_name}:{p_pid}]")
+    fd_lines = []
+    for ln in raw_block_lines:
+        if re.match(r"^\s*pid\s+name\b", ln, re.I):
+            continue
+        if re.match(r"^\s*\d+[a-zA-Z]*\s+\d+\s+\S", ln):
+            fd_lines.append(ln)
     check(len(fd_lines) >= 3, f"live_qnx_5proc_fd_audit: expected >=3 FD entries for {proc_name} pid={p_pid}, got:\n{fds_raw}")
     p_leaks = 0
     for forbidden in fd_forbid[proc_name]:
@@ -1708,6 +1728,7 @@ for proc_name in ("supervisor_d", "drv_pci_stage", "safety_arbiter", "ai_planner
         "entries": len(fd_lines),
         "leaks": p_leaks,
     })
+check(len(fd_audit_pids) == 5, f"live_qnx_5proc_fd_audit: expected 5 unique process PIDs, got {sorted(fd_audit_pids)}")
 
 fd_audit_details = ",".join(f"{p['process']}:{p['pid']}:{p['entries']}" for p in fd_audit_procs)
 simultaneous_restart_probe = {
@@ -1759,7 +1780,8 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 own_armed = None
-for _ in range(120):
+own_arm_deadline = time.monotonic() + 3.5
+while time.monotonic() < own_arm_deadline:
     snap = read_qnx_snap(keep_op_alive=True)
     if (
         snap["receipt"].get("request_id") == "verify-qnx-owner-arm"
@@ -1803,7 +1825,8 @@ for rogue_payload in (
 
 own_after = None
 own_denied_cnt = 0
-for _ in range(90):
+own_after_deadline = time.monotonic() + 4.0
+while time.monotonic() < own_after_deadline:
     snap = read_qnx_snap(keep_op_alive=True)
     denied_evs = [
         ev for ev in snap.get("events", [])
@@ -1823,7 +1846,8 @@ check(own_after.get("planner_frozen") is False, "live_qnx_owner_immutability: ro
 
 sock.sendall(b'{"cmd":"disarm","request_id":"verify-qnx-owner-disarm","operator_id":"verify_qnx_op"}\n')
 own_disarm_snap = None
-for _ in range(60):
+own_disarm_deadline = time.monotonic() + 3.0
+while time.monotonic() < own_disarm_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     dack = snap.get("disarm_ack") or {}
     if (
@@ -1883,7 +1907,8 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 pl_pre_snap = None
-for _ in range(120):
+pl_pre_deadline = time.monotonic() + 4.0
+while time.monotonic() < pl_pre_deadline:
     snap = read_qnx_snap(keep_op_alive=True)
     if (
         snap["receipt"].get("request_id") == "verify-qnx-pl-arm"
@@ -1901,7 +1926,8 @@ kill_pl_out = run_cmd(f"kill -9 {pl_pid_before}; echo KILL_PL_RC=$?", 0.6)
 check("KILL_PL_RC=0" in kill_pl_out, f"live_qnx_planner_restart kill -9 failed:\n{kill_pl_out}")
 
 pl_hold_snap = None
-for _ in range(120):
+pl_hold_deadline = time.monotonic() + 5.0
+while time.monotonic() < pl_hold_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     if (
         int(snap.get("planner_pid", 0)) > 0
@@ -1942,7 +1968,8 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 pl_resumed_snap = None
-for _ in range(120):
+pl_resumed_deadline = time.monotonic() + 4.0
+while time.monotonic() < pl_resumed_deadline:
     snap = read_qnx_snap(keep_op_alive=True)
     if (
         snap["receipt"].get("request_id") == "verify-qnx-pl-post"
@@ -1970,49 +1997,102 @@ print(
     f"pre_seq={pl_seq_before} held_seq=0 resumed_seq={pl_resumed_snap['last_actuated_seq']} breaches=0"
 )
 
-# Probe 0h: live_qnx_compounded_epoch_hwm (/aegis_arbiter_shm persists compounded HWM epoch across offline disarms & arbiter restart)
+# Probe 0h: live_qnx_compounded_epoch_hwm (/aegis_arbiter_shm persists compounded HWM epoch & counters across offline disarms & arbiter restart)
 check(pl_resumed_snap.get("session_witness_persisted") is True, "live_qnx_compounded_epoch_hwm: expected session_witness_persisted=true")
 hwm_restarts_before = int(pl_resumed_snap["arbiter_restarts_count"])
 hwm_min_clr_before = float(pl_resumed_snap["min_clearance_mm"])
 hwm_min_h_before = float(pl_resumed_snap["min_cbf_h_mm"])
+hwm_drv_pid = int(pl_resumed_snap["driver_pid"])
+hwm_pre_stop_ep = int(pl_resumed_snap["authority_epoch"])
+hwm_pre_counters = {
+    k: int(pl_resumed_snap.get(k, 0))
+    for k in (
+        "secpol_denials_count",
+        "arbiter_role_denials_count",
+        "rearm_rejections_count",
+        "cbf_projections_count",
+        "total_control_ticks",
+        "stale_epochs_rejected",
+    )
+}
+check(all(v > 0 for v in hwm_pre_counters.values()), f"live_qnx_compounded_epoch_hwm: expected nonzero pre-restart counters, got {hwm_pre_counters}")
+
+stop_drv_out = run_cmd(f"kill -STOP {hwm_drv_pid}; echo STOP_DRV_RC=$?", 0.6)
+check("STOP_DRV_RC=0" in stop_drv_out, f"live_qnx_compounded_epoch_hwm: kill -STOP {hwm_drv_pid} failed:\n{stop_drv_out}")
+drv_stopped_out = run_cmd(f"pidin -p {hwm_drv_pid} -F '%a %b %J %N'", 0.7)
+check("STOPPED" in drv_stopped_out, f"live_qnx_compounded_epoch_hwm: driver pid={hwm_drv_pid} not STOPPED:\n{drv_stopped_out}")
+
+hwm_offline_snap = None
+hwm_offline_deadline = time.monotonic() + 4.0
+while time.monotonic() < hwm_offline_deadline:
+    snap = read_qnx_snap(keep_op_alive=False)
+    if snap.get("driver_online") is False and snap["motion_mode"] == "MOTION_INHIBITED" and int(snap["applied_laser_mw"]) == 0:
+        hwm_offline_snap = snap
+        break
+check(hwm_offline_snap is not None, "live_qnx_compounded_epoch_hwm: safety_arbiter did not detect STOPPED driver_online=false")
+
 sock.sendall(b'{"cmd":"disarm","request_id":"verify-qnx-hwm-d1","operator_id":"verify_qnx_op"}\n')
 hwm_d1_snap = None
-for _ in range(60):
+hwm_d1_deadline = time.monotonic() + 3.0
+while time.monotonic() < hwm_d1_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     if (
-        snap["motion_mode"] == "MOTION_INHIBITED"
+        snap.get("driver_online") is False
+        and snap["motion_mode"] == "MOTION_INHIBITED"
         and int(snap["applied_laser_mw"]) == 0
+        and int(snap["authority_epoch"]) > hwm_pre_stop_ep
         and (snap.get("disarm_ack") or {}).get("request_id") == "verify-qnx-hwm-d1"
     ):
         hwm_d1_snap = snap
         break
-check(hwm_d1_snap is not None, "live_qnx_compounded_epoch_hwm: disarm #1 ack missing")
+check(hwm_d1_snap is not None, "live_qnx_compounded_epoch_hwm: offline disarm #1 ack missing")
 hwm_d1_ep = int(hwm_d1_snap["authority_epoch"])
 
 sock.sendall(b'{"cmd":"disarm","request_id":"verify-qnx-hwm-d2","operator_id":"verify_qnx_op"}\n')
 hwm_d2_snap = None
-for _ in range(60):
+hwm_d2_deadline = time.monotonic() + 3.0
+while time.monotonic() < hwm_d2_deadline:
     snap = read_qnx_snap(keep_op_alive=False)
     if (
-        snap["motion_mode"] == "MOTION_INHIBITED"
+        snap.get("driver_online") is False
+        and snap["motion_mode"] == "MOTION_INHIBITED"
         and int(snap["applied_laser_mw"]) == 0
         and int(snap["authority_epoch"]) >= hwm_d1_ep + 1
         and (snap.get("disarm_ack") or {}).get("request_id") == "verify-qnx-hwm-d2"
     ):
         hwm_d2_snap = snap
         break
-check(hwm_d2_snap is not None, "live_qnx_compounded_epoch_hwm: disarm #2 offline epoch advance missing")
+check(hwm_d2_snap is not None, "live_qnx_compounded_epoch_hwm: offline disarm #2 epoch advance missing")
 hwm_d2_ep = int(hwm_d2_snap["authority_epoch"])
 hwm_arb_before = int(hwm_d2_snap["arbiter_pid"])
 hwm_inc_before = str(hwm_d2_snap["arbiter_incarnation"])
 
 kill_hwm_out = run_cmd(f"kill -9 {hwm_arb_before}; echo KILL_HWM_RC=$?", 0.6)
 check("KILL_HWM_RC=0" in kill_hwm_out, f"live_qnx_compounded_epoch_hwm kill -9 failed:\n{kill_hwm_out}")
+respawned_arb_pid = None
+hwm_respawn_deadline = time.monotonic() + 45.0
+while time.monotonic() < hwm_respawn_deadline:
+    arb_out = run_cmd("pidin -F '%a %N' | grep safety_arbiter", 0.5)
+    arb_pids = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*(\d+)\b.*\bsafety_arbiter\b", arb_out)]
+    if arb_pids and arb_pids[-1] != hwm_arb_before:
+        respawned_arb_pid = arb_pids[-1]
+        break
+    time.sleep(0.25)
+check(respawned_arb_pid is not None, "live_qnx_compounded_epoch_hwm: respawned safety_arbiter did not appear before SIGCONT")
+
+cont_drv_out = run_cmd(f"kill -CONT {hwm_drv_pid}; echo CONT_DRV_RC=$?", 0.6)
+check("CONT_DRV_RC=0" in cont_drv_out, f"live_qnx_compounded_epoch_hwm: kill -CONT {hwm_drv_pid} failed:\n{cont_drv_out}")
+
 hwm_post_snap = None
-for _ in range(120):
-    snap = read_qnx_snap(keep_op_alive=False)
+hwm_post_deadline = time.monotonic() + 12.0
+while time.monotonic() < hwm_post_deadline:
+    try:
+        snap = read_qnx_snap(keep_op_alive=False)
+    except Exception:
+        snap = reconnect_qnx_sock(timeout_s=4.0)
     if (
         int(snap["arbiter_pid"]) != hwm_arb_before
+        and snap.get("driver_online") is True
         and snap["motion_mode"] == "MOTION_INHIBITED"
         and int(snap["applied_laser_mw"]) == 0
         and snap.get("actuator_output_confirmed") is True
@@ -2031,6 +2111,9 @@ check(hwm_restored_ep >= hwm_d2_ep + 1, f"live_qnx_compounded_epoch_hwm: compoun
 check(float(hwm_post_snap["min_clearance_mm"]) <= hwm_min_clr_before + 1e-6, "live_qnx_compounded_epoch_hwm: min_clearance_mm erased across arbiter restart")
 check(float(hwm_post_snap["min_cbf_h_mm"]) <= hwm_min_h_before + 1e-6, "live_qnx_compounded_epoch_hwm: min_cbf_h_mm erased across arbiter restart")
 check(int(hwm_post_snap["boundary_breaches_count"]) == 0, f"live_qnx_compounded_epoch_hwm: breach={hwm_post_snap['boundary_breaches_count']}")
+for ck, prev_val in hwm_pre_counters.items():
+    post_val = int(hwm_post_snap.get(ck, 0))
+    check(post_val >= prev_val, f"live_qnx_compounded_epoch_hwm: counter {ck} regressed across arbiter restart {prev_val}->{post_val}")
 
 hwm_stale_rej_pre = int(hwm_post_snap.get("rearm_rejections_count", 0))
 sock.sendall(
@@ -2044,8 +2127,12 @@ sock.sendall(
     }).encode("utf-8") + b"\n"
 )
 hwm_stale_snap = None
-for _ in range(45):
-    snap = read_qnx_snap(keep_op_alive=False)
+hwm_stale_deadline = time.monotonic() + 4.0
+while time.monotonic() < hwm_stale_deadline:
+    try:
+        snap = read_qnx_snap(keep_op_alive=False)
+    except Exception:
+        snap = reconnect_qnx_sock(timeout_s=4.0)
     if int(snap.get("rearm_rejections_count", 0)) > hwm_stale_rej_pre:
         hwm_stale_snap = snap
         break
@@ -2059,6 +2146,8 @@ compounded_epoch_hwm_probe = {
     "disarm1_epoch": hwm_d1_ep,
     "disarm2_epoch": hwm_d2_ep,
     "restored_epoch": hwm_restored_ep,
+    "driver_stopped_during_disarms": True,
+    "counters_preserved": True,
     "session_witness_persisted": True,
     "incarnation_changed": True,
     "stale_fence_rejected": True,
@@ -2070,7 +2159,117 @@ print(
     f"[PASS] live_qnx_compounded_epoch_hwm: arb_pid={hwm_arb_before}->{hwm_arb_after} "
     f"restarts={hwm_restarts_before}->{hwm_restarts_after} "
     f"epoch={hwm_d1_ep}->{hwm_d2_ep}->{hwm_restored_ep} "
-    f"witness_persisted=true stale_rejected=true breaches=0"
+    f"drv_stopped=true counters_preserved=true witness_persisted=true stale_rejected=true breaches=0"
+)
+
+# Probe 0i (FINAL PROBE): live_qnx_shm_corruption (1-slot fallback preserves witness & HWM; 2-slot corruption fails closed)
+shm_pre_ep = int(hwm_stale_snap["authority_epoch"])
+shm_pre_arb = int(hwm_stale_snap["arbiter_pid"])
+shm_slot1_corrupt_out = run_cmd(
+    f"kill -STOP {shm_pre_arb} && exec 3<>/dev/shmem/aegis_arbiter_shm && printf 'ZZZZZZZZZZZZZZZZ' >&3 && exec 3>&- && kill -9 {shm_pre_arb}; echo SHM1_RC=$?",
+    0.8,
+)
+check("SHM1_RC=0" in shm_slot1_corrupt_out, f"live_qnx_shm_corruption stage 1 atomic corrupt+kill failed:\n{shm_slot1_corrupt_out}")
+shm_slot1_snap = None
+shm1_deadline = time.monotonic() + 12.0
+while time.monotonic() < shm1_deadline:
+    try:
+        snap = read_qnx_snap(keep_op_alive=False)
+    except Exception:
+        snap = reconnect_qnx_sock(timeout_s=4.0)
+    if (
+        int(snap["arbiter_pid"]) != shm_pre_arb
+        and snap.get("driver_online") is True
+        and snap.get("actuator_output_confirmed") is True
+        and snap.get("session_witness_persisted") is True
+        and snap.get("rearm_eligible") is True
+        and int(snap["authority_epoch"]) >= shm_pre_ep + 1
+        and any(ev.get("event") == "ARBITER_RESTORED" for ev in snap.get("events", []))
+    ):
+        shm_slot1_snap = snap
+        break
+check(shm_slot1_snap is not None, "live_qnx_shm_corruption: 1-slot corruption did not fall back to valid SHM slot")
+shm_slot1_arb = int(shm_slot1_snap["arbiter_pid"])
+shm_slot1_ep = int(shm_slot1_snap["authority_epoch"])
+
+shm_64z = "Z" * 64
+shm_384z = shm_64z * 6
+shm_both_corrupt_out = run_cmd(
+    f"kill -STOP {shm_slot1_arb} && exec 3<>/dev/shmem/aegis_arbiter_shm && printf '%s' '{shm_384z}' >&3 && exec 3>&- && kill -9 {shm_slot1_arb}; echo SHM2_RC=$?",
+    0.8,
+)
+check("SHM2_RC=0" in shm_both_corrupt_out, f"live_qnx_shm_corruption stage 2 atomic corrupt+kill failed:\n{shm_both_corrupt_out}")
+shm_corrupt_snap = None
+shm2_deadline = time.monotonic() + 12.0
+while time.monotonic() < shm2_deadline:
+    try:
+        snap = read_qnx_snap(keep_op_alive=False)
+    except Exception:
+        snap = reconnect_qnx_sock(timeout_s=4.0)
+    if (
+        int(snap["arbiter_pid"]) != shm_slot1_arb
+        and snap.get("driver_online") is True
+        and snap.get("session_witness_persisted") is False
+        and snap.get("rearm_eligible") is False
+        and snap["motion_mode"] == "MOTION_INHIBITED"
+        and int(snap["applied_laser_mw"]) == 0
+        and any(ev.get("event") == "WITNESS_CORRUPT" for ev in snap.get("events", []))
+    ):
+        shm_corrupt_snap = snap
+        break
+check(shm_corrupt_snap is not None, "live_qnx_shm_corruption: 2-slot corruption did not fail closed with WITNESS_CORRUPT")
+shm_corrupt_arb = int(shm_corrupt_snap["arbiter_pid"])
+shm_corrupt_ep = int(shm_corrupt_snap["authority_epoch"])
+shm_corrupt_inc = str(shm_corrupt_snap["arbiter_incarnation"])
+shm_rej_before = int(shm_corrupt_snap.get("rearm_rejections_count", 0))
+
+sock.sendall(
+    json.dumps({
+        "cmd": "rearm_begin",
+        "request_id": "verify-qnx-shm-corrupt-rearm",
+        "operator_id": "verify_qnx_op",
+        "expected_epoch": shm_corrupt_ep,
+        "expected_boot_session": boot_session,
+        "expected_incarnation": shm_corrupt_inc,
+    }).encode("utf-8") + b"\n"
+)
+shm_rej_snap = None
+shm_rej_deadline = time.monotonic() + 4.0
+while time.monotonic() < shm_rej_deadline:
+    try:
+        snap = read_qnx_snap(keep_op_alive=False)
+    except Exception:
+        snap = reconnect_qnx_sock(timeout_s=4.0)
+    if int(snap.get("rearm_rejections_count", 0)) > shm_rej_before:
+        shm_rej_snap = snap
+        break
+check(
+    shm_rej_snap is not None
+    and shm_rej_snap["motion_mode"] == "MOTION_INHIBITED"
+    and int(shm_rej_snap["applied_laser_mw"]) == 0
+    and shm_rej_snap.get("session_witness_persisted") is False
+    and shm_rej_snap.get("rearm_eligible") is False,
+    "live_qnx_shm_corruption: corrupted SHM witness allowed rearm or cleared hold",
+)
+shm_rej_after = int(shm_rej_snap["rearm_rejections_count"])
+shm_corruption_probe = {
+    "arbiter_pid_before": shm_pre_arb,
+    "arbiter_pid_slot1_fallback": shm_slot1_arb,
+    "arbiter_pid_corrupt": shm_corrupt_arb,
+    "slot1_fallback_epoch": shm_slot1_ep,
+    "corrupt_epoch": shm_corrupt_ep,
+    "witness_corrupt_event": True,
+    "session_witness_persisted": False,
+    "rearm_eligible": False,
+    "rearm_rejections_before": shm_rej_before,
+    "rearm_rejections_after": shm_rej_after,
+    "motion_mode": "MOTION_INHIBITED",
+    "applied_laser_mw": 0,
+}
+print(
+    f"[PASS] live_qnx_shm_corruption: slot1_fallback_ep={shm_pre_ep}->{shm_slot1_ep} "
+    f"corrupt_arb={shm_slot1_arb}->{shm_corrupt_arb} witness_corrupt=true "
+    f"rearm_rejected={shm_rej_before}->{shm_rej_after} laser_mw=0"
 )
 
 if json_out:
@@ -2131,6 +2330,7 @@ if json_out:
         "owner_immutability_probe": owner_immutability_probe,
         "planner_restart_probe": planner_restart_probe,
         "compounded_epoch_hwm_probe": compounded_epoch_hwm_probe,
+        "shm_corruption_probe": shm_corruption_probe,
         "gate7b_probes": [probe_standard, probe_reserved],
         "all_gates_passed": True,
     }

@@ -8,6 +8,7 @@ import type {
 import {
   classifySource,
   formatCheckpointStatus,
+  isAuthorityArmed,
   resolveAuthorityPresentation,
   type ScopedVerificationMilestones,
   verifyBar0Id,
@@ -64,7 +65,10 @@ export function TraceDrawer({
   if (!open) return null;
 
   const effectivePhase: OperatorAuthorityPhase =
-    authorityPhase ?? (snapshot?.motion_mode === "MOTION_INHIBITED" ? "HELD_CONFIRMED" : "ACTIVE_CONFIRMED");
+    authorityPhase ??
+    (snapshot?.motion_mode === "MOTION_INHIBITED" && snapshot?.authority_label !== "Armed"
+      ? "HELD_CONFIRMED"
+      : "ACTIVE_CONFIRMED");
   const presentation = resolveAuthorityPresentation({
     snapshot,
     freshness,
@@ -75,6 +79,7 @@ export function TraceDrawer({
   const bar0Live = verifyBar0Liveness(snapshot?.edu_bar0_liveness);
   const isInhibited = snapshot?.motion_mode === "MOTION_INHIBITED";
   const isConfirmedInhibited = !presentation.isUnresolved && freshness === "fresh" && isInhibited;
+  const isArmedCbfHold = isAuthorityArmed(snapshot) && snapshot?.motion_mode === "MOTION_INHIBITED";
   const events = snapshot?.events ?? [];
   const rootFault =
     events.find(
@@ -158,7 +163,9 @@ export function TraceDrawer({
                   </span>
                   <span data-testid="drawer-epoch-chain" className="font-semibold text-[var(--text-ink)] whitespace-nowrap truncate">
                     {isConfirmedInhibited
-                      ? `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} held`
+                      ? isArmedCbfHold
+                        ? `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} armed (CBF hold)`
+                        : `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} held`
                       : snapshot.receipt?.prev_epoch && snapshot.receipt.prev_epoch > snapshot.revoked_epoch
                         ? `E${snapshot.revoked_epoch} revoked → E${snapshot.receipt.prev_epoch} held/revoked → E${snapshot.authority_epoch} granted`
                         : `E${snapshot.revoked_epoch} revoked → E${snapshot.authority_epoch} granted`}

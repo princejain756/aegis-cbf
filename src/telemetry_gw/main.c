@@ -252,9 +252,7 @@ static void qnx_on_cmd(const char *line, void *ctx) {
     int *op_fd = qctx->op_fd;
     aegis_parsed_cmd_t parsed;
     gw_cmd_action_t action = gw_classify_cmd(line, g_read_only, &parsed);
-    if (action == GW_CMD_DROP_TELEMETRY) {
-        g_drop_until_ns = monotonic_ns() + 1800000000LL;
-    } else if (action == GW_CMD_FORWARD_ARBITER && *op_fd >= 0) {
+    if ((action == GW_CMD_FORWARD_ARBITER || action == GW_CMD_DROP_TELEMETRY) && *op_fd >= 0) {
         aegis_cmd_req_t cmd;
         memset(&cmd, 0, sizeof(cmd));
         cmd.magic = AEGIS_PROTO_MAGIC;
@@ -264,7 +262,9 @@ static void qnx_on_cmd(const char *line, void *ctx) {
         snprintf(cmd.json_line, sizeof(cmd.json_line), "%.*s",
                  (int)(sizeof(cmd.json_line) - 1), line);
         int rc = gw_arb_devctl_bounded(*op_fd, DCMD_AEGIS_CMD, &cmd, sizeof(cmd));
-        if (rc != EOK && rc != ETIMEDOUT) {
+        if (rc == EOK && action == GW_CMD_DROP_TELEMETRY) {
+            g_drop_until_ns = monotonic_ns() + 1800000000LL;
+        } else if (rc != EOK && rc != ETIMEDOUT && rc != EACCES && rc != EPERM && rc != EINVAL) {
             gw_close_bounded(*op_fd);
             *op_fd = -1;
         }
@@ -332,7 +332,7 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
         "\"arbiter_restarts_count\":%llu,"
         "\"session_witness_persisted\":%s,"
         "\"sync\":{\"nonce\":\"%s\",\"elapsed_ms\":%lld},"
-        "\"disarm_ack\":{\"request_id\":\"%s\",\"epoch\":%llu,\"elapsed_ms\":%lld,\"operator_id\":\"%s\"},"
+        "\"disarm_ack\":{\"request_id\":\"%s\",\"epoch\":%llu,\"elapsed_ms\":%lld,\"operator_id\":\"%s\",\"boot_session\":\"0x%llX\",\"arbiter_incarnation\":\"0x%llX\"},"
         "\"receipt\":{\"request_id\":\"%s\",\"prev_epoch\":%llu,\"new_epoch\":%llu,\"elapsed_ms\":%lld},"
         "\"events\":%s}\n",
         s->base.schema_version,
@@ -418,6 +418,8 @@ static void queue_snapshot_json(int *client_fd, gw_tx_state_t *tx, size_t *rx_le
         (unsigned long long)s->disarm_ack_epoch,
         (long long)s->disarm_ack_elapsed_ms,
         s->disarm_ack_operator_id,
+        (unsigned long long)s->disarm_ack_boot_session,
+        (unsigned long long)s->disarm_ack_incarnation,
         s->receipt_req_id,
         (unsigned long long)s->receipt_prev_epoch,
         (unsigned long long)s->receipt_new_epoch,
@@ -873,8 +875,9 @@ static int run_poll_lifecycle_selftest(void) {
         gw_classify_cmd("{\"nonce\":\"drop_telemetry\",\"cmd\":\"sync_clock\"}", true, &p_spaced) != GW_CMD_FORWARD_ARBITER ||
         memcmp(&p_compact, &p_spaced, sizeof(p_compact)) != 0 ||
         gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"drop_telemetry\"}", false, NULL) != GW_CMD_FORWARD_ARBITER ||
-        gw_classify_cmd("{\"cmd\":\"drop_telemetry\"}", true, NULL) != GW_CMD_REJECT ||
-        gw_classify_cmd("{\"cmd\":\"drop_telemetry\"}", false, NULL) != GW_CMD_DROP_TELEMETRY ||
+        gw_classify_cmd("{\"cmd\":\"drop_telemetry\",\"operator_id\":\"op_self_1\"}", true, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"drop_telemetry\"}", false, NULL) != GW_CMD_REJECT ||
+        gw_classify_cmd("{\"cmd\":\"drop_telemetry\",\"operator_id\":\"op_self_1\"}", false, NULL) != GW_CMD_DROP_TELEMETRY ||
         gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"ok\",\"extra\":\"drop_telemetry\"}", true, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"cmd\":\"sync_clock\",\"nonce\":\"ok\",\"cmd\":\"drop_telemetry\"}", true, NULL) != GW_CMD_REJECT ||
         gw_classify_cmd("{\"note\":\"\\\"cmd\\\":\\\"drop_telemetry\\\"\",\"cmd\":\"disarm\",\"operator_id\":\"op_self_1\"}", false, NULL) != GW_CMD_FORWARD_ARBITER ||

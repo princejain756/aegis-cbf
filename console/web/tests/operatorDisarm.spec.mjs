@@ -71,7 +71,7 @@ function makePacket(st) {
     planner_frozen: false,
     driver_online: st.driverOnline !== undefined ? st.driverOnline : true,
     motion_mode: st.motionMode || (active ? "MOTION_ALLOWED" : "MOTION_INHIBITED"),
-    authority_label: active ? "Armed" : "Operator Disarmed",
+    authority_label: st.authorityLabel ?? (active ? "Armed" : "Operator Disarmed"),
     planner_mode: 0,
     planner_mode_label: "MLP Resection Policy",
     last_reject_reason: "None",
@@ -95,10 +95,10 @@ function makePacket(st) {
     min_cbf_h_mm: 1.1,
     cbf_psi: 4.95,
     cbf_active: Boolean(st.cbfActive),
-    laser_latched_off: !active,
+    laser_latched_off: st.laserLatchedOff !== undefined ? st.laserLatchedOff : !active,
     actuator_output_confirmed: st.actuatorConfirmed !== undefined ? st.actuatorConfirmed : true,
     driver_actuated: st.actuatorConfirmed !== undefined ? st.actuatorConfirmed : true,
-    infeasible_hold: false,
+    infeasible_hold: Boolean(st.infeasibleHold),
     applied_laser_mw: st.appliedLaserMw !== undefined ? st.appliedLaserMw : (active ? 850 : 0),
     cbf_projections_count: st.cbfProjectionsCount ?? 0,
     total_control_ticks: st.ticks,
@@ -137,6 +137,8 @@ function makePacket(st) {
       epoch: st.disarmEpoch ?? 0,
       elapsed_ms: st.disarmElapsedMs ?? 0,
       operator_id: st.disarmOpId || "",
+      boot_session: st.disarmBootSession || st.bootSession || "0x1A2B3C4D5E6F",
+      arbiter_incarnation: st.disarmIncarnation || st.arbiterIncarnation || "0x00010000000A3615",
     },
     receipt: {
       request_id: st.reqId,
@@ -2236,6 +2238,199 @@ test("DISARM_PENDING rejects uncorrelated disarm_ack snapshots and confirms only
       const card = document.querySelector('[data-testid="authority-card"]');
       return card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED";
     }, undefined, { timeout: 4000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("DISARM_PENDING preserves request_id across WS reconnect and rejects reused stale request_id on independent fault (P1-V34-01)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    bootSession: "0x1A2B3C4D5E6F",
+    arbiterIncarnation: "0x00010000000A3615",
+    inhibited: false,
+    motionMode: "MOTION_ALLOWED",
+    epoch: 3,
+    prevEpoch: 2,
+    revokedEpoch: 2,
+    eventSeq: 8,
+    elapsedMs: 3200,
+    ticks: 110,
+    seq: 90,
+    heldSeq: 60,
+    reqId: "init-rearm-3",
+    appliedLaserMw: 850,
+    disarmReqId: "stale-disarm-v34",
+    disarmEpoch: 2,
+    disarmElapsedMs: 1100,
+    disarmOpId: "op_1",
+  };
+  let dropNextWs = true;
+  let capturedReqId = "";
+  let pushRef = null;
+  let timer = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      pushRef = push;
+      push();
+      timer = setInterval(push, 40);
+      ws.onMessage((raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (handleSyncClock(state, parsed, push)) return;
+          if (parsed.cmd === "disarm") {
+            capturedReqId = parsed.request_id || "";
+            ws.send(JSON.stringify({ gateway_error: "target_backpressured", cmd: "disarm" }));
+            if (dropNextWs) {
+              dropNextWs = false;
+              setTimeout(() => ws.close(), 30);
+            }
+          }
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED";
+    }, undefined, { timeout: 5000 });
+
+    await page.click('[data-testid="disarm-button"]');
+    await page.waitForTimeout(180);
+
+    // Independent fault advances epoch 3 -> 4, reusing the EXACT same request_id at stale epoch=2!
+    state.prevEpoch = 3;
+    state.revokedEpoch = 3;
+    state.epoch = 4;
+    state.inhibited = true;
+    state.motionMode = "MOTION_INHIBITED";
+    state.appliedLaserMw = 0;
+    state.disarmReqId = capturedReqId;
+    state.disarmEpoch = 2;
+    if (pushRef) pushRef();
+    await page.waitForTimeout(350);
+
+    const phaseBeforeCausal = await page.evaluate(() =>
+      document.querySelector('[data-testid="authority-card"]')?.getAttribute("data-authority-phase")
+    );
+    assert.notEqual(
+      phaseBeforeCausal,
+      "HELD_CONFIRMED",
+      "Stale disarm_ack.epoch after WS reconnect must not promote DISARM_PENDING to HELD_CONFIRMED"
+    );
+
+    // Causal disarm_ack (epoch=5 > baseline minEpoch=3) must confirm HELD_CONFIRMED
+    state.prevEpoch = 4;
+    state.epoch = 5;
+    state.disarmEpoch = 5;
+    state.disarmElapsedMs = state.elapsedMs;
+    if (pushRef) pushRef();
+
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "HELD_CONFIRMED";
+    }, undefined, { timeout: 5000 });
+  } finally {
+    if (timer) clearInterval(timer);
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Armed MOTION_INHIBITED CBF infeasible hold keeps Disarm visible/enabled and avoids held label (P1-V34-02)", async () => {
+  assert.equal(fs.existsSync(path.join(DIST_DIR, "index.html")), true, "Run npm run build before operatorDisarm.spec.mjs");
+  const { server, url } = await startDistServer();
+  const browser = await chromium.launch({ headless: true });
+
+  const state = {
+    bootSession: "0x1A2B3C4D5E6F",
+    arbiterIncarnation: "0x00010000000A3615",
+    inhibited: true,
+    infeasibleHold: true,
+    laserLatchedOff: true,
+    rearmEligible: false,
+    authorityLabel: "Armed",
+    motionMode: "MOTION_INHIBITED",
+    epoch: 3,
+    prevEpoch: 2,
+    revokedEpoch: 2,
+    eventSeq: 9,
+    elapsedMs: 3600,
+    ticks: 130,
+    seq: 95,
+    heldSeq: 94,
+    reqId: "init-rearm-3",
+    appliedLaserMw: 0,
+  };
+  let timer = null;
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await page.routeWebSocket("ws://127.0.0.1:8081", (ws) => {
+      const push = () => {
+        try {
+          ws.send(JSON.stringify(makePacket(state)));
+        } catch {}
+      };
+      push();
+      timer = setInterval(push, 40);
+      ws.onMessage((raw) => {
+        try {
+          handleSyncClock(state, JSON.parse(String(raw)), push);
+        } catch {}
+      });
+      ws.onClose(() => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      });
+    });
+
+    await page.goto(url);
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-testid="authority-card"]');
+      return card?.getAttribute("data-authority-phase") === "ACTIVE_CONFIRMED";
+    }, undefined, { timeout: 5000 });
+
+    await page.click('[data-testid="inspect-trace-btn"]');
+    await page.waitForSelector('[data-testid="drawer-epoch-chain"]');
+
+    const ui = await page.evaluate(() => ({
+      badge: document.querySelector('[data-testid="header-epoch-badge"]')?.textContent?.trim(),
+      disarmVisible: Boolean(document.querySelector('[data-testid="disarm-button"]')),
+      disarmDisabled: document.querySelector('[data-testid="disarm-button"]')?.hasAttribute("disabled") ?? false,
+      rearmVisible: Boolean(document.querySelector('[data-testid="rearm-button"]')),
+      drawerChain: document.querySelector('[data-testid="drawer-epoch-chain"]')?.textContent?.trim(),
+    }));
+    assert.equal(ui.badge, "EPOCH 3 ARMED (CBF HOLD)");
+    assert.equal(ui.disarmVisible, true);
+    assert.equal(ui.disarmDisabled, false);
+    assert.equal(ui.rearmVisible, false);
+    assert.equal(ui.drawerChain, "E2 revoked → E3 armed (CBF hold)");
   } finally {
     if (timer) clearInterval(timer);
     await browser.close();

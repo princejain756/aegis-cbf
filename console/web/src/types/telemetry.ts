@@ -55,6 +55,8 @@ export interface AegisTelemetrySnapshot {
     epoch: number;
     elapsed_ms: number;
     operator_id: string;
+    boot_session?: string;
+    arbiter_incarnation?: string;
   };
   elapsed_ms: number;
   authority_epoch: number;

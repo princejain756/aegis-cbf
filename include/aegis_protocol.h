@@ -590,8 +590,19 @@ static inline bool aegis_cmd_requires_authority_fence(uint32_t kind) {
 
 static inline bool aegis_cmd_requires_operator_id(uint32_t kind) {
     return kind != AEGIS_CMD_INVALID &&
-           kind != AEGIS_CMD_SYNC_CLOCK &&
-           kind != AEGIS_CMD_DROP_TELEMETRY;
+           kind != AEGIS_CMD_SYNC_CLOCK;
+}
+
+static inline bool aegis_cmd_requires_armed_owner(uint32_t kind) {
+    return kind == AEGIS_CMD_SET_TARGET ||
+           kind == AEGIS_CMD_SET_PLANNER_MODE ||
+           kind == AEGIS_CMD_FREEZE_PLANNER ||
+           kind == AEGIS_CMD_RESUME_PLANNER ||
+           kind == AEGIS_CMD_CRASH_DRIVER ||
+           kind == AEGIS_CMD_RUN_SECPOL_EXPLOIT ||
+           kind == AEGIS_CMD_RESET_DEMO ||
+           kind == AEGIS_CMD_DROP_TELEMETRY ||
+           kind == AEGIS_CMD_OPERATOR_HEARTBEAT;
 }
 
 static inline bool aegis_validate_parsed_cmd(const aegis_parsed_cmd_t *cmd, bool read_only) {
@@ -896,6 +907,8 @@ typedef struct {
     uint64_t disarm_ack_epoch;
     int64_t  disarm_ack_elapsed_ms;
     char     disarm_ack_operator_id[40];
+    uint64_t disarm_ack_boot_session;
+    uint64_t disarm_ack_incarnation;
     int32_t  ring_count;
     aegis_event_row_t events[AEGIS_MAX_EVENTS_RING];
 } aegis_full_snapshot_t;

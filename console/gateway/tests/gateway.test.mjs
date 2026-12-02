@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import {
   isAllowedOrigin,
@@ -719,6 +722,7 @@ test("startGateway bounds upstream TCP buffering, coalesces noncritical writes, 
     );
 
     // 4b) Target confirms disarm causally -> clears disarm_pending gate
+    const disarmWireOpId = JSON.parse(upstreamWrites[1]).operator_id;
     stubSock.emit(
       "data",
       Buffer.from(
@@ -738,7 +742,9 @@ test("startGateway bounds upstream TCP buffering, coalesces noncritical writes, 
             request_id: "p1-v27-disarm",
             epoch: 2,
             elapsed_ms: 100,
-            operator_id: "op",
+            operator_id: disarmWireOpId,
+            boot_session: "0x1AC4D78F6EF27",
+            arbiter_incarnation: "0xA3615",
           },
         }) + "\n",
         "utf8"
@@ -1237,6 +1243,8 @@ test("startGateway requires driver+actuator confirmation on disarm, retries via 
     );
 
     // Confirm hold with driver_online=true & actuator_output_confirmed=true & matching disarm_ack -> clears disarmRequired
+    const disarmOpIdV32 = sockWrites.map((l) => JSON.parse(l)).find((j) => j.cmd === "disarm")?.operator_id;
+    assert.ok(disarmOpIdV32 && disarmOpIdV32 !== "gateway_watchdog");
     stubSock.emit(
       "data",
       Buffer.from(
@@ -1252,7 +1260,14 @@ test("startGateway requires driver+actuator confirmation on disarm, retries via 
           infeasible_hold: false,
           motion_mode: "MOTION_INHIBITED",
           applied_laser_mw: 0,
-          disarm_ack: { request_id: "disarm-v32-01", epoch: 2, elapsed_ms: 95, operator_id: "op" },
+          disarm_ack: {
+            request_id: "disarm-v32-01",
+            epoch: 2,
+            elapsed_ms: 95,
+            operator_id: disarmOpIdV32,
+            boot_session: "0x1A",
+            arbiter_incarnation: "0xA3615",
+          },
         }) + "\n",
         "utf8"
       )
@@ -1526,6 +1541,7 @@ test("startGateway rejects uncorrelated disarm snapshots and blocks all mutating
     assert.equal(sockWrites.some((l) => l.includes('"freeze_planner"')), false);
 
     // Matching disarm_ack + epoch advance clears disarmRequired -> set_target allowed cleanly
+    const disarmOpIdV33 = sockWrites.map((l) => JSON.parse(l)).find((j) => j.cmd === "disarm")?.operator_id;
     stubSock.emit(
       "data",
       Buffer.from(
@@ -1541,7 +1557,14 @@ test("startGateway rejects uncorrelated disarm snapshots and blocks all mutating
           infeasible_hold: false,
           motion_mode: "MOTION_INHIBITED",
           applied_laser_mw: 0,
-          disarm_ack: { request_id: "causal-disarm-99", epoch: 2, elapsed_ms: 90, operator_id: "op" },
+          disarm_ack: {
+            request_id: "causal-disarm-99",
+            epoch: 2,
+            elapsed_ms: 90,
+            operator_id: disarmOpIdV33,
+            boot_session: "0x1A",
+            arbiter_incarnation: "0xA3615",
+          },
         }) + "\n",
         "utf8"
       )
@@ -1644,6 +1667,7 @@ test("startGateway preserves activeOperatorWs across unconfirmed observer disarm
     assert.ok(rx2.some((m) => m.gateway_error === "operator_session_conflict" && m.cmd === "operator_heartbeat"));
 
     // Once target confirms obs-estop-1, ws2 can cleanly become activeOperatorWs
+    const obsDisarmOpId = sockWrites.map((l) => JSON.parse(l)).find((j) => j.cmd === "disarm")?.operator_id;
     stubSock.emit(
       "data",
       Buffer.from(
@@ -1659,7 +1683,14 @@ test("startGateway preserves activeOperatorWs across unconfirmed observer disarm
           infeasible_hold: false,
           motion_mode: "MOTION_INHIBITED",
           applied_laser_mw: 0,
-          disarm_ack: { request_id: "obs-estop-1", epoch: 2, elapsed_ms: 95, operator_id: "obs" },
+          disarm_ack: {
+            request_id: "obs-estop-1",
+            epoch: 2,
+            elapsed_ms: 95,
+            operator_id: obsDisarmOpId,
+            boot_session: "0x1A",
+            arbiter_incarnation: "0xA3615",
+          },
         }) + "\n",
         "utf8"
       )
@@ -1683,4 +1714,189 @@ test("startGateway preserves activeOperatorWs across unconfirmed observer disarm
   } finally {
     await wss.shutdown();
   }
+});
+
+test("startGateway rejects stale reused disarm_ack.request_id, preserves operator_id on retry, and stamps drop_telemetry (P1-V34-01)", async () => {
+  const sockWrites = [];
+  const stubSock = new EventEmitter();
+  stubSock.destroyed = false;
+  stubSock.connecting = false;
+  stubSock.writable = true;
+  stubSock.writableLength = 0;
+  stubSock.setNoDelay = () => {};
+  stubSock.destroy = () => {
+    stubSock.destroyed = true;
+  };
+  stubSock.write = (chunk, cb) => {
+    sockWrites.push(String(chunk).trim());
+    if (cb) cb();
+    return true;
+  };
+
+  const wss = startGateway({
+    wsPort: 0,
+    allowEmptyOrigin: false,
+    disarmRetryMs: 45,
+    createConnection: () => stubSock,
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    const wsPort = wss.address().port;
+    const ws = new WebSocket(`ws://127.0.0.1:${wsPort}`, { headers: { Origin: "http://127.0.0.1:4173" } });
+    await new Promise((resolve, reject) => {
+      ws.once("open", resolve);
+      ws.once("error", reject);
+    });
+    const rx = [];
+    ws.on("message", (b) => rx.push(JSON.parse(b.toString("utf8"))));
+
+    // drop_telemetry must be stamped with client's operator_id
+    ws.send(JSON.stringify({ cmd: "drop_telemetry" }));
+    await new Promise((r) => setTimeout(r, 30));
+    const dropWrite = sockWrites.map((l) => JSON.parse(l)).find((j) => j.cmd === "drop_telemetry");
+    assert.ok(dropWrite && dropWrite.operator_id && dropWrite.operator_id !== "gateway_watchdog");
+
+    stubSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          arbiter_incarnation: "0xA3615",
+          authority_epoch: 3,
+          driver_online: true,
+          laser_latched_off: false,
+          actuator_output_confirmed: true,
+          authority_label: "Armed",
+          infeasible_hold: false,
+          motion_mode: "MOTION_ALLOWED",
+          applied_laser_mw: 850,
+          disarm_ack: {
+            request_id: "reused-req-1",
+            epoch: 2,
+            elapsed_ms: 40,
+            operator_id: dropWrite.operator_id,
+            boot_session: "0x1A",
+            arbiter_incarnation: "0xA3615",
+          },
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Client sends disarm reusing request_id="reused-req-1" when authority_epoch=3
+    ws.send(JSON.stringify({ cmd: "disarm", request_id: "reused-req-1" }));
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Independent fault advances authority_epoch 3 -> 4, but disarm_ack still carries stale epoch=2!
+    stubSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          arbiter_incarnation: "0xA3615",
+          authority_epoch: 4,
+          driver_online: true,
+          laser_latched_off: true,
+          actuator_output_confirmed: true,
+          authority_label: "Hold (Fault)",
+          infeasible_hold: false,
+          motion_mode: "MOTION_INHIBITED",
+          applied_laser_mw: 0,
+          disarm_ack: {
+            request_id: "reused-req-1",
+            epoch: 2,
+            elapsed_ms: 40,
+            operator_id: dropWrite.operator_id,
+            boot_session: "0x1A",
+            arbiter_incarnation: "0xA3615",
+          },
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 110));
+
+    // Gateway retries must preserve client operator_id and block rearm_begin
+    const disarmRetries = sockWrites.map((l) => JSON.parse(l)).filter((j) => j.cmd === "disarm");
+    assert.ok(disarmRetries.length >= 2, "Expected retry disarms while disarm_ack.epoch remained stale");
+    assert.ok(disarmRetries.every((d) => d.operator_id === dropWrite.operator_id));
+
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "blocked-stale-ack",
+        expected_boot_session: "0x1A",
+        expected_incarnation: "0xA3615",
+        expected_epoch: 4,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(rx.some((m) => m.gateway_error === "disarm_pending" && m.cmd === "rearm_begin"));
+
+    // Causal disarm_ack (epoch 5 > 3, matching operator_id, boot_session, incarnation) clears disarmRequired
+    stubSock.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schema: 2,
+          boot_session: "0x1A",
+          arbiter_incarnation: "0xA3615",
+          authority_epoch: 5,
+          driver_online: true,
+          laser_latched_off: true,
+          actuator_output_confirmed: true,
+          authority_label: "Hold (Operator)",
+          infeasible_hold: false,
+          motion_mode: "MOTION_INHIBITED",
+          applied_laser_mw: 0,
+          disarm_ack: {
+            request_id: "reused-req-1",
+            epoch: 5,
+            elapsed_ms: 140,
+            operator_id: dropWrite.operator_id,
+            boot_session: "0x1A",
+            arbiter_incarnation: "0xA3615",
+          },
+        }) + "\n",
+        "utf8"
+      )
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    ws.send(
+      JSON.stringify({
+        cmd: "rearm_begin",
+        request_id: "allowed-causal-ack",
+        expected_boot_session: "0x1A",
+        expected_incarnation: "0xA3615",
+        expected_epoch: 5,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(sockWrites.some((l) => l.includes('"allowed-causal-ack"')));
+    ws.close();
+  } finally {
+    await wss.shutdown();
+  }
+});
+
+test("Codelab fenced rearm command examples pass validateCommandMessage cleanly (P2-V34-05)", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const codelabPath = path.resolve(here, "../../../codelab/CODELAB.md");
+  const md = fs.readFileSync(codelabPath, "utf8");
+  const match = md.match(/\{"cmd":"rearm","request_id":"qnx-bypass-test",[^`]+\}/);
+  assert.ok(match, "Expected validly fenced qnx-bypass-test example in codelab/CODELAB.md");
+  const concrete = match[0]
+    .replace("<ep>", "2")
+    .replace("<sess>", "0x1A2B3C")
+    .replace("<inc>", "0x00010000000A3615");
+  const validRes = validateCommandMessage(concrete, { readOnly: false });
+  assert.equal(validRes.ok, true, `Expected Codelab snippet to pass validateCommandMessage, got ${JSON.stringify(validRes)}`);
+  assert.equal(validateCommandMessage('{"cmd":"rearm"}', { readOnly: false }).ok, false);
 });

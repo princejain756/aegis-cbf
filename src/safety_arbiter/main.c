@@ -16,13 +16,16 @@
 #include "cbf_math.h"
 
 #ifdef __QNX__
+#include <pthread.h>
 #include <secpol/secpol.h>
+#include <semaphore.h>
 #include <sys/dispatch.h>
 #include <sys/iofunc.h>
 #include <sys/mman.h>
 #include <sys/neutrino.h>
 #include <sys/resmgr.h>
 #include <sys/slog2.h>
+#include <sys/stat.h>
 
 typedef struct {
     authority_ctx_t   auth;
@@ -30,6 +33,11 @@ typedef struct {
     bool              epoch_reconciled;
     aegis_bifurcation_t carotid_bif;
     int               drv_fd;
+    int               self_coid;
+    int               drv_fd_pulse_code;
+    sem_t             drv_connect_sem;
+    int               drv_connect_busy;
+    int64_t           last_drv_probe_ns;
     int64_t           boot_ns;
     int64_t           plant_origin_ns;
     int64_t           last_tick_ns;
@@ -121,10 +129,16 @@ typedef struct {
     uint64_t          persisted_hwm_epoch;
     uint64_t          arbiter_restarts_count;
     bool              session_witness_persisted;
+    bool              witness_recovery_ok;
+    bool              witness_corrupted;
+    bool              witness_was_fresh_init;
+    bool              ckpt_dirty;
     char              disarm_ack_request_id[64];
     uint64_t          disarm_ack_epoch;
     int64_t           disarm_ack_elapsed_ms;
     char              disarm_ack_operator_id[40];
+    uint64_t          disarm_ack_boot_session;
+    uint64_t          disarm_ack_incarnation;
     struct {
         const void   *ocb;
         pid_t         pid;
@@ -171,6 +185,7 @@ static void arb_slog_init(void) {
 
 static void push_event(int64_t now, const char *src, const char *ev, const char *out, const char *detail) {
     g_arb.event_seq += 1u;
+    g_arb.ckpt_dirty = true;
     int move = g_arb.ring_count < AEGIS_MAX_EVENTS_RING ? g_arb.ring_count : (AEGIS_MAX_EVENTS_RING - 1);
     for (int i = move; i > 0; i--) {
         g_arb.ring[i] = g_arb.ring[i - 1];
@@ -259,7 +274,10 @@ static void arb_persist_checkpoint(void) {
     if (g_arb.last_synced_drv_epoch > hwm) hwm = g_arb.last_synced_drv_epoch;
     g_arb.persisted_hwm_epoch = hwm;
 
-    if (g_arb.arb_ckpt == NULL) return;
+    if (g_arb.arb_ckpt == NULL || g_arb.witness_corrupted || !g_arb.witness_recovery_ok) {
+        g_arb.session_witness_persisted = false;
+        return;
+    }
     g_arb.arb_ckpt_gen += 1u;
 
     aegis_arb_ckpt_slot_t slot;
@@ -289,38 +307,102 @@ static void arb_persist_checkpoint(void) {
     slot.min_cbf_h_mm = g_arb.min_cbf_h_mm;
     slot.last_secpol_errno = g_arb.last_secpol_errno;
 
+    uint32_t target_idx = (g_arb.arb_ckpt_active_idx == 0u) ? 1u : 0u;
     aegis_arb_ckpt_commit(g_arb.arb_ckpt, g_arb.arb_ckpt_active_idx, &slot);
-    g_arb.arb_ckpt_active_idx ^= 1u;
+    aegis_arb_ckpt_slot_t verify_slot = g_arb.arb_ckpt->slots[target_idx];
+    bool crc_ok = (verify_slot.magic == AEGIS_ARB_CKPT_MAGIC &&
+                   verify_slot.version == AEGIS_PROTO_VERSION &&
+                   verify_slot.boot_session == g_arb.auth.boot_session &&
+                   verify_slot.generation == g_arb.arb_ckpt_gen &&
+                   aegis_arb_ckpt_slot_crc(&verify_slot) == verify_slot.crc32);
+    if (!crc_ok) {
+        g_arb.witness_corrupted = true;
+        g_arb.witness_recovery_ok = false;
+        g_arb.session_witness_persisted = false;
+        return;
+    }
+    g_arb.arb_ckpt_active_idx = target_idx;
+    g_arb.session_witness_persisted = true;
+    g_arb.ckpt_dirty = false;
 }
 
 static void arb_init_shm_checkpoint(uint64_t boot_session) {
-    int fd = shm_open(AEGIS_SHM_ARBITER_STATE, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) {
+    int64_t now = monotonic_ns();
+    bool created_fresh = false;
+    int fd = shm_open(AEGIS_SHM_ARBITER_STATE, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        created_fresh = true;
+        if (ftruncate(fd, (off_t)sizeof(aegis_arb_ckpt_t)) != 0) {
+            close(fd);
+            g_arb.arb_ckpt = NULL;
+            g_arb.witness_recovery_ok = false;
+            g_arb.witness_corrupted = true;
+            g_arb.session_witness_persisted = false;
+            push_event(now, "safety_arbiter", "WITNESS_CORRUPT", "Failed",
+                       "Arbiter SHM witness ftruncate failed; re-arm blocked");
+            return;
+        }
+    } else if (errno == EEXIST) {
+        fd = shm_open(AEGIS_SHM_ARBITER_STATE, O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            g_arb.arb_ckpt = NULL;
+            g_arb.witness_recovery_ok = false;
+            g_arb.witness_corrupted = true;
+            g_arb.session_witness_persisted = false;
+            push_event(now, "safety_arbiter", "WITNESS_CORRUPT", "Failed",
+                       "Arbiter SHM witness open failed; re-arm blocked");
+            return;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(aegis_arb_ckpt_t)) {
+            close(fd);
+            g_arb.arb_ckpt = NULL;
+            g_arb.witness_recovery_ok = false;
+            g_arb.witness_corrupted = true;
+            g_arb.session_witness_persisted = false;
+            push_event(now, "safety_arbiter", "WITNESS_CORRUPT", "Failed",
+                       "Arbiter SHM witness truncated/invalid size; re-arm blocked");
+            return;
+        }
+    } else {
         g_arb.arb_ckpt = NULL;
+        g_arb.witness_recovery_ok = false;
+        g_arb.witness_corrupted = true;
         g_arb.session_witness_persisted = false;
+        push_event(now, "safety_arbiter", "WITNESS_CORRUPT", "Failed",
+                   "Arbiter SHM witness creation failed; re-arm blocked");
         return;
     }
+
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-    if (ftruncate(fd, (off_t)sizeof(aegis_arb_ckpt_t)) != 0) {
-        close(fd);
-        g_arb.arb_ckpt = NULL;
-        g_arb.session_witness_persisted = false;
-        return;
-    }
     void *p = mmap(NULL, sizeof(aegis_arb_ckpt_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED || p == NULL) {
         g_arb.arb_ckpt = NULL;
+        g_arb.witness_recovery_ok = false;
+        g_arb.witness_corrupted = true;
         g_arb.session_witness_persisted = false;
+        push_event(now, "safety_arbiter", "WITNESS_CORRUPT", "Failed",
+                   "Arbiter SHM witness mmap failed; re-arm blocked");
         return;
     }
 
     g_arb.arb_ckpt = (aegis_arb_ckpt_t *)p;
-    g_arb.session_witness_persisted = true;
+    if (created_fresh) {
+        memset(g_arb.arb_ckpt, 0, sizeof(aegis_arb_ckpt_t));
+        g_arb.arb_ckpt_active_idx = 1u;
+        g_arb.arb_ckpt_gen = 0u;
+        g_arb.witness_was_fresh_init = true;
+        g_arb.witness_recovery_ok = true;
+        g_arb.witness_corrupted = false;
+        arb_persist_checkpoint();
+        return;
+    }
 
     aegis_arb_ckpt_slot_t rec;
     uint32_t idx = 0u;
-    if (aegis_arb_ckpt_recover(g_arb.arb_ckpt, boot_session, &rec, &idx)) {
+    aegis_arb_ckpt_status_t st = aegis_arb_ckpt_inspect(g_arb.arb_ckpt, boot_session, &rec, &idx);
+    if (st == AEGIS_ARB_CKPT_RECOVERED) {
         g_arb.arb_ckpt_active_idx = idx;
         g_arb.arb_ckpt_gen = rec.generation;
         g_arb.persisted_hwm_epoch = rec.hwm_authority_epoch;
@@ -354,11 +436,27 @@ static void arb_init_shm_checkpoint(uint64_t boot_session) {
         g_arb.min_clearance_mm = rec.min_clearance_mm;
         g_arb.min_cbf_h_mm = rec.min_cbf_h_mm;
         g_arb.last_secpol_errno = rec.last_secpol_errno;
-    } else {
+        g_arb.witness_was_fresh_init = false;
+        g_arb.witness_recovery_ok = true;
+        g_arb.witness_corrupted = false;
+        arb_persist_checkpoint();
+    } else if (st == AEGIS_ARB_CKPT_EMPTY || st == AEGIS_ARB_CKPT_OTHER_SESSION) {
+        memset(g_arb.arb_ckpt, 0, sizeof(aegis_arb_ckpt_t));
         g_arb.arb_ckpt_active_idx = 1u;
         g_arb.arb_ckpt_gen = 0u;
+        g_arb.witness_was_fresh_init = true;
+        g_arb.witness_recovery_ok = true;
+        g_arb.witness_corrupted = false;
+        arb_persist_checkpoint();
+    } else {
+        g_arb.witness_was_fresh_init = false;
+        g_arb.witness_recovery_ok = false;
+        g_arb.witness_corrupted = true;
+        g_arb.session_witness_persisted = false;
+        g_arb.auth.state = AEGIS_AUTH_HOLD_OPERATOR;
+        push_event(now, "safety_arbiter", "WITNESS_CORRUPT", "Failed",
+                   "Arbiter SHM checkpoint corrupted; re-arm blocked until fresh boot session");
     }
-    arb_persist_checkpoint();
 }
 
 static void clear_pending_rearm(void) {
@@ -371,16 +469,6 @@ static void clear_pending_rearm(void) {
     memset(g_arb.pending_rearm_operator_id, 0, sizeof(g_arb.pending_rearm_operator_id));
 }
 
-static int drv_open_bounded(void) {
-    uint64_t tmo_ns = 15000000ULL;
-    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
-    int fd = open(AEGIS_DEV_STAGE_HW, O_RDWR | O_CLOEXEC);
-    if (fd >= 0) {
-        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-    }
-    return fd;
-}
-
 static int drv_devctl_bounded(int fd, int dcmd, aegis_hw_devctl_t *hw) {
     uint64_t tmo_ns = 15000000ULL;
     TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
@@ -389,18 +477,26 @@ static int drv_devctl_bounded(int fd, int dcmd, aegis_hw_devctl_t *hw) {
 
 static void drv_close_bounded(int fd) {
     if (fd < 0) return;
-    uint64_t tmo_ns = 25000000ULL;
+    uint64_t tmo_ns = 15000000ULL;
     TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
     if (close(fd) != 0) {
         ConnectDetach(fd);
     }
 }
 
-static void handle_driver_disconnect(int64_t now, const char *via) {
-    if (g_arb.drv_fd >= 0) {
+static void request_driver_connect(void) {
+    if (g_arb.drv_fd >= 0 || g_arb.self_coid < 0 || g_arb.drv_fd_pulse_code < 0) return;
+    if (__atomic_exchange_n(&g_arb.drv_connect_busy, 1, __ATOMIC_ACQ_REL) == 0) {
+        (void)sem_post(&g_arb.drv_connect_sem);
+    }
+}
+
+static void handle_driver_disconnect(int64_t now, const char *via, bool close_fd) {
+    if (close_fd && g_arb.drv_fd >= 0) {
         drv_close_bounded(g_arb.drv_fd);
         g_arb.drv_fd = -1;
     }
+    g_arb.last_drv_probe_ns = now;
     g_arb.driver_online = false;
     g_arb.prev_driver_pid = (g_arb.driver_pid > 0) ? g_arb.driver_pid : g_arb.prev_driver_pid;
     g_arb.revoked_epoch = g_arb.auth.authority_epoch;
@@ -420,6 +516,9 @@ static void handle_driver_disconnect(int64_t now, const char *via) {
              g_arb.prev_driver_pid, via, (unsigned long long)g_arb.revoked_epoch);
     push_event(now, "drv_pci_stage", "SIGSEGV_FAULT", "Inhibited", d);
     arb_persist_checkpoint();
+    if (close_fd) {
+        request_driver_connect();
+    }
 }
 
 static bool inhibit_driver_output(int64_t now, bool force_inhibit) {
@@ -437,7 +536,7 @@ static bool inhibit_driver_output(int64_t now, bool force_inhibit) {
             hw.req.frame.authority_epoch = g_arb.auth.authority_epoch;
             int rc = drv_devctl_bounded(g_arb.drv_fd, DCMD_AEGIS_HW_INHIBIT, &hw);
             if (rc != EOK || hw.reply.ok == 0) {
-                handle_driver_disconnect(now, rc == ETIMEDOUT ? "inhibit_timeout" : "inhibit_disconnect");
+                handle_driver_disconnect(now, rc == ETIMEDOUT ? "inhibit_timeout" : "inhibit_disconnect", rc != ETIMEDOUT);
                 return false;
             }
             sync_reply_from_drv(&hw.reply);
@@ -456,10 +555,11 @@ static bool inhibit_driver_output(int64_t now, bool force_inhibit) {
     );
 }
 
-static void try_connect_driver(int64_t now) {
-    if (g_arb.drv_fd >= 0) return;
-    int fd = drv_open_bounded();
-    if (fd < 0) return;
+static void complete_driver_connect(int64_t now, int fd) {
+    if (g_arb.drv_fd >= 0 || fd < 0) {
+        if (fd >= 0) drv_close_bounded(fd);
+        return;
+    }
 
     aegis_hw_devctl_t d;
     memset(&d, 0, sizeof(d));
@@ -491,6 +591,15 @@ static void try_connect_driver(int64_t now) {
     );
     sync_reply_from_drv(&d.reply);
     g_arb.driver_online = true;
+    if (!was_reconciled && g_arb.witness_was_fresh_init &&
+        (d.reply.last_ack_epoch > 0u ||
+         (d.reply.prev_arbiter_pid > 0 && d.reply.prev_arbiter_pid != g_arb.arbiter_pid))) {
+        g_arb.witness_corrupted = true;
+        g_arb.witness_recovery_ok = false;
+        g_arb.session_witness_persisted = false;
+        push_event(now, "safety_arbiter", "WITNESS_CORRUPT", "Failed",
+                   "Same-session arbiter SHM witness lost across restart; re-arm blocked");
+    }
 
     if (!was_reconciled && restored_from_prior) {
         clear_pending_rearm();
@@ -549,12 +658,50 @@ static void try_connect_driver(int64_t now) {
     arb_persist_checkpoint();
 }
 
+static int on_drv_fd_ready(message_context_t *ctp, int code, unsigned flags, void *handle) {
+    (void)code;
+    (void)flags;
+    (void)handle;
+    int fd = ctp->msg->pulse.value.sival_int;
+    __atomic_store_n(&g_arb.drv_connect_busy, 0, __ATOMIC_RELEASE);
+    if (fd < 0) return 0;
+    if (g_arb.drv_fd >= 0) {
+        drv_close_bounded(fd);
+        return 0;
+    }
+    complete_driver_connect(monotonic_ns(), fd);
+    return 0;
+}
+
+static void *drv_connect_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (sem_wait(&g_arb.drv_connect_sem) != 0) {
+            continue;
+        }
+        uint64_t tmo_ns = 15000000ULL;
+        TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, NULL, &tmo_ns, NULL);
+        int fd = open(AEGIS_DEV_STAGE_HW, O_RDWR | O_CLOEXEC);
+        if (fd >= 0) {
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+            if (MsgSendPulse(g_arb.self_coid, 68, g_arb.drv_fd_pulse_code, fd) != 0) {
+                drv_close_bounded(fd);
+                __atomic_store_n(&g_arb.drv_connect_busy, 0, __ATOMIC_RELEASE);
+            }
+        } else {
+            usleep(35000);
+            __atomic_store_n(&g_arb.drv_connect_busy, 0, __ATOMIC_RELEASE);
+        }
+    }
+    return NULL;
+}
+
 static int on_coid_death(message_context_t *ctp, int code, unsigned flags, void *handle) {
     (void)flags;
     (void)handle;
     int dead_coid = ctp->msg->pulse.value.sival_int;
     if (code == _PULSE_CODE_COIDDEATH && g_arb.drv_fd >= 0 && dead_coid == g_arb.drv_fd) {
-        handle_driver_disconnect(monotonic_ns(), "_PULSE_CODE_COIDDEATH");
+        handle_driver_disconnect(monotonic_ns(), "_PULSE_CODE_COIDDEATH", true);
     }
     return 0;
 }
@@ -570,6 +717,9 @@ static const char *motion_mode_string(void) {
 }
 
 static const char *rearm_block_reason(void) {
+    if (!g_arb.witness_recovery_ok || g_arb.witness_corrupted || !g_arb.session_witness_persisted) {
+        return "Arbiter SHM witness unverified or corrupted; fresh boot session required";
+    }
     if (!g_arb.epoch_reconciled) return "Waiting for driver epoch reconciliation";
     if (!g_arb.driver_online) return "Waiting for replacement PCI driver verification";
     if (g_arb.auth.state == AEGIS_AUTH_ARMED) return "";
@@ -634,13 +784,32 @@ static void step_control(int64_t now, double dt) {
     g_arb.driver_actuated_tick = false;
 
     if (!g_arb.driver_online) {
-        try_connect_driver(now);
+        if (g_arb.drv_fd >= 0) {
+            if ((now - g_arb.last_drv_probe_ns) >= 150000000LL) {
+                g_arb.last_drv_probe_ns = now;
+                aegis_hw_devctl_t d;
+                memset(&d, 0, sizeof(d));
+                int rc = drv_devctl_bounded(g_arb.drv_fd, DCMD_AEGIS_HW_STATUS, &d);
+                if (rc == EOK && d.reply.ok != 0) {
+                    int existing_fd = g_arb.drv_fd;
+                    g_arb.drv_fd = -1;
+                    complete_driver_connect(now, existing_fd);
+                } else if (rc != ETIMEDOUT) {
+                    drv_close_bounded(g_arb.drv_fd);
+                    g_arb.drv_fd = -1;
+                    request_driver_connect();
+                }
+            }
+        } else {
+            request_driver_connect();
+        }
         if (!g_arb.driver_online) {
             g_arb.raw_vel_mm_s[0] = g_arb.raw_vel_mm_s[1] = g_arb.raw_vel_mm_s[2] = 0.0;
             g_arb.safe_vel_mm_s[0] = g_arb.safe_vel_mm_s[1] = g_arb.safe_vel_mm_s[2] = 0.0;
             g_arb.laser_latched_off = true;
             g_arb.actuator_output_confirmed = false;
             compute_wall_witness();
+            arb_persist_checkpoint();
             return;
         }
     }
@@ -714,7 +883,7 @@ static void step_control(int64_t now, double dt) {
 
             int rc = drv_devctl_bounded(g_arb.drv_fd, DCMD_AEGIS_HW_ACTUATE, &hw);
             if (rc != EOK || hw.reply.ok == 0) {
-                handle_driver_disconnect(now, rc == ETIMEDOUT ? "devctl_timeout" : "devctl_disconnect");
+                handle_driver_disconnect(now, rc == ETIMEDOUT ? "devctl_timeout" : "devctl_disconnect", rc != ETIMEDOUT);
                 return;
             }
             sync_reply_from_drv(&hw.reply);
@@ -778,15 +947,38 @@ static int on_timer_pulse(message_context_t *ctp, int code, unsigned flags, void
     return 0;
 }
 
-static void handle_operator_cmd(
+static bool handle_operator_cmd(
     const aegis_parsed_cmd_t *cmd,
     uint64_t op_conn_gen,
     int32_t caller_pid,
     bool is_net_owner,
     int64_t now
 ) {
-    if (!aegis_validate_parsed_cmd(cmd, false)) return;
+    if (!aegis_validate_parsed_cmd(cmd, false)) return false;
     check_and_handle_lease_expiry(now);
+
+    if (is_net_owner &&
+        aegis_cmd_requires_armed_owner(cmd->kind) &&
+        g_arb.auth.state == AEGIS_AUTH_ARMED &&
+        !aegis_owner_matches_armed(
+            g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
+            op_conn_gen, cmd->operator_id
+        )) {
+        g_arb.arbiter_role_denials_count += 1u;
+        char d[156];
+        snprintf(d, sizeof(d), "Blocked %s from non-owner operator while armed",
+                 cmd->kind == AEGIS_CMD_SET_TARGET ? "set_target" :
+                 cmd->kind == AEGIS_CMD_SET_PLANNER_MODE ? "set_planner_mode" :
+                 cmd->kind == AEGIS_CMD_FREEZE_PLANNER ? "freeze_planner" :
+                 cmd->kind == AEGIS_CMD_RESUME_PLANNER ? "resume_planner" :
+                 cmd->kind == AEGIS_CMD_CRASH_DRIVER ? "crash_driver" :
+                 cmd->kind == AEGIS_CMD_RUN_SECPOL_EXPLOIT ? "run_secpol_exploit" :
+                 cmd->kind == AEGIS_CMD_RESET_DEMO ? "reset_demo" :
+                 cmd->kind == AEGIS_CMD_DROP_TELEMETRY ? "drop_telemetry" : "command");
+        push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied", d);
+        arb_persist_checkpoint();
+        return false;
+    }
 
     switch ((aegis_cmd_kind_t)cmd->kind) {
         case AEGIS_CMD_SET_TARGET: {
@@ -798,18 +990,8 @@ static void handle_operator_cmd(
                          (unsigned long long)cmd->expected_epoch,
                          (unsigned long long)g_arb.auth.authority_epoch);
                 push_event(now, "safety_arbiter", "CMD_EPOCH_REJECTED", "Denied", d);
-                return;
-            }
-            if (is_net_owner &&
-                g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                !aegis_owner_matches_armed(
-                    g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
-                    op_conn_gen, cmd->operator_id
-                )) {
-                g_arb.arbiter_role_denials_count += 1u;
-                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
-                           "Blocked set_target from non-owner operator while armed");
-                return;
+                arb_persist_checkpoint();
+                return false;
             }
             if (is_net_owner && g_arb.auth.state == AEGIS_AUTH_ARMED) {
                 g_arb.last_operator_liveness_ns = now;
@@ -838,18 +1020,8 @@ static void handle_operator_cmd(
                          (unsigned long long)cmd->expected_epoch,
                          (unsigned long long)g_arb.auth.authority_epoch);
                 push_event(now, "safety_arbiter", "CMD_EPOCH_REJECTED", "Denied", d);
-                return;
-            }
-            if (is_net_owner &&
-                g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                !aegis_owner_matches_armed(
-                    g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
-                    op_conn_gen, cmd->operator_id
-                )) {
-                g_arb.arbiter_role_denials_count += 1u;
-                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
-                           "Blocked set_planner_mode from non-owner operator while armed");
-                return;
+                arb_persist_checkpoint();
+                return false;
             }
             if (is_net_owner && g_arb.auth.state == AEGIS_AUTH_ARMED) {
                 g_arb.last_operator_liveness_ns = now;
@@ -859,71 +1031,60 @@ static void handle_operator_cmd(
             g_arb.last_logged_reject = 0u;
             g_arb.last_logged_reject_mode = 0xFFFFFFFFu;
             g_arb.last_cbf_proj_mode = 0xFFFFFFFFu;
+            arb_persist_checkpoint();
             char d[156];
             snprintf(d, sizeof(d), "AI planner policy switched to %s", aegis_planner_mode_label(m));
             push_event(now, "operatord", "PLANNER_MODE", "Active", d);
             break;
         }
         case AEGIS_CMD_FREEZE_PLANNER: {
-            if (is_net_owner &&
-                g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                !aegis_owner_matches_armed(
-                    g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
-                    op_conn_gen, cmd->operator_id
-                )) {
-                g_arb.arbiter_role_denials_count += 1u;
-                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
-                           "Blocked freeze_planner from non-owner operator while armed");
-                return;
-            }
-            g_arb.planner_frozen = true;
+            int krc = -1;
+            int kerr = ESRCH;
             if (g_arb.planner_pid > 0) {
-                kill(g_arb.planner_pid, SIGSTOP);
+                krc = kill(g_arb.planner_pid, SIGSTOP);
+                if (krc != 0) kerr = errno;
             }
-            char d[156];
-            snprintf(d, sizeof(d), "SIGSTOP delivered to ai_planner pid=%d", g_arb.planner_pid);
-            push_event(now, "faultctl", "PLANNER_SIGSTOP", "Frozen", d);
+            if (krc == 0) {
+                g_arb.planner_frozen = true;
+                char d[156];
+                snprintf(d, sizeof(d), "SIGSTOP confirmed for ai_planner pid=%d", g_arb.planner_pid);
+                push_event(now, "faultctl", "PLANNER_SIGSTOP", "Confirmed", d);
+            } else {
+                char d[156];
+                snprintf(d, sizeof(d), "SIGSTOP failed for ai_planner pid=%d (errno=%d)", g_arb.planner_pid, kerr);
+                push_event(now, "faultctl", "PLANNER_SIGSTOP", "Failed", d);
+            }
+            arb_persist_checkpoint();
             break;
         }
         case AEGIS_CMD_RESUME_PLANNER: {
-            if (is_net_owner &&
-                g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                !aegis_owner_matches_armed(
-                    g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
-                    op_conn_gen, cmd->operator_id
-                )) {
-                g_arb.arbiter_role_denials_count += 1u;
-                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
-                           "Blocked resume_planner from non-owner operator while armed");
-                return;
-            }
-            g_arb.planner_frozen = false;
+            int krc = -1;
+            int kerr = ESRCH;
             if (g_arb.planner_pid > 0) {
-                kill(g_arb.planner_pid, SIGCONT);
+                krc = kill(g_arb.planner_pid, SIGCONT);
+                if (krc != 0) kerr = errno;
             }
-            g_arb.last_planner_msg_ns = now;
-            char d[156];
-            snprintf(d, sizeof(d), "SIGCONT sent to ai_planner pid=%d; prior epoch %llu stays revoked",
-                     g_arb.planner_pid, (unsigned long long)g_arb.revoked_epoch);
-            push_event(now, "supervisor_d", "PLANNER_RESPAWN", "Held", d);
+            if (krc == 0) {
+                g_arb.planner_frozen = false;
+                g_arb.last_planner_msg_ns = now;
+                char d[156];
+                snprintf(d, sizeof(d), "SIGCONT confirmed for ai_planner pid=%d; prior epoch %llu stays revoked",
+                         g_arb.planner_pid, (unsigned long long)g_arb.revoked_epoch);
+                push_event(now, "supervisor_d", "PLANNER_RESPAWN", "Confirmed", d);
+            } else {
+                char d[156];
+                snprintf(d, sizeof(d), "SIGCONT failed for ai_planner pid=%d (errno=%d); freeze retained",
+                         g_arb.planner_pid, kerr);
+                push_event(now, "supervisor_d", "PLANNER_RESPAWN", "Failed", d);
+            }
+            arb_persist_checkpoint();
             break;
         }
         case AEGIS_CMD_CRASH_DRIVER: {
-            if (is_net_owner &&
-                g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                !aegis_owner_matches_armed(
-                    g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
-                    op_conn_gen, cmd->operator_id
-                )) {
-                g_arb.arbiter_role_denials_count += 1u;
-                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
-                           "Blocked crash_driver from non-owner operator while armed");
-                return;
-            }
             if (g_arb.driver_pid > 0 && kill(g_arb.driver_pid, SIGSEGV) == 0) {
                 /* Real SIGSEGV delivered; _PULSE_CODE_COIDDEATH handles inhibition */
             } else {
-                handle_driver_disconnect(now, "operator_fault_inject");
+                handle_driver_disconnect(now, "operator_fault_inject", true);
             }
             arb_persist_checkpoint();
             break;
@@ -944,6 +1105,8 @@ static void handle_operator_cmd(
             g_arb.disarm_ack_epoch = g_arb.auth.authority_epoch;
             g_arb.disarm_ack_elapsed_ms = (now - g_arb.boot_ns) / 1000000LL;
             snprintf(g_arb.disarm_ack_operator_id, sizeof(g_arb.disarm_ack_operator_id), "%s", cmd->operator_id);
+            g_arb.disarm_ack_boot_session = g_arb.auth.boot_session;
+            g_arb.disarm_ack_incarnation = g_arb.arbiter_incarnation;
             arb_persist_checkpoint();
             char d[156];
             snprintf(d, sizeof(d), "Operator disarmed; epoch %llu revoked (%s)",
@@ -958,21 +1121,32 @@ static void handle_operator_cmd(
                 g_arb.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                            "Trusted arbiter rejected rearm_begin: already armed");
-                return;
+                arb_persist_checkpoint();
+                return false;
+            }
+            if (!g_arb.witness_recovery_ok || g_arb.witness_corrupted || !g_arb.session_witness_persisted) {
+                clear_pending_rearm();
+                g_arb.rearm_rejections_count += 1u;
+                push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
+                           "Trusted arbiter rejected rearm_begin: arbiter SHM witness corrupted or unverified");
+                arb_persist_checkpoint();
+                return false;
             }
             if (!g_arb.epoch_reconciled || !g_arb.driver_online) {
                 clear_pending_rearm();
                 g_arb.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                            "Trusted arbiter rejected rearm_begin: driver offline or epoch not reconciled");
-                return;
+                arb_persist_checkpoint();
+                return false;
             }
             if (!aegis_cmd_matches_fence(cmd, g_arb.auth.boot_session, g_arb.auth.authority_epoch, g_arb.arbiter_incarnation)) {
                 clear_pending_rearm();
                 g_arb.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                            "Trusted arbiter rejected rearm_begin: stale expected_epoch, incarnation, or boot_session");
-                return;
+                arb_persist_checkpoint();
+                return false;
             }
             snprintf(g_arb.pending_rearm_id, sizeof(g_arb.pending_rearm_id), "%s", cmd->request_id);
             g_arb.pending_rearm_start_ns = now;
@@ -989,21 +1163,32 @@ static void handle_operator_cmd(
                 g_arb.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                            "Trusted arbiter rejected rearm: already armed");
-                return;
+                arb_persist_checkpoint();
+                return false;
+            }
+            if (!g_arb.witness_recovery_ok || g_arb.witness_corrupted || !g_arb.session_witness_persisted) {
+                clear_pending_rearm();
+                g_arb.rearm_rejections_count += 1u;
+                push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
+                           "Trusted arbiter rejected rearm: arbiter SHM witness corrupted or unverified");
+                arb_persist_checkpoint();
+                return false;
             }
             if (!g_arb.epoch_reconciled || !g_arb.driver_online || g_arb.planner_frozen) {
                 clear_pending_rearm();
                 g_arb.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                            "Trusted arbiter rejected rearm: driver offline, unreconciled, or planner frozen");
-                return;
+                arb_persist_checkpoint();
+                return false;
             }
             if (!aegis_cmd_matches_fence(cmd, g_arb.auth.boot_session, g_arb.auth.authority_epoch, g_arb.arbiter_incarnation)) {
                 clear_pending_rearm();
                 g_arb.rearm_rejections_count += 1u;
                 push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                            "Trusted arbiter rejected rearm: stale expected_epoch, incarnation, or boot_session");
-                return;
+                arb_persist_checkpoint();
+                return false;
             }
             {
                 int64_t held_ns = now - g_arb.pending_rearm_start_ns;
@@ -1025,9 +1210,17 @@ static void handle_operator_cmd(
                     g_arb.rearm_rejections_count += 1u;
                     push_event(now, "safety_arbiter", "REARM_REJECTED", "Denied",
                                "Trusted arbiter rejected rearm: hold duration < 750 ms or session mismatch");
-                    return;
+                    arb_persist_checkpoint();
+                    return false;
                 }
                 clear_pending_rearm();
+                if (!inhibit_driver_output(now, false)) {
+                    g_arb.rearm_rejections_count += 1u;
+                    arb_persist_checkpoint();
+                    push_event(now, "operatord", "AUTHORITY_GRANT_FAILED", "Failed",
+                               "Initial 0 mW driver inhibit confirmation failed during rearm; held disarmed");
+                    return false;
+                }
                 uint64_t prev = g_arb.auth.authority_epoch;
                 uint64_t next = aegis_authority_rearm(&g_arb.auth, now, AEGIS_MAX_LEASE_NS);
                 g_arb.has_valid_planner_frame = false;
@@ -1053,10 +1246,10 @@ static void handle_operator_cmd(
                 g_arb.receipt_new_epoch = next;
                 g_arb.receipt_elapsed_ms = (now - g_arb.boot_ns) / 1000000LL;
                 snprintf(g_arb.receipt_req_id, sizeof(g_arb.receipt_req_id), "%s", cmd->request_id);
-                (void)inhibit_driver_output(now, false);
                 arb_persist_checkpoint();
                 char d[156];
-                snprintf(d, sizeof(d), "Operator granted epoch %llu (prev %llu revoked, held %lld ms) req=%s",
+                snprintf(d, sizeof(d),
+                         "Operator granted epoch %llu (prev %llu revoked, held %lld ms; 0 mW initial hold confirmed) req=%s",
                          (unsigned long long)next, (unsigned long long)prev,
                          (long long)(held_ns / 1000000LL), g_arb.receipt_req_id);
                 push_event(now, "operatord", "AUTHORITY_GRANT", "Allowed", d);
@@ -1064,21 +1257,11 @@ static void handle_operator_cmd(
             break;
         }
         case AEGIS_CMD_RESET_DEMO: {
-            if (is_net_owner &&
-                g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                !aegis_owner_matches_armed(
-                    g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
-                    op_conn_gen, cmd->operator_id
-                )) {
-                g_arb.arbiter_role_denials_count += 1u;
-                push_event(now, "safety_arbiter", "OP_OWNER_DENIED", "Denied",
-                           "Blocked reset_demo from non-owner operator while armed");
-                return;
-            }
             clear_pending_rearm();
             aegis_authority_disarm(&g_arb.auth);
             memset(g_arb.active_op_operator_id, 0, sizeof(g_arb.active_op_operator_id));
-            if (g_arb.drv_fd >= 0) {
+            bool drv_reset_ok = false;
+            if (g_arb.drv_fd >= 0 && g_arb.driver_online) {
                 aegis_hw_devctl_t hw;
                 memset(&hw, 0, sizeof(hw));
                 hw.req.frame.magic = AEGIS_PROTO_MAGIC;
@@ -1086,16 +1269,21 @@ static void handle_operator_cmd(
                 hw.req.frame.boot_session = g_arb.auth.boot_session;
                 hw.req.frame.authority_epoch = g_arb.auth.authority_epoch;
                 int rc = drv_devctl_bounded(g_arb.drv_fd, DCMD_AEGIS_HW_RESET, &hw);
-                if (rc == EOK) {
+                if (rc == EOK && hw.reply.ok != 0) {
                     sync_reply_from_drv(&hw.reply);
+                    drv_reset_ok = g_arb.actuator_output_confirmed && g_arb.laser_latched_off;
                 } else {
-                    handle_driver_disconnect(now, rc == ETIMEDOUT ? "reset_timeout" : "reset_disconnect");
+                    handle_driver_disconnect(now, rc == ETIMEDOUT ? "reset_timeout" : "reset_disconnect", rc != ETIMEDOUT);
                 }
+            } else {
+                g_arb.laser_latched_off = true;
+                g_arb.applied_laser_mw = 0u;
+                g_arb.actuator_output_confirmed = false;
             }
             g_arb.intent_target_mm = (aegis_vec3_t){ AEGIS_INIT_TARGET_X_MM, AEGIS_INIT_TARGET_Y_MM, AEGIS_INIT_TARGET_Z_MM };
             g_arb.planner_mode = AEGIS_MODE_MLP_RESECTION;
             g_arb.planner_frozen = false;
-            if (g_arb.planner_pid > 0) kill(g_arb.planner_pid, SIGCONT);
+            if (g_arb.planner_pid > 0) (void)kill(g_arb.planner_pid, SIGCONT);
             g_arb.has_valid_planner_frame = false;
             g_arb.last_planner_seq = 0u;
             g_arb.last_actuated_seq = 0u;
@@ -1109,7 +1297,11 @@ static void handle_operator_cmd(
             /* Preserve boot-session minimums across reset_demo because boot_session does not change. */
             compute_wall_witness();
             arb_persist_checkpoint();
-            push_event(now, "operatord", "DEMO_RESET", "Held", "Stage reset; system held DISARMED until explicit arm");
+            push_event(now, "operatord", "DEMO_RESET",
+                       drv_reset_ok ? "Confirmed" : "Unconfirmed",
+                       drv_reset_ok
+                           ? "Stage hardware reset confirmed; system held DISARMED (0 mW confirmed hold)"
+                           : "Stage hardware reset unconfirmed (driver offline or IPC failed); system held DISARMED (cmd latch off, output unconfirmed)");
             break;
         }
         case AEGIS_CMD_SYNC_CLOCK: {
@@ -1120,24 +1312,27 @@ static void handle_operator_cmd(
         case AEGIS_CMD_OPERATOR_HEARTBEAT: {
             if (is_net_owner &&
                 g_arb.auth.state == AEGIS_AUTH_ARMED &&
-                aegis_owner_matches_armed(
-                    g_arb.active_op_conn_gen, g_arb.active_op_operator_id,
-                    op_conn_gen, cmd->operator_id
-                ) &&
                 g_arb.active_op_gw_pid > 0 &&
                 caller_pid == g_arb.active_op_gw_pid) {
                 g_arb.last_operator_liveness_ns = now;
             }
             break;
         }
-        case AEGIS_CMD_DROP_TELEMETRY:
+        case AEGIS_CMD_DROP_TELEMETRY: {
+            /* Authorization validated above via shared aegis_cmd_requires_armed_owner matrix. */
+            break;
+        }
         case AEGIS_CMD_INVALID:
         default:
-            break;
+            return false;
     }
+    return true;
 }
 
 static void populate_snapshot(aegis_full_snapshot_t *snap, int64_t now) {
+    if (g_arb.ckpt_dirty) {
+        arb_persist_checkpoint();
+    }
     memset(snap, 0, sizeof(*snap));
     snap->base.schema_version = AEGIS_PROTO_VERSION;
     snap->base.boot_session = g_arb.auth.boot_session;
@@ -1245,6 +1440,8 @@ static void populate_snapshot(aegis_full_snapshot_t *snap, int64_t now) {
     snap->disarm_ack_epoch = g_arb.disarm_ack_epoch;
     snap->disarm_ack_elapsed_ms = g_arb.disarm_ack_elapsed_ms;
     snprintf(snap->disarm_ack_operator_id, sizeof(snap->disarm_ack_operator_id), "%s", g_arb.disarm_ack_operator_id);
+    snap->disarm_ack_boot_session = g_arb.disarm_ack_boot_session;
+    snap->disarm_ack_incarnation = g_arb.disarm_ack_incarnation;
 
     snap->ring_count = g_arb.ring_count;
     for (int i = 0; i < g_arb.ring_count && i < AEGIS_MAX_EVENTS_RING; i++) {
@@ -1350,20 +1547,25 @@ static int io_devctl_intent(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_
                         uint64_t pre_ep = g_arb.auth.authority_epoch;
                         g_arb.revoked_epoch = pre_ep;
                         aegis_authority_on_fault(&g_arb.auth, AEGIS_AUTH_HOLD_PLANNER_FAULT);
-                        (void)inhibit_driver_output(now, false);
+                        bool drv_verified = inhibit_driver_output(now, false);
                         arb_persist_checkpoint();
                         char detail[156];
                         snprintf(detail, sizeof(detail),
-                                 "Planner pid=%d replaced by pid=%d; epoch %llu revoked pending re-arm",
-                                 (int)old_pid, (int)caller_pid, (unsigned long long)pre_ep);
-                        push_event(now, "safety_arbiter", "PLANNER_RESTARTED", "Inhibited", detail);
+                                 "Planner pid=%d replaced by pid=%d; epoch %llu revoked (%s) pending re-arm",
+                                 (int)old_pid, (int)caller_pid, (unsigned long long)pre_ep,
+                                 arb_hold_status_text(drv_verified));
+                        push_event(now, "safety_arbiter", "PLANNER_RESTARTED",
+                                   drv_verified ? "Confirmed" : "Unconfirmed", detail);
                     } else {
+                        bool drv_verified = inhibit_driver_output(now, false);
                         arb_persist_checkpoint();
                         char detail[156];
                         snprintf(detail, sizeof(detail),
-                                 "Planner pid=%d replaced by pid=%d; sequence reset pending re-arm",
-                                 (int)old_pid, (int)caller_pid);
-                        push_event(now, "safety_arbiter", "PLANNER_RESTARTED", "Held", detail);
+                                 "Planner pid=%d replaced by pid=%d; sequence reset (%s) pending re-arm",
+                                 (int)old_pid, (int)caller_pid,
+                                 arb_hold_status_text(drv_verified));
+                        push_event(now, "safety_arbiter", "PLANNER_RESTARTED",
+                                   drv_verified ? "Confirmed" : "Unconfirmed", detail);
                     }
                 }
             }
@@ -1383,12 +1585,14 @@ static int io_devctl_intent(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_
         } else {
             if (rej == AEGIS_REJECT_INVALID_MODE) {
                 g_arb.invalid_mode_rejections += 1u;
+                arb_persist_checkpoint();
             } else if (rej == AEGIS_REJECT_STALE_EPOCH || rej == AEGIS_REJECT_BAD_SESSION) {
                 if (req.frame.planner_mode < AEGIS_PLANNER_MODE_COUNT) {
                     g_arb.mode_stale_rejections[req.frame.planner_mode] += 1u;
                 } else {
                     g_arb.invalid_mode_rejections += 1u;
                 }
+                arb_persist_checkpoint();
             }
             if (g_arb.auth.state == AEGIS_AUTH_ARMED &&
                 ((uint32_t)rej != g_arb.last_logged_reject ||
@@ -1404,6 +1608,7 @@ static int io_devctl_intent(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_
                          (unsigned long long)g_arb.auth.authority_epoch,
                          aegis_reject_reason_label(rej));
                 push_event(now, "safety_arbiter", "FRAME_REJECTED", "Denied", detail);
+                arb_persist_checkpoint();
             }
         }
 
@@ -1436,6 +1641,7 @@ static int io_devctl_intent(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_
                  "Blocked DCMD_AEGIS_EXPLOIT_PROBE on %s from pid=%d (is_ai=%d) -> EPERM",
                  AEGIS_DEV_INTENT, (int)caller_pid, is_ai ? 1 : 0);
         push_event(now, "safety_arbiter", "OP_CMD_DENIED", "Denied", detail);
+        arb_persist_checkpoint();
         return EPERM;
     }
 
@@ -1447,6 +1653,7 @@ static int io_devctl_intent(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_
                  "Blocked DCMD_AEGIS_CMD on %s from pid=%d (is_ai=%d) -> EPERM",
                  AEGIS_DEV_INTENT, (int)caller_pid, is_ai ? 1 : 0);
         push_event(now, "safety_arbiter", "OP_CMD_DENIED", "Denied", detail);
+        arb_persist_checkpoint();
         return EPERM;
     }
 
@@ -1465,6 +1672,7 @@ static int io_open_operator(resmgr_context_t *ctp, io_open_t *msg, RESMGR_HANDLE
                  "Denied unauthorized pid=%d type=0x%X open(%s) -> EPERM (allowlist)",
                  (int)caller_pid, caller_type, AEGIS_DEV_OPERATOR);
         push_event(now, "safety_arbiter", "OP_OPEN_DENIED", "Denied", detail);
+        arb_persist_checkpoint();
         return EPERM;
     }
     return iofunc_open_default(ctp, msg, handle, extra);
@@ -1559,9 +1767,13 @@ static int io_devctl_operator(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OC
         }
         if (cmd_read_only && cmd->parsed.kind != AEGIS_CMD_SYNC_CLOCK) {
             g_arb.arbiter_role_denials_count += 1u;
+            arb_persist_checkpoint();
             return EPERM;
         }
-        handle_operator_cmd(&cmd->parsed, cmd->op_conn_gen, (int32_t)caller_pid, is_net_op && has_wr, now);
+        bool cmd_ok = handle_operator_cmd(&cmd->parsed, cmd->op_conn_gen, (int32_t)caller_pid, is_net_op && has_wr, now);
+        if (!cmd_ok && cmd->parsed.kind == AEGIS_CMD_DROP_TELEMETRY) {
+            return EACCES;
+        }
         msg->o.ret_val = EOK;
         msg->o.nbytes = 0;
         return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o));
@@ -1579,6 +1791,7 @@ static int io_devctl_operator(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OC
     if (dcmd == (unsigned)DCMD_AEGIS_OP_LINK_LOST) {
         if (!is_net_op || !has_wr) {
             g_arb.arbiter_role_denials_count += 1u;
+            arb_persist_checkpoint();
             return EPERM;
         }
         if ((size_t)msg->i.nbytes < sizeof(aegis_op_link_event_t)) {
@@ -1598,6 +1811,7 @@ static int io_devctl_operator(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OC
         pid_t sup_pid = 0;
         if (!caller_is_supervisor(ctp, &sup_pid, NULL) || !has_wr) {
             g_arb.arbiter_role_denials_count += 1u;
+            arb_persist_checkpoint();
             return EPERM;
         }
         if ((size_t)msg->i.nbytes < sizeof(aegis_sup_probe_report_t)) {
@@ -1614,6 +1828,7 @@ static int io_devctl_operator(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OC
                      (int)sup_pid, (int)rep->probe_pid, AEGIS_DEV_STAGE_HW,
                      strerror(rep->probe_errno), (int)rep->probe_errno);
             push_event(now, "secpol", "SECPOL_DENIED", "Denied", detail);
+            arb_persist_checkpoint();
         }
         msg->o.ret_val = EOK;
         msg->o.nbytes = 0;
@@ -1654,6 +1869,10 @@ int main(int argc, char **argv) {
     }
     g_arb.epoch_reconciled = false;
     g_arb.drv_fd = -1;
+    g_arb.self_coid = -1;
+    g_arb.drv_fd_pulse_code = -1;
+    g_arb.drv_connect_busy = 0;
+    g_arb.last_drv_probe_ns = 0;
     g_arb.carotid_bif = aegis_default_carotid_bifurcation();
     g_arb.sec_hdl = secpol_open(NULL, 0u);
     g_arb.ai_type_derived = secpol_get_type_id(g_arb.sec_hdl, "aegis_sup_t__aegis_ai_t");
@@ -1680,7 +1899,7 @@ int main(int argc, char **argv) {
         g_arb.arbiter_incarnation = 1u;
     }
 
-    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY | _NTO_CHF_UNBLOCK);
+    int chid = ChannelCreate(_NTO_CHF_DISCONNECT | _NTO_CHF_COID_DISCONNECT | _NTO_CHF_FIXED_PRIORITY);
     if (chid == -1) {
         perror("ChannelCreate");
         return EXIT_FAILURE;
@@ -1697,16 +1916,36 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
+    g_arb.drv_fd_pulse_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, on_drv_fd_ready, NULL);
+    if (g_arb.drv_fd_pulse_code == -1) {
+        perror("pulse_attach drv_fd_ready");
+        return EXIT_FAILURE;
+    }
+
     int timer_code = pulse_attach(dpp, MSG_FLAG_ALLOC_PULSE, 0, on_timer_pulse, NULL);
     if (timer_code == -1) {
         perror("pulse_attach timer");
         return EXIT_FAILURE;
     }
 
-    for (int retry = 0; retry < 50 && g_arb.drv_fd < 0; retry++) {
-        try_connect_driver(monotonic_ns());
-        if (g_arb.drv_fd < 0) usleep(50000);
+    g_arb.self_coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+    if (g_arb.self_coid == -1) {
+        perror("ConnectAttach");
+        return EXIT_FAILURE;
     }
+
+    if (sem_init(&g_arb.drv_connect_sem, 0, 0) != 0) {
+        perror("sem_init drv_connect_sem");
+        return EXIT_FAILURE;
+    }
+    pthread_t conn_tid;
+    if (pthread_create(&conn_tid, NULL, drv_connect_thread, NULL) == 0) {
+        pthread_detach(conn_tid);
+    } else {
+        perror("pthread_create drv_connect_thread");
+        return EXIT_FAILURE;
+    }
+    request_driver_connect();
 
     /* Attach /dev/aegis/intent (AI planner) */
     resmgr_attr_t rattr;
@@ -1743,14 +1982,8 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    int self_coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
-    if (self_coid == -1) {
-        perror("ConnectAttach");
-        return EXIT_FAILURE;
-    }
-
     struct sigevent sev;
-    SIGEV_PULSE_INIT(&sev, self_coid, 68, timer_code, 0);
+    SIGEV_PULSE_INIT(&sev, g_arb.self_coid, 68, timer_code, 0);
     timer_t tid;
     if (timer_create(CLOCK_MONOTONIC, &sev, &tid) != 0) {
         perror("timer_create");

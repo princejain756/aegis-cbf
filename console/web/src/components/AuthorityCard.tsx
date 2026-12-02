@@ -214,13 +214,15 @@ export function AuthorityCard({
             ? "Authority state unconfirmed. Disarm stays active."
             : isPendingRearm && snapshot.motion_mode === "MOTION_INHIBITED"
               ? "Re-arm sent; awaiting arbiter ack. Disarm stays active."
-              : snapshot.motion_mode === "MOTION_INHIBITED"
-                ? driverRecoveredPendingRearm
-                  ? `Driver restarted (PID ${snapshot.driver_pid}). Re-arm required.`
-                  : snapshot.rearm_block_reason || snapshot.authority_label
-                : snapshot.cbf_active
-                  ? "Active-set 2-capsule CBF filtering inward motion."
-                  : `Arbiter frame lease ${snapshot.lease_remaining_ms} ms remaining.`;
+              : snapshot.motion_mode === "MOTION_INHIBITED" && snapshot.authority_label === "Armed"
+                ? "CBF infeasible hold latched (0 mW); disarm remains available."
+                : snapshot.motion_mode === "MOTION_INHIBITED"
+                  ? driverRecoveredPendingRearm
+                    ? `Driver restarted (PID ${snapshot.driver_pid}). Re-arm required.`
+                    : snapshot.rearm_block_reason || snapshot.authority_label
+                  : snapshot.cbf_active
+                    ? "Active-set 2-capsule CBF filtering inward motion."
+                    : `Arbiter frame lease ${snapshot.lease_remaining_ms} ms remaining.`;
 
   const tone = presentation.tone;
 
